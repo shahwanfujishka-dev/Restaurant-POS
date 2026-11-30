@@ -329,7 +329,7 @@ class CashierController extends GetxController {
 
   void setRoundOffSign(bool negative) {
     roundOffIsNegative.value = negative;
-    updateRoundOffAmount(roundOffController.text); // re-apply with new sign
+    updateRoundOffAmount(roundOffController.text);
   }
 
   void _recalculatePaymentAmounts() {
@@ -488,7 +488,7 @@ class CashierController extends GetxController {
     isProcessing.value = true;
     Map<String, dynamic>? result;
     final requiresPrinting = DeviceConfig.requireOrderPrinting;
-    final receiptPrintedBeforeSave = requiresPrinting && DeviceConfig.isLocal;
+    final receiptPrintedBeforeSave = requiresPrinting && cartController.isLocalHubHost;
     Future<bool> printPayment(Map<String, dynamic> preview) =>
         _printReceipt(result: preview, isComp: isComp, beforeSave: true);
     try {
@@ -602,38 +602,71 @@ class CashierController extends GetxController {
           showSafeSnackbar('error'.tr, messageMap['msg'] ?? 'unexpected_error'.tr);
           return;
         }
-        final preview = messageMap?['preview'] is Map
-            ? messageMap!['preview'] as Map
-            : null;
-        final String? serverId =
-            preview?['sq_id']?.toString() ??
-            preview?['sales_odr_id']?.toString() ??
-            result['id']?.toString();
-        final String? newLocalUuid = result['_local_uuid']?.toString();
+        final rawPreview = messageMap?['preview'] ?? result['preview'];
+        final preview = rawPreview is Map
+            ? Map<String, dynamic>.from(rawPreview)
+            : result;
+        final serverId = [
+          preview['sq_id'],
+          preview['sales_odr_id'],
+          result['id'],
+          order.id,
+        ].map((id) => id?.toString().trim() ?? '').firstWhere(
+          (id) => id.isNotEmpty && id != '0',
+          orElse: () => '',
+        );
         if (!receiptPrintedBeforeSave) {
           unawaited(_printReceipt(result: result, isComp: isComp));
         }
         try {
-          await _dbHelper.deleteOrder(order.id);
-          if (newLocalUuid != null && newLocalUuid.isNotEmpty) {
-            await _dbHelper.deleteOrder(newLocalUuid);
-          }
-          if (serverId != null && serverId.isNotEmpty) {
-            await _dbHelper.updateOrderStatusByServerId(serverId, 'paid', isSynced: 1);
+          if (serverId.isNotEmpty) {
+            final date = preview['sq_date'] ?? preview['sales_odr_date'];
+            final time =
+                preview['sq_time'] ?? preview['sales_odr_time'] ?? '00:00:00';
+            final createdAt = DateTime.tryParse('$date $time') ??
+                DateTime.tryParse(
+                  preview['sales_odr_datetime']?.toString() ?? '',
+                ) ??
+                DateTime.now();
+            await _dbHelper.cacheConfirmedSettlement(
+              originalId: order.id,
+              serverId: serverId,
+              createdAt: createdAt.toIso8601String(),
+              preview: {
+                ...preview,
+                'sales_odr_id': serverId,
+                'sales_odr_inv_no': preview['sales_odr_inv_no'] ??
+                    preview['sq_inv_no'] ??
+                    order.invNo,
+                'sales_odr_pos_status': 3,
+                'sales_odr_order_type':
+                    preview['sales_odr_order_type'] ?? order.sales_odr_order_type,
+                'sales_odr_table_id': preview['sales_odr_table_id'] ?? order.tableId,
+                'sales_odr_table_name':
+                    preview['sales_odr_table_name'] ?? order.tableName,
+                'sales_odr_total': preview['sales_odr_total'] ??
+                    preview['tot_amount'] ??
+                    totalToPay,
+                'sales_odr_tax':
+                    preview['sales_odr_tax'] ?? preview['tot_tax'] ?? order.totalTax,
+              },
+            );
           }
         } catch (e) {
-          log("Post-settle DB cleanup failed: $e");
+          log("Caching confirmed settlement failed: $e");
         }
         cartController.stopEditing();
-        Get.find<OrdersController>().fetchOrdersSafely();
+        final ordersController = Get.find<OrdersController>();
+        ordersController.markOrderAsPaidLocally(order.id);
+        unawaited(ordersController.fetchOrdersSafely());
         Get.offAllNamed(
           ScreenType.isMobile() ? Routes.ORDER_TYPE : Routes.HOME,
         );
 
         final String? branchInv =
-            preview?['sales_odr_sales_branch_inv']?.toString() ??
-            preview?['sales_branch_inv']?.toString() ??
-            preview?['sales_odr_branch_inv']?.toString();
+            preview['sales_odr_sales_branch_inv']?.toString() ??
+            preview['sales_branch_inv']?.toString() ??
+            preview['sales_odr_branch_inv']?.toString();
 
         showSafeSnackbar(
           'success'.tr,
@@ -655,7 +688,7 @@ class CashierController extends GetxController {
       }
     } catch (e) {
       log("Settle Error: $e");
-      if (result == null && !requiresPrinting) {
+      if (result == null && !requiresPrinting && !cartController.isLocalHubClient) {
         await _savePaymentLocally(isComp: isComp);
       } else if (result == null) {
         showSafeSnackbar('error'.tr, 'unexpected_error'.tr);
@@ -826,39 +859,41 @@ class CashierController extends GetxController {
 
       final posSplit = messageMap?['pos_split'] as List?;
       final splitCountResult = messageMap?['pos_split_count'] as int?;
-      final Future<bool> Function() send;
+      final splitShares = posSplit != null &&
+              posSplit.isNotEmpty &&
+              splitCountResult != null
+          ? posSplit
+              .map((split) => (split['ps_split_amnt'] as num).toDouble())
+              .toList()
+          : isSplit.value
+              ? splitAmounts.toList()
+              : const <double>[];
+      final double printDiscount = isComp
+          ? (orderToPrint.totalAmount != 0
+                ? orderToPrint.totalAmount
+                : order.totalAmount)
+          : (result != null && result['offline'] != true)
+          ? orderToPrint.discount
+          : discount;
+      final OrderModel orderForPrint = isComp
+          ? orderToPrint.copyWith(totalAmount: 0)
+          : orderToPrint;
+      final printTotal = splitShares.isEmpty
+          ? netTotal
+          : splitShares.fold(0, (sum, share) => sum + _minorUnits(share)) / 100;
 
-      if (posSplit != null && posSplit.isNotEmpty && splitCountResult != null) {
-        final splits = posSplit.cast<Map<String, dynamic>>().toList();
-        send = () => printerCtrl.printSplitReceipts(
-          orderToPrint,
-          splits,
-          splitCountResult,
-          stopOnFailure: beforeSave,
-        );
-      } else {
-        final double printDiscount = isComp
-            ? (orderToPrint.totalAmount != 0
-                  ? orderToPrint.totalAmount
-                  : order.totalAmount)
-            : (result != null && result['offline'] != true)
-            ? orderToPrint.discount
-            : discount;
-        final OrderModel orderForPrint = isComp
-            ? orderToPrint.copyWith(totalAmount: 0)
-            : orderToPrint;
-        send = () => printerCtrl.printReceipt(
-          orderForPrint,
-          received,
-          change,
-          customerName: customerName,
-          paymentMethod: method,
-          discount: printDiscount,
-          roundOff: roundOff,
-          netTotalOverride: netTotal,
-          isSale: true,
-        );
-      }
+      Future<bool> send() => printerCtrl.printReceipt(
+        orderForPrint,
+        received,
+        change,
+        customerName: customerName,
+        paymentMethod: method,
+        discount: printDiscount,
+        roundOff: roundOff,
+        netTotalOverride: printTotal,
+        isSale: true,
+        splitShares: splitShares,
+      );
 
       Future<bool> sendWithFeedback() async {
         final printSuccess = await send().catchError((Object error) {

@@ -133,7 +133,7 @@ class HomeView extends GetView<HomeController> {
                   padding: EdgeInsets.only(right: 12.w),
                   child: Row(
                     children: [
-                      ...OrderType.values.map((type) {
+                      ...AppState.availableOrderTypes.map((type) {
                         final isSelected = currentType == type;
                         return Padding(
                           padding: EdgeInsets.symmetric(horizontal: 2.w),

@@ -18,6 +18,7 @@ import 'app/data/services/local_hub_server.dart';
 import 'app/data/services/sync_service.dart';
 import 'app/data/translations/app_translations.dart';
 import 'app/data/utils/AppState.dart';
+import 'app/widgets/database_recovery_app.dart';
 import 'app/routes/app_pages.dart';
 import 'app/theme/app_theme.dart';
 import 'app/theme/theme_controller.dart';
@@ -25,7 +26,6 @@ import 'app/theme/theme_controller.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Initialize Firebase and disable Crashlytics collection in debug mode
   try {
     await Firebase.initializeApp();
     await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(!kDebugMode);
@@ -53,9 +53,31 @@ void main() async {
   databaseFactory = databaseFactoryFfi;
   DatabaseHelper.configureDatabasesDirectory(
     legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath(),
+    inspectPlaintextInDebug: true,
   );
 
   await GetStorage.init();
+  if (!kDebugMode && AppState.databaseRecoveryRequested) {
+    runApp(DatabaseRecoveryApp(
+      allowContinue: true,
+      onRestored: () async {
+        await AppState.clearDatabaseRecoveryRequest();
+        await _startNormalApp();
+      },
+    ));
+    return;
+  }
+  try {
+    await DatabaseHelper.instance.verifyStartupDatabase();
+  } catch (error, stackTrace) {
+    log('Local database startup failed', error: error, stackTrace: stackTrace);
+    runApp(DatabaseRecoveryApp(onRestored: _startNormalApp));
+    return;
+  }
+  await _startNormalApp();
+}
+
+Future<void> _startNormalApp() async {
   final savedLang = GetStorage().read('app_language') ?? 'en';
   final initialLocale = savedLang == 'ar' ? const Locale('ar', 'AR') : const Locale('en', 'US');
   try {
@@ -65,9 +87,6 @@ void main() async {
   }
   final apiService = Get.put(ApiService(), permanent: true);
   Get.put(SyncService(), permanent: true);
-  debugPrint(
-    'STORAGE: ${GetStorage().getKeys()} -> ${GetStorage().getValues()}',
-  );
   final secureStorage = Platform.isMacOS
       ? const FlutterSecureStorage(
           mOptions: MacOsOptions(usesDataProtectionKeychain: false),
@@ -96,6 +115,7 @@ void main() async {
       );
       final response = await tempDio.post(
         ApiEndpoints.checkActiveApp,
+        data: {'usr_id': int.tryParse(AppState.userId) ?? AppState.userId},
         options: Options(headers: {'mobileapptoken': AppState.token}),
       );
       final body = response.data;
@@ -108,12 +128,12 @@ void main() async {
     }
 
     if (sessionExpired) {
-      await AppState.clearAllData();
+      await AppState.expireUserSession();
       initialRoute = AppPages.INITIAL;
     }
   }
 
-  if (AppState.upiId.isEmpty) {
+  if (AppState.isLoggedIn && AppState.upiId.isEmpty) {
     final dbUpi = await DatabaseHelper.instance.getSetting('as_upi_id');
     if (dbUpi != null && dbUpi.isNotEmpty) {
       storage.write('as_upi_id', dbUpi);

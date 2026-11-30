@@ -14,14 +14,17 @@ class FoodItemsGrid extends GetView<DashboardController> {
   @override
   Widget build(BuildContext context) {
     return Obx(() {
-      if (controller.isLoadingProducts.value &&
-          controller.filteredFoodItems.isEmpty) {
-        return const FoodItemShimmer();
-      }
+      final diet = controller.selectedDiet.value;
+      final products = controller.filteredFoodItems;
+      final visibleItems = diet == null
+          ? products.toList()
+          : products.where((item) => item.isVeg == diet.code).toList();
 
-      if (controller.filteredFoodItems.isEmpty &&
-          !controller.isLoadingProducts.value) {
-        return const Center(child: Text('No items in this category.'));
+      if (visibleItems.isEmpty) {
+        if (controller.isLoadingProducts.value) {
+          return const FoodItemShimmer();
+        }
+        return const Center(child: Text('No matching products.'));
       }
 
       return Column(
@@ -37,9 +40,9 @@ class FoodItemsGrid extends GetView<DashboardController> {
                 childAspectRatio: 0.9,
                 crossAxisCount: ScreenType.isMobile() ? 3 : 4,
               ),
-              itemCount: controller.filteredFoodItems.length,
+              itemCount: visibleItems.length,
               itemBuilder: (context, index) {
-                final item = controller.filteredFoodItems[index];
+                final item = visibleItems[index];
 
                 // Optimized animation: reduced duration and staggered delay to make search feel snappy
                 return TweenAnimationBuilder(

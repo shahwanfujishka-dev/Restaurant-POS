@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:developer';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:http/http.dart' show ClientException;
 import 'package:intl/intl.dart';
 import '../../../../helper/snackbar_helper.dart';
 import '../../../data/Device_Roles/device_roles.dart';
@@ -18,6 +21,7 @@ import 'package:get_storage/get_storage.dart';
 import '../../home/controller/dashboard_controller.dart';
 import '../../home/controller/order_controller.dart';
 import '../../home/controller/printer_controller.dart';
+import '../../home/controller/settings_controller.dart';
 import '../../home/controller/table_controller.dart';
 import '../../home/views/dashoard/models/dashboard_models.dart';
 
@@ -215,36 +219,45 @@ class CartController extends GetxController {
   }
 
   Future<void> loadCaptains() async {
+    final sessionVersion = AppState.sessionVersion;
     final list = await _dbHelper.getCaptains();
-    final storedLedgerId = GetStorage().read('ledger_id');
-    final int? currentCaptainId = int.tryParse(
-      storedLedgerId?.toString() ?? "",
-    );
+    if (isClosed || sessionVersion != AppState.sessionVersion) return;
+
     final sortedList = List<Map<String, dynamic>>.from(list);
-    if (currentCaptainId != null) {
-      final index = sortedList.indexWhere(
-        (c) => c['ledger_id'].toString() == currentCaptainId.toString(),
+    if (!AppState.isCaptain) {
+      final ledgerId = int.tryParse(
+        GetStorage().read('ledger_id')?.toString() ?? '',
       );
-      if (index != -1) sortedList.insert(0, sortedList.removeAt(index));
+      final index = sortedList.indexWhere((c) => c['ledger_id'] == ledgerId);
+      if (index > 0) sortedList.insert(0, sortedList.removeAt(index));
     }
     captainsList.assignAll(sortedList);
     _ensureCaptainSelected();
   }
 
-  /// Selects the default (logged-in user, else first) if nothing valid is selected.
   void _ensureCaptainSelected() {
-    if (captainsList.isEmpty) return;
     final current = selectedCaptainId.value;
-    final stillValid =
-        current != null && captainsList.any((c) => c['ledger_id'] == current);
-    if (stillValid) return;
+    final selected = captainsList.firstWhereOrNull(
+      (captain) => captain['ledger_id'] == current,
+    );
+    final userId = int.tryParse(AppState.userId);
+    final defaultCaptain = AppState.isCaptain
+        ? captainsList.firstWhereOrNull(
+            (captain) => userId != null && captain['ledger_pos_usr_id'] == userId,
+          )
+        : captainsList.firstOrNull;
+    final captain = selected ?? defaultCaptain;
+    if (captain == null) {
+      setCaption(null, '');
+      return;
+    }
 
-    final first = captainsList.first;
+    final shortName = captain['ledg_name_only'] as String?;
     setCaption(
-      first['ledger_id'] as int,
-      (first['ledg_name_only'] as String?)?.isNotEmpty == true
-          ? first['ledg_name_only'] as String
-          : first['ledger_name'] as String? ?? '',
+      captain['ledger_id'] as int,
+      shortName?.isNotEmpty == true
+          ? shortName!
+          : captain['ledger_name'] as String? ?? '',
     );
   }
 
@@ -802,33 +815,138 @@ class CartController extends GetxController {
     showSafeSnackbar("Item Updated", "${item.product.name} details updated");
   }
 
-  Future<bool> _ensureHubReachable() async {
+  Future<bool> ensureHubReachable() async {
     if (!isLocalHubClient) return true;
 
-    final ip = DeviceConfig.hostIp;
-    if (ip == null || ip.trim().isEmpty) {
-      showSafeSnackbar("Local Hub Error", "Main Cashier IP is not configured.");
-      return false;
+    final ip = DeviceConfig.hostIp?.trim();
+    if (ip != null && ip.isNotEmpty && DeviceConfig.hasAuthToken) {
+      try {
+        final status = await LocalHubClient.instance
+            .testConnection(hostIp: ip, port: DeviceConfig.hostPort)
+            .timeout(const Duration(seconds: 3));
+        final hostId = status['hostDeviceId']?.toString();
+        final expectedHostId = DeviceConfig.hostDeviceId;
+        if (hostId != null &&
+            hostId.isNotEmpty &&
+            (expectedHostId == null || hostId == expectedHostId)) {
+          if (expectedHostId == null) {
+            await DeviceConfig.setHostDeviceId(hostId);
+          }
+          return true;
+        }
+      } catch (_) {
+        // Let the cashier reconnect from the order screen.
+      }
     }
-    if (!DeviceConfig.hasAuthToken) {
-      showSafeSnackbar(
-        "Device Not Registered",
-        "Please register this device with the Main Cashier.",
-      );
-      return false;
-    }
-    try {
-      await LocalHubClient.instance
-          .testConnection(hostIp: ip, port: DeviceConfig.hostPort)
-          .timeout(const Duration(seconds: 3));
-      return true;
-    } catch (_) {
-      showSafeSnackbar(
-        "Not Connected",
-        "Main Cashier is not reachable. Connect to the host to place orders.",
-      );
-      return false;
-    }
+    return _showHubReconnectDialog();
+  }
+
+  bool _isHubConnectionError(Object error) =>
+      error is TimeoutException ||
+      error is SocketException ||
+      error is ClientException;
+
+  Future<bool> _showHubReconnectDialog({bool checkOrder = false}) async {
+    final form = GlobalKey<FormState>();
+    var ip = DeviceConfig.hostIp ?? '';
+    var connecting = false;
+    String? error;
+    final result = await Get.dialog<bool>(
+      StatefulBuilder(
+        builder: (context, setState) {
+          Future<void> connect() async {
+            if (connecting || !form.currentState!.validate()) return;
+            setState(() {
+              connecting = true;
+              error = null;
+            });
+            try {
+              await Get.find<SettingsController>().reconnectToHub(ip.trim());
+              if (context.mounted) Navigator.of(context).pop(true);
+            } catch (e) {
+              if (!context.mounted) return;
+              setState(() {
+                connecting = false;
+                error = e is HubIdentityMismatch
+                    ? 'This IP does not match the saved Main Cashier.'
+                    : 'Could not connect to the Main Cashier. '
+                          'Check the IP and make sure both devices are on the same network.';
+              });
+            }
+          }
+
+          return PopScope(
+            canPop: !connecting,
+            child: AlertDialog(
+              title: const Text('Reconnect to host'),
+              content: SingleChildScrollView(
+                child: Form(
+                  key: form,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        checkOrder
+                            ? 'The Main Cashier did not confirm the update. '
+                                  'Reconnect and check the order list before retrying.'
+                            : 'Enter the Main Cashier IP to continue with this order.',
+                      ),
+                      const SizedBox(height: 12),
+                      TextFormField(
+                        initialValue: ip,
+                        enabled: !connecting,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        textInputAction: TextInputAction.done,
+                        decoration: const InputDecoration(
+                          labelText: 'Host IP address',
+                          hintText: '192.168.1.10',
+                        ),
+                        onChanged: (value) => ip = value,
+                        onFieldSubmitted: (_) => connect(),
+                        validator: (value) {
+                          final address = InternetAddress.tryParse(
+                            value?.trim() ?? '',
+                          );
+                          return address?.type == InternetAddressType.IPv4
+                              ? null
+                              : 'Enter a valid IPv4 address.';
+                        },
+                      ),
+                      if (error != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          error!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: connecting
+                      ? null
+                      : () => Navigator.of(context).pop(false),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: connecting ? null : connect,
+                  child: Text(connecting ? 'Connecting…' : 'Connect'),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+      barrierDismissible: false,
+    );
+    return result == true;
   }
 
   void updateQuantity(CartItem item, int newQty) {
@@ -977,7 +1095,7 @@ class CartController extends GetxController {
 
 
 
-  Future<bool> _isNeverSynced(String id) async {
+  Future<bool?> _isNeverSynced(String id) async {
     // Hub device: its own DB is the source of truth
     if (!isLocalHubClient) {
       final db = await _dbHelper.database;
@@ -993,12 +1111,21 @@ class CartController extends GetxController {
       return sid.isEmpty || sid.startsWith('ORD-');
     }
 
-    // Client device: ask the hub
-    final res = await LocalHubClient.instance.fetchOrderDetails(
-      hostIp: DeviceConfig.hostIp!,
-      port: DeviceConfig.hostPort,
-      orderId: id,
-    );
+    // Client device: this read can safely be retried after reconnecting.
+    Future<Map<String, dynamic>> fetch() =>
+        LocalHubClient.instance.fetchOrderDetails(
+          hostIp: DeviceConfig.hostIp!,
+          port: DeviceConfig.hostPort,
+          orderId: id,
+        );
+    Map<String, dynamic> res;
+    try {
+      res = await fetch();
+    } catch (e) {
+      if (!_isHubConnectionError(e)) rethrow;
+      if (!await _showHubReconnectDialog()) return null;
+      res = await fetch();
+    }
     final data = res['data'];
     if (res['success'] != true || data is! Map)
       return true; // hub doesn't have it yet
@@ -1390,7 +1517,7 @@ class CartController extends GetxController {
         showSafeSnackbar("Error", "Please select a table and chair first.");
         return null;
       }
-      if (!await _ensureHubReachable()) return null;
+      if (!await ensureHubReachable()) return null;
       final now = DateTime.now();
       final dateStr = DateFormat('yyyy-MM-dd').format(now);
       final syncTime = "${DateFormat('yyMMddHHmmssSSS').format(now)}000";
@@ -1437,7 +1564,9 @@ class CartController extends GetxController {
         if (AppState.cmpTaxType != 1) "sq_cgst_tax": totalTax / 2,
         if (AppState.cmpTaxType != 1) "sq_sgst_tax": totalTax / 2,
         "inv_type": 2,
-        "pos_odr_type": GetStorage().read('selected_order_type_id'),
+        "pos_odr_type": AppState.isCaptain
+            ? AppState.orderType.id
+            : GetStorage().read('selected_order_type_id'),
         "address": customerAddress,
         "phone_no": customerMobile,
         "vat_no": customerVat,
@@ -1501,7 +1630,7 @@ class CartController extends GetxController {
               isCompliment: isCompliment,
             ),
             printBill: printBill,
-            online: operationMode == OperationMode.online,
+            online: operationMode == OperationMode.online || isLocalHubClient,
             printPayment: printPayment,
           )) {
         return {'print_blocked': true};
@@ -1519,7 +1648,6 @@ class CartController extends GetxController {
         };
 
         String resolvedBranchInv = '';
-        // Build the KOT-ready response up front — printing must not block on the LAN round trip.
         try {
           if (deviceRole == DeviceRole.server) {
             // This device IS the hub — persist straight to the local DB.
@@ -1546,11 +1674,22 @@ class CartController extends GetxController {
               );
               return null;
             }
-            final hubResponse = await LocalHubClient.instance.createOrder(
-              order: hubPayload,
-              hostIp: hostIp,
-              port: DeviceConfig.hostPort,
-            );
+            Future<Map<String, dynamic>> send(String ip) =>
+                LocalHubClient.instance.createOrder(
+                  order: hubPayload,
+                  hostIp: ip,
+                  port: DeviceConfig.hostPort,
+                );
+
+            Map<String, dynamic> hubResponse;
+            try {
+              hubResponse = await send(hostIp);
+            } catch (e) {
+              if (!_isHubConnectionError(e)) rethrow;
+              if (!await _showHubReconnectDialog()) return null;
+              // The host deduplicates creates by UUID, so reuse this payload.
+              hubResponse = await send(DeviceConfig.hostIp!);
+            }
             debugPrint("✅ LOCAL CLIENT ORDER SENT: $hubResponse");
             final hostOrder = hubResponse['order'] as Map<String, dynamic>?;
             resolvedBranchInv = hostOrder?['branch_inv']?.toString() ?? '';
@@ -1561,7 +1700,7 @@ class CartController extends GetxController {
           showSafeSnackbar(
             "Order Not Placed",
             deviceRole == DeviceRole.client
-                ? "Lost connection to Main Cashier. Order was not placed. Please reconnect and try again."
+                ? "Main Cashier did not confirm the order. Reconnect and check the order list before retrying."
                 : "Could not save order.",
           );
           return null;
@@ -1714,7 +1853,7 @@ class CartController extends GetxController {
         );
         return null;
       }
-      if (!await _ensureHubReachable()) return null;
+      if (!await ensureHubReachable()) return null;
       final now = DateTime.now();
       final dateStr = DateFormat('yyyy-MM-dd').format(now);
       final syncTime = "${DateFormat('yyMMddHHmmssSSS').format(now)}000";
@@ -1753,9 +1892,10 @@ class CartController extends GetxController {
       log("║ editingInvNo: ${editingInvNo.value}");
       log("║ totalCartItems: ${cartItems.length}");
       log("╚══════════════════════════════════════════");
-      final bool neverSynced =
-          DeviceConfig.operationMode == OperationMode.local &&
-          await _isNeverSynced(editingOrderId.value);
+      final neverSynced = DeviceConfig.operationMode == OperationMode.local
+          ? await _isNeverSynced(editingOrderId.value)
+          : false;
+      if (neverSynced == null) return null;
 
       if (neverSynced) {
         final built = await _buildCreateItems(
@@ -2490,7 +2630,7 @@ class CartController extends GetxController {
               isCompliment: isCompliment,
             ),
             printBill: printBill,
-            online: operationMode == OperationMode.online,
+            online: operationMode == OperationMode.online || isLocalHubClient,
             printPayment: printPayment,
           )) {
         return {'print_blocked': true};
@@ -2554,6 +2694,10 @@ class CartController extends GetxController {
           }
         } catch (e) {
           log("❌ LOCAL updateOrder FAILED: $e");
+          if (isLocalHubClient && _isHubConnectionError(e)) {
+            await _showHubReconnectDialog(checkOrder: true);
+            return null;
+          }
           showSafeSnackbar(
             "Error",
             "Could not update order on the local network.",
@@ -2655,7 +2799,7 @@ class CartController extends GetxController {
       final response = await _apiService.post(
         ApiEndpoints.cancelSalesOrder,
         data: {
-          "usr_id": int.tryParse(AppState.userId) ?? 18,
+          "usr_id": int.tryParse(AppState.userId) ?? 0,
           "sales_odr_inv_no": invoice,
         },
       );

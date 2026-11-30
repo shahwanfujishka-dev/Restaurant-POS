@@ -689,37 +689,6 @@ class PrinterController extends GetxController {
     return "$branch ${seq.toString().padLeft(3, '0')}";
   }
 
-  double _orderTaxTotal(OrderModel order, int vatType) {
-    if (vatType == 1) return 0.0;
-    if (order.totalTax > 0) return order.totalTax;
-
-    double tax = 0;
-    for (final item in order.items.where((i) => !i.isRemoved)) {
-      final baseQty = item.unit.unitBaseQty.toDouble();
-      final price = order.isUnsynced
-          ? item.priceAtOrder.toDouble()
-          : item.product.price * (baseQty > 1.0 ? baseQty : 1.0);
-      tax += (price * item.quantity * item.product.taxPer) / 100;
-    }
-    return tax;
-  }
-
-  Map<String, double> _splitTaxShare(
-      OrderModel order,
-      double splitAmount,
-      double splitsTotal,
-      int vatType,
-      ) {
-    final totalTax = _orderTaxTotal(order, vatType);
-    final cgst = order.totalCgst > 0 ? order.totalCgst : totalTax / 2;
-    final sgst = order.totalSgst > 0 ? order.totalSgst : totalTax / 2;
-    final ratio = splitsTotal > 0 ? (splitAmount / splitsTotal).clamp(0.0, 1.0) : 0.0;
-    return {
-      "vat": totalTax * ratio,
-      "cgst": cgst * ratio,
-      "sgst": sgst * ratio,
-    };
-  }
 
   String _tokenLabel(OrderModel order, String fallback) {
     final t = order.tokenNo?.trim() ?? '';
@@ -1496,18 +1465,6 @@ class PrinterController extends GetxController {
   // ──────────────────────────────────────────────────────────────────────
   // Transport (one path for wifi / windows / bluetooth)
   // ──────────────────────────────────────────────────────────────────────
-  Future<bool> _sendBytes({
-    required String type,
-    required String address,
-    required List<int> bytes,
-    String tag = 'PRINT',
-  }) async => (await _sendBytesDetailed(
-    type: type,
-    address: address,
-    bytes: bytes,
-    tag: tag,
-  )).ok;
-
   Future<({bool ok, String error})> _sendBytesDetailed({
     required String type,
     required String address,
@@ -1844,6 +1801,7 @@ class PrinterController extends GetxController {
         double? roundOff,
         double? netTotalOverride,
         bool? isSale,
+        List<double> splitShares = const [],
       }) async {
     try {
       final assignment = _receiptAssignment();
@@ -1892,6 +1850,7 @@ class PrinterController extends GetxController {
         discount: discount ?? order.discount,
         roundOff: roundOff ?? order.roundOff,
         netTotalOverride: netTotalOverride,
+        splitShares: splitShares,
       );
 
       final r = await _sendBytesDetailed(
@@ -1939,6 +1898,7 @@ class PrinterController extends GetxController {
         double discount = 0,
         double roundOff = 0,
         double? netTotalOverride,
+        required List<double> splitShares,
       }) async {
     final int vatType = Get.isRegistered<DashboardController>()
         ? Get.find<DashboardController>().vatType.value
@@ -2126,7 +2086,23 @@ class PrinterController extends GetxController {
     b += await _kv(g, "NET TOTAL", netTotal.toStringAsFixed(2), kw: 6);
     b += g.text(_hr);
 
-    if (!isCompliment && _upiAvailable) {
+    if (splitShares.isNotEmpty) {
+      b += await _kv(g, "Split between", "${splitShares.length} guests", kw: 6);
+      final sharesByAmount = <String, int>{};
+      for (final share in splitShares) {
+        final amount = share.toStringAsFixed(2);
+        sharesByAmount.update(amount, (count) => count + 1, ifAbsent: () => 1);
+      }
+      if (sharesByAmount.length == 1) {
+        b += await _kv(g, "Per person", sharesByAmount.keys.single, kw: 6);
+      } else {
+        for (final entry in sharesByAmount.entries) {
+          final label = entry.value == 1 ? "1 guest" : "${entry.value} guests";
+          b += await _kv(g, label, entry.key, kw: 6);
+        }
+      }
+      b += g.text(_hr);
+    } else if (!isCompliment && _upiAvailable) {
       b += _upiQrBytes(g, amount: netTotal, note: invoiceLabel);
     }
 
@@ -2142,198 +2118,7 @@ class PrinterController extends GetxController {
   }
 
   // ──────────────────────────────────────────────────────────────────────
-  // SPLIT RECEIPTS
-  // ──────────────────────────────────────────────────────────────────────
-  Future<bool> printSplitReceipts(
-      OrderModel order,
-      List<Map<String, dynamic>> splits,
-      int totalSplits, {
-        String? customerName,
-        String? paymentMethod,
-        bool stopOnFailure = false,
-      }) async {
-    debugPrint("--- START SPLIT RECEIPT PRINTING ($totalSplits splits) ---");
-    final double splitsTotal = splits.fold<double>(
-        0, (s, e) => s + (e['ps_split_amnt'] as num).toDouble());
-    final assignment = _receiptAssignment();
-    final address = assignment?.printerAddress.value ?? "";
-    if (assignment == null || address.isEmpty) {
-      debugPrint("No printer assigned for split receipts.");
-      return false;
-    }
-    final type = assignment.printerType.value.isEmpty
-        ? 'bluetooth'
-        : assignment.printerType.value;
 
-    final profile = await _getProfile();
-    final invoiceLabel = await _resolveInvoiceLabel(order);
-
-    bool allOk = true;
-    for (var split in splits) {
-      final int splitNo = split['ps_split_no'] as int;
-      final double splitAmount = (split['ps_split_amnt'] as num).toDouble();
-      final String splitLabel = "$splitNo/$totalSplits";
-      debugPrint("🖨️ Printing split $splitLabel - Amount: $splitAmount");
-
-      final bytes = await _buildSplitReceiptBytes(
-        order,
-        splitLabel,
-        splitAmount,
-        profile,
-        invoiceLabel: invoiceLabel,
-        splitsTotal: splitsTotal,          // NEW
-        customerName: customerName,
-        paymentMethod: paymentMethod,
-      );
-
-      final ok = await _sendBytes(
-        type: type,
-        address: address,
-        bytes: bytes,
-        tag: 'SPLIT $splitLabel',
-      );
-      // No clearOnSuccess here: one good split must not hide a failed one.
-      _trackJob(
-        orderId: order.id,
-        kind: 'RECEIPT',
-        ok: ok,
-        type: type,
-        address: address,
-        name: assignment.printerName.value,
-        bytes: bytes,
-      );
-      if (!ok) {
-        if (stopOnFailure) return false;
-        allOk = false;
-      }
-
-      await Future.delayed(const Duration(milliseconds: 500));
-    }
-    if (allOk) {
-      clearPrintIssues(order.id);
-    }
-    return allOk;
-  }
-
-  Future<List<int>> _buildSplitReceiptBytes(
-      OrderModel order,
-      String splitLabel,
-      double splitAmount,
-      CapabilityProfile profile, {
-        required String invoiceLabel,
-        required double splitsTotal,       // NEW
-        String? customerName,
-        String? paymentMethod,
-      }) async {
-    final int vatType = Get.isRegistered<DashboardController>()
-        ? Get.find<DashboardController>().vatType.value
-        : 0;
-    final bool isVatDisabled = vatType == 1;
-    final bool isCompliment = paymentMethod?.toLowerCase() == 'compliment';
-
-    final g = Generator(_paperSize, profile);
-    List<int> b = [];
-    b += g.setGlobalFont(PosFontType.fontA);
-    b += await _headerBytes(g);
-    b += g.text(
-      "SPLIT BILL",
-      styles: const PosStyles(align: PosAlign.center, bold: true),
-    );
-    b += g.text(
-      "Bill $splitLabel",
-      styles: const PosStyles(align: PosAlign.center, bold: true),
-    );
-    b += g.text(_hr);
-
-    final String cust = customerName ?? order.customerName ?? "Cash Customer";
-    if (cust.trim().isNotEmpty) b += await _kv(g, "Customer:", cust);
-
-    b += await _kv(g, "Order No:", invoiceLabel, kw: 6);
-
-    final tok = _receiptToken(order);
-    if (tok != null) b += await _kv(g, "Token No:", tok, kw: 6);
-
-    b += await _kv(g, "Order type:", _orderTypeLabel(order));
-
-    if (!isCompliment) {
-      b += await _kv(g, "Pay type:", paymentMethod ?? "Cash");
-    }
-    if (_isDineIn(order)) b += await _kv(g, "Table:", order.tableName, kw: 6);
-
-    b += await _kv(
-      g,
-      "Date:",
-      DateFormat('dd/MM/yyyy').format(order.orderTime),
-    );
-    b += await _kv(
-      g,
-      "Time:",
-      DateFormat('HH:mm:ss').format(order.orderTime),
-    );
-    b += g.text(_hr);
-
-    for (var item in order.items.where((i) => !i.isRemoved)) {
-      b += await _line(
-        g,
-        "${item.quantity}x ${item.product.name}",
-        (item.priceAtOrder * item.quantity).toStringAsFixed(2),
-        leftW: 9,
-      );
-      for (final addon in item.selectedAddons.where(
-            (a) => a.price > 0 && a.quantity.value > 0,
-      )) {
-        b += await _line(
-          g,
-          " + ${addon.quantity.value}x ${addon.name}",
-          (addon.price * addon.quantity.value).toStringAsFixed(2),
-          leftW: 9,
-        );
-      }
-    }
-
-    b += g.text(_hr);
-
-    final taxShare = _splitTaxShare(order, splitAmount, splitsTotal, vatType);
-
-    if (AppState.cmpTaxType == 1) {
-      b += await _kv(g, "VAT", taxShare["vat"]!.toStringAsFixed(2), kw: 6);
-      b += g.text(_hr);
-    } else if (!isVatDisabled) {
-      b += await _kv(g, "CGST", taxShare["cgst"]!.toStringAsFixed(2), kw: 6);
-      b += await _kv(g, "SGST", taxShare["sgst"]!.toStringAsFixed(2), kw: 6);
-      b += g.text(_hr);
-    }
-
-    b += g.text(
-      "SPLIT AMOUNT",
-      styles: const PosStyles(align: PosAlign.center, bold: true),
-    );
-    b += g.row([
-      PosColumn(
-        text: "Bill $splitLabel",
-        width: 6,
-        styles: const PosStyles(bold: true),
-      ),
-      PosColumn(
-        text: splitAmount.toStringAsFixed(2),
-        width: 6,
-        styles: const PosStyles(
-          align: PosAlign.right,
-          bold: true,
-          height: PosTextSize.size2,
-        ),
-      ),
-    ]);
-    b += g.text(_hr);
-
-    if (!isCompliment && _upiAvailable) {
-      b += _upiQrBytes(g, amount: splitAmount, note: "Split Bill $splitLabel");
-    }
-
-    b += g.text("Thank You!", styles: const PosStyles(align: PosAlign.center));
-    b += _cutTight();
-    return b;
-  }
 
   // ──────────────────────────────────────────────────────────────────────
   // KOT

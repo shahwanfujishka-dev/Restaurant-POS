@@ -74,7 +74,7 @@ class _AnimatedTabBarState extends State<AnimatedTabBar> {
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(
-          children: List.generate(_tabs.length, (i) {
+          children: List.generate(widget.tabController.length, (i) {
             final isActive = selected == i;
             final tabColor = _tabs[i].color;
 

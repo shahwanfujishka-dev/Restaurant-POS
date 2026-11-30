@@ -3,6 +3,7 @@ import 'dart:developer';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:path/path.dart';
@@ -14,6 +15,9 @@ class DatabaseHelper {
   static Database? _database;
   static Future<Database>? _databaseFuture;
   static String? _databasesDirectory;
+  static bool _inspectPlaintextDatabase = false;
+  static Future<void>? _backupInProgress;
+  static const _backupInterval = Duration(minutes: 5);
   static const String _databaseKeyName = 'pos_app_database_key_v1';
   static final FlutterSecureStorage _secureStorage = Platform.isMacOS
       ? const FlutterSecureStorage(
@@ -128,8 +132,12 @@ class DatabaseHelper {
     }
   }
 
-  static void configureDatabasesDirectory(String path) {
-    _databasesDirectory = path;
+  static void configureDatabasesDirectory(
+    String path, {
+    bool inspectPlaintextInDebug = false,
+  }) {
+    _inspectPlaintextDatabase = kDebugMode && inspectPlaintextInDebug;
+    _databasesDirectory = _inspectPlaintextDatabase ? join(path, 'debug') : path;
   }
 
   Future<Database> get database async {
@@ -160,14 +168,37 @@ class DatabaseHelper {
     final path = join(dbPath, filePath);
     await Directory(dirname(path)).create(recursive: true);
 
+    if (_inspectPlaintextDatabase) {
+      return databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 25,
+          onConfigure: (db) async {
+            await db.execute('PRAGMA synchronous = EXTRA');
+            await db.execute('PRAGMA busy_timeout = 5000');
+          },
+          onCreate: _createDB,
+          onUpgrade: _onUpgrade,
+          onOpen: _ensureOrderColumns,
+        ),
+      );
+    }
+
     await _recoverInterruptedEncryption(path);
+    if (!await File(path).exists() &&
+        (await File('$path.backup-1').exists() ||
+            await File('$path.backup-2').exists())) {
+      throw StateError(
+        'The local database is missing. Encrypted backups are available for recovery.',
+      );
+    }
     final key = await _loadOrCreateEncryptionKey(path);
     await _encryptExistingDatabase(path, key);
 
     final database = await databaseFactoryFfi.openDatabase(
       path,
       options: OpenDatabaseOptions(
-        version: 24, // schema version is independent of the encryption format
+        version: 25, // schema version is independent of the encryption format
         onConfigure: (db) => _configureEncryptedDatabase(db, key),
         onCreate: _createDB,
         onUpgrade: _onUpgrade,
@@ -184,21 +215,691 @@ class DatabaseHelper {
   Future<void> _configureEncryptedDatabase(Database db, String key) async {
     await db.execute("PRAGMA key = \"x'$key'\"");
     await db.execute('PRAGMA cipher_memory_security = ON');
+    await db.execute('PRAGMA synchronous = EXTRA');
+    await db.execute('PRAGMA busy_timeout = 5000');
   }
+
+  /// Publishes a verified, independent SQLCipher snapshot in one of two slots.
+  Future<void> backupLocalDatabase({bool force = false}) async {
+    if (_isMasterStaging || _inspectPlaintextDatabase) return;
+    final pending = _backupInProgress;
+    if (pending != null) {
+      await pending;
+      if (!force) return;
+      return backupLocalDatabase(force: true);
+    }
+    final backup = _backupLocalDatabase(force: force);
+    _backupInProgress = backup;
+    try {
+      await backup;
+    } finally {
+      _backupInProgress = null;
+    }
+  }
+
+  Future<void> _backupLocalDatabase({required bool force}) async {
+    final path = (await database).path;
+    final first = File('$path.backup-1');
+    final second = File('$path.backup-2');
+    final firstStat = await first.stat();
+    final secondStat = await second.stat();
+    final firstIsOlder = firstStat.type == FileSystemEntityType.notFound ||
+        (secondStat.type != FileSystemEntityType.notFound &&
+            firstStat.modified.isBefore(secondStat.modified));
+    final destination = firstIsOlder ? first : second;
+    final newest = firstIsOlder ? secondStat : firstStat;
+    if (!force &&
+        newest.type == FileSystemEntityType.file &&
+        DateTime.now().difference(newest.modified) < _backupInterval) {
+      return;
+    }
+
+    final key = await _loadOrCreateEncryptionKey(path);
+    final temporaryDirectory = await Directory(dirname(path))
+        .createTemp('.pos-backup-');
+    try {
+      final snapshot = join(temporaryDirectory.path, 'snapshot.db');
+      await _exportVerifiedSnapshot(path, key, snapshot);
+      await File(snapshot).rename(destination.path);
+    } finally {
+      await temporaryDirectory.delete(recursive: true);
+    }
+  }
+
+  static const _needsLiveAcknowledgement = '''
+    o.is_synced IS NOT 1 OR COALESCE(CAST(o.server_id AS INTEGER), 0) <= 0
+    OR EXISTS (
+      SELECT 1 FROM payments p
+      WHERE p.order_uuid = o.uuid AND p.is_synced IS NOT 1
+    )
+  ''';
+
+  /// Archives all orders for completed business days with unresolved sales.
+  /// Fully acknowledged days do not need a new offline archive.
+  Future<void> archiveCompletedOrderDays({
+    required int openingMinutes,
+    required DateTime now,
+  }) async {
+    if (_isMasterStaging || _inspectPlaintextDatabase) return;
+    if (openingMinutes < 0 || openingMinutes >= 24 * 60) {
+      throw ArgumentError.value(openingMinutes, 'openingMinutes');
+    }
+
+    final path = (await database).path;
+    final key = await _loadOrCreateEncryptionKey(path);
+    final directory = Directory(join(dirname(path), 'daily-order-backups'));
+    // SQLite treats unzoned timestamps as written. Convert explicitly zoned
+    // timestamps to local wall time before applying the opening-time offset.
+    const timestamp = 'COALESCE(NULLIF(o.created_at, \'\'), o.updated_at)';
+    const businessDay = '''
+      date(CASE
+        WHEN upper(substr($timestamp, -1)) = 'Z'
+          OR instr(substr($timestamp, 11), '+') > 0
+          OR instr(substr($timestamp, 11), '-') > 0
+        THEN datetime($timestamp, 'localtime')
+        ELSE $timestamp
+      END, ?)
+    ''';
+    final offset = '-$openingMinutes minutes';
+    final localNow = now.toLocal();
+    final opening = DateTime(
+      localNow.year,
+      localNow.month,
+      localNow.day,
+      openingMinutes ~/ 60,
+      openingMinutes % 60,
+    );
+    final currentDay = localNow.isBefore(opening)
+        ? DateTime(opening.year, opening.month, opening.day - 1)
+        : opening;
+    final currentDate = currentDay.toIso8601String().substring(0, 10);
+    final source = await _openBackupConnection(path, key);
+    try {
+      final days = await source.rawQuery('''
+        SELECT DISTINCT $businessDay AS business_date
+        FROM orders o
+        WHERE business_date < ? AND ($_needsLiveAcknowledgement)
+        ORDER BY business_date
+      ''', [offset, currentDate]);
+      if (days.isEmpty) return;
+
+      await directory.create(recursive: true);
+      for (final row in days) {
+        final day = row['business_date'] as String;
+        final destination = File(
+          join(directory.path, 'orders-${day}_open-$openingMinutes.db'),
+        );
+        if (await destination.exists()) continue;
+        final temporary = await directory.createTemp('.pending-');
+        try {
+          final snapshot = join(temporary.path, 'orders.db');
+          await source.execute(
+            "ATTACH DATABASE ? AS daily_archive KEY \"x'$key'\"",
+            [snapshot],
+          );
+          try {
+            await source.execute('PRAGMA daily_archive.synchronous = EXTRA');
+            await source.transaction((txn) async {
+              const tables = ['orders', 'order_items', 'payments'];
+              final definitions = await txn.rawQuery(
+                "SELECT name, sql FROM main.sqlite_master WHERE type = 'table' "
+                'AND name IN (?, ?, ?)',
+                tables,
+              );
+              final schema = {
+                for (final definition in definitions)
+                  definition['name']: definition['sql'] as String,
+              };
+              for (final table in tables) {
+                await txn.execute(
+                  schema[table]!.replaceFirst(
+                    RegExp(r'^CREATE TABLE\s+', caseSensitive: false),
+                    'CREATE TABLE daily_archive.',
+                  ),
+                );
+              }
+
+              await txn.execute('''
+                INSERT INTO daily_archive.orders
+                SELECT o.* FROM main.orders o WHERE $businessDay = ?
+              ''', [offset, day]);
+              for (final table in tables.skip(1)) {
+                await txn.execute('''
+                  INSERT INTO daily_archive.$table
+                  SELECT child.* FROM main.$table child
+                  JOIN daily_archive.orders archived
+                    ON archived.uuid = child.order_uuid
+                ''');
+              }
+              await txn.execute('''
+                CREATE TABLE daily_archive.archive_metadata (
+                  format_version INTEGER NOT NULL,
+                  business_date TEXT NOT NULL,
+                  opening_minutes INTEGER NOT NULL,
+                  exported_at_utc TEXT NOT NULL
+                )
+              ''');
+              await txn.rawInsert(
+                'INSERT INTO daily_archive.archive_metadata VALUES (?, ?, ?, ?)',
+                [1, day, openingMinutes, now.toUtc().toIso8601String()],
+              );
+            });
+          } finally {
+            await source.execute('DETACH DATABASE daily_archive');
+          }
+
+          final verification = await _openBackupConnection(
+            snapshot,
+            key,
+            readOnly: true,
+          );
+          try {
+            await _verifySnapshotIntegrity(verification);
+            if ((await verification.rawQuery('PRAGMA foreign_key_check'))
+                .isNotEmpty) {
+              throw StateError('Daily order archive contains orphaned records.');
+            }
+          } finally {
+            await verification.close();
+          }
+          await File(snapshot).rename(destination.path);
+        } finally {
+          await temporary.delete(recursive: true);
+        }
+      }
+    } finally {
+      await source.close();
+    }
+  }
+
+  /// Clears verified backups whose sales are all acknowledged locally.
+  Future<void> clearAcknowledgedOrderBackups() async {
+    if (_isMasterStaging || _inspectPlaintextDatabase) return;
+    final cutoff = DateTime.now();
+    while (_backupInProgress != null) {
+      await _backupInProgress;
+    }
+    final cleanup = _clearAcknowledgedOrderBackups(cutoff);
+    _backupInProgress = cleanup;
+    try {
+      await cleanup;
+    } finally {
+      _backupInProgress = null;
+    }
+  }
+
+  Future<void> _clearAcknowledgedOrderBackups(DateTime cutoff) async {
+    final path = await _recoveryLivePath();
+    final snapshots = await findRecoverySnapshots();
+    final archives = <File>[];
+    final patterns = {
+      'daily-order-backups': RegExp(r'^orders-\d{4}-\d{2}-\d{2}_open-\d+\.db$'),
+      'test-order-backups': RegExp(r'^orders-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-00Z\.db$'),
+    };
+    for (final folder in patterns.entries) {
+      final directory = Directory(join(dirname(path), folder.key));
+      if (!await directory.exists()) continue;
+      await for (final entry in directory.list(followLinks: false)) {
+        if (entry is File && folder.value.hasMatch(basename(entry.path))) {
+          archives.add(entry);
+        }
+      }
+    }
+    if (snapshots.isEmpty && archives.isEmpty) return;
+
+    final key = await _loadOrCreateEncryptionKey(path);
+    final source = await _openBackupConnection(path, key);
+    try {
+      if ((await source.rawQuery('''
+        SELECT 1 FROM orders o WHERE $_needsLiveAcknowledgement
+        UNION ALL SELECT 1 FROM payments WHERE is_synced IS NOT 1
+        LIMIT 1
+      ''')).isNotEmpty) {
+        return;
+      }
+
+      for (final entry in [...snapshots, ...archives]) {
+        if (await FileSystemEntity.type(entry.path, followLinks: false) !=
+                FileSystemEntityType.file ||
+            (await entry.lastModified()).isAfter(cutoff)) {
+          continue;
+        }
+
+        await source.execute(
+          "ATTACH DATABASE ? AS archived_orders KEY \"x'$key'\"",
+          [entry.path],
+        );
+        final bool allAcknowledged;
+        try {
+          final integrity = await source.rawQuery(
+            'PRAGMA archived_orders.integrity_check',
+          );
+          if (integrity.length != 1 || integrity.single.values.single != 'ok') {
+            continue;
+          }
+          if (archives.contains(entry)) {
+            final metadata = await source.rawQuery(
+              'SELECT format_version FROM archived_orders.archive_metadata',
+            );
+            if (metadata.length != 1 || metadata.single['format_version'] != 1) {
+              continue;
+            }
+          }
+          final unresolved = await source.rawQuery('''
+            SELECT 1 FROM archived_orders.orders a
+            WHERE NOT EXISTS (
+              SELECT 1 FROM main.orders o
+              WHERE o.uuid = a.uuid AND o.created_at IS a.created_at
+                AND NOT ($_needsLiveAcknowledgement)
+            )
+            UNION ALL
+            SELECT 1 FROM archived_orders.payments a
+            WHERE NOT EXISTS (
+              SELECT 1 FROM main.payments p
+              WHERE p.id = a.id AND p.order_uuid = a.order_uuid
+                AND p.created_at IS a.created_at
+                AND p.transaction_id IS a.transaction_id
+                AND p.amount IS a.amount AND p.method IS a.method
+                AND p.cash_ledger_id IS a.cash_ledger_id
+                AND p.bank_ledger_id IS a.bank_ledger_id
+                AND p.discount_amount IS a.discount_amount
+                AND p.is_synced = 1
+            )
+            LIMIT 1
+          ''');
+          allAcknowledged = unresolved.isEmpty;
+        } finally {
+          await source.execute('DETACH DATABASE archived_orders');
+        }
+        if (allAcknowledged) await entry.delete();
+      }
+    } finally {
+      await source.close();
+    }
+  }
+
+  Future<void> verifyStartupDatabase() async {
+    // A closed cached handle can also occur in recovery tests.
+    if (_database?.isOpen == false) {
+      _database = null;
+      _databaseFuture = null;
+    }
+    final db = await database;
+    try {
+      final check = await db.rawQuery('PRAGMA quick_check');
+      if (check.length != 1 || check.single.values.single != 'ok') {
+        throw StateError('The local database failed its integrity check.');
+      }
+    } catch (_) {
+      await db.close();
+      _database = null;
+      _databaseFuture = null;
+      rethrow;
+    }
+  }
+
+  Future<String> _recoveryLivePath() async => join(
+    _databasesDirectory ?? await databaseFactoryFfi.getDatabasesPath(),
+    'pos_app.db',
+  );
+
+  Future<List<File>> findRecoverySnapshots() async {
+    if (_inspectPlaintextDatabase) return [];
+    final path = await _recoveryLivePath();
+    final files = <File>[];
+    for (final slot in [1, 2]) {
+      final file = File('$path.backup-$slot');
+      if (await file.exists()) files.add(file);
+    }
+    return files;
+  }
+
+  Future<({int orders, int payments, int pending})> verifyRecoverySnapshot(
+    File file,
+  ) async {
+    if (!await file.exists()) throw StateError('The backup file is missing.');
+    final key = await _secureStorage.read(key: _databaseKeyName);
+    if (key == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(key)) {
+      throw StateError('The original database encryption key is unavailable.');
+    }
+
+    final db = await _openBackupConnection(file.path, key, readOnly: true);
+    try {
+      await _verifySnapshotIntegrity(db);
+      // An order-only archive does not have the app's catalog or settings.
+      await db.query('app_settings', limit: 0);
+      await db.query('products', limit: 0);
+      await db.query('order_items', limit: 0);
+      final row = (await db.rawQuery('''
+        SELECT (SELECT COUNT(*) FROM orders) AS orders,
+               (SELECT COUNT(*) FROM payments) AS payments,
+               (SELECT COUNT(*) FROM orders
+                WHERE is_synced IS NOT 1 OR hub_synced IS NOT 1)
+             + (SELECT COUNT(*) FROM payments WHERE is_synced IS NOT 1)
+                 AS pending
+      ''')).single;
+      return (
+        orders: row['orders'] as int,
+        payments: row['payments'] as int,
+        pending: row['pending'] as int,
+      );
+    } finally {
+      await db.close();
+    }
+  }
+
+  Future<void> restoreRecoverySnapshot(File source) async {
+    if (_inspectPlaintextDatabase) {
+      throw StateError('Recovery is unavailable in plaintext inspection mode.');
+    }
+    if (_database?.isOpen == true || _databaseFuture != null) {
+      throw StateError('Recovery must run before the active database opens.');
+    }
+
+    final path = await _recoveryLivePath();
+    if (equals(normalize(absolute(source.path)), normalize(absolute(path)))) {
+      throw ArgumentError('Choose a backup file.');
+    }
+    final parent = Directory(dirname(path));
+    final staging = await parent.createTemp('.pos-restore-');
+    try {
+      final candidate = await source.copy(join(staging.path, 'candidate.db'));
+      final summary = await verifyRecoverySnapshot(candidate);
+      if (summary.pending != 0) {
+        throw StateError('This backup has records that need reconciliation.');
+      }
+
+      final preserved = await parent.createTemp('database-before-restore-');
+      const sidecars = ['-wal', '-shm', '-journal'];
+      for (final suffix in ['', ...sidecars]) {
+        final original = File('$path$suffix');
+        if (await original.exists()) {
+          await original.copy(join(preserved.path, 'pos_app.db$suffix'));
+        }
+      }
+      for (final suffix in sidecars) {
+        final original = File('$path$suffix');
+        if (await original.exists()) await original.delete();
+      }
+      await candidate.rename(path);
+    } finally {
+      await staging.delete(recursive: true);
+    }
+  }
+
+  /// Reads the latest archive without opening the active database.
+  Future<({
+    String fileName,
+    int acknowledgedOrders,
+    int ordersToVerify,
+    int acknowledgedPayments,
+    int paymentsToVerify,
+    int ordersPendingHub,
+  })?> inspectLatestOrderBackup() async {
+    if (_inspectPlaintextDatabase) return null;
+    final dbDirectory =
+        _databasesDirectory ?? await databaseFactoryFfi.getDatabasesPath();
+    const backupFolders = ['daily-order-backups'];
+    File? latest;
+    DateTime? latestModified;
+    for (final folder in backupFolders) {
+      final directory = Directory(join(dbDirectory, folder));
+      if (!await directory.exists()) continue;
+      await for (final entry in directory.list(followLinks: false)) {
+        if (entry is! File ||
+            !basename(entry.path).startsWith('orders-') ||
+            extension(entry.path) != '.db') {
+          continue;
+        }
+        final modified = await entry.lastModified();
+        if (latest == null ||
+            modified.isAfter(latestModified!) ||
+            (modified == latestModified &&
+                basename(entry.path).compareTo(basename(latest.path)) > 0)) {
+          latest = entry;
+          latestModified = modified;
+        }
+      }
+    }
+    if (latest == null) return null;
+
+    final key = await _secureStorage.read(key: _databaseKeyName);
+    if (key == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(key)) {
+      throw StateError('The original database encryption key is unavailable.');
+    }
+    final archive = await _openBackupConnection(latest.path, key, readOnly: true);
+    try {
+      await _verifySnapshotIntegrity(archive);
+      final metadata = await archive.query('archive_metadata');
+      if (metadata.length != 1 || metadata.single['format_version'] != 1) {
+        throw StateError('Unsupported order backup format.');
+      }
+      final orderFlags = (await archive.rawQuery('''
+        SELECT COUNT(*) AS total,
+               COUNT(CASE WHEN is_synced = 1 THEN 1 END) AS acknowledged,
+               COUNT(CASE WHEN hub_synced = 0 THEN 1 END) AS pending_hub
+        FROM orders
+      ''')).single;
+      final paymentFlags = (await archive.rawQuery('''
+        SELECT COUNT(*) AS total,
+               COUNT(CASE WHEN is_synced = 1 THEN 1 END) AS acknowledged
+        FROM payments
+      ''')).single;
+      final acknowledgedOrders = orderFlags['acknowledged'] as int;
+      final acknowledgedPayments = paymentFlags['acknowledged'] as int;
+      return (
+        fileName: basename(latest.path),
+        acknowledgedOrders: acknowledgedOrders,
+        ordersToVerify: (orderFlags['total'] as int) - acknowledgedOrders,
+        acknowledgedPayments: acknowledgedPayments,
+        paymentsToVerify: (paymentFlags['total'] as int) - acknowledgedPayments,
+        ordersPendingHub: orderFlags['pending_hub'] as int,
+      );
+    } finally {
+      await archive.close();
+    }
+  }
+
+  /// Exercises corruption and restore against a private copy in debug builds.
+  Future<({int orders, int items, int payments})> runDatabaseRecoveryDrill() async {
+    if (!kDebugMode || _isMasterStaging) {
+      throw StateError('The database recovery drill requires a debug build.');
+    }
+
+    if (_inspectPlaintextDatabase) {
+      throw StateError('Recovery drills require an encrypted database.');
+    }
+
+    final livePath = (await database).path;
+    final key = await _loadOrCreateEncryptionKey(livePath);
+    final directory = await Directory(dirname(livePath)).createTemp('.pos-drill-');
+    try {
+      final snapshot = join(directory.path, 'backup.db');
+      final copy = join(directory.path, 'test.db');
+      await _exportVerifiedSnapshot(livePath, key, snapshot);
+      final expected = await _recoveryDrillCounts(snapshot, key);
+      await File(snapshot).copy(copy);
+
+      // Damage the disposable file after every handle to it has closed.
+      await File(copy).writeAsBytes(List<int>.filled(4096, 0xff), flush: true);
+      if (await _canOpenDatabase(copy, key: key)) {
+        throw StateError('The damaged test database unexpectedly opened.');
+      }
+
+      await File(snapshot).copy(copy);
+      final restored = await _recoveryDrillCounts(copy, key);
+      if (restored != expected) {
+        throw StateError('The restored order, item, or payment count differs.');
+      }
+      return restored;
+    } finally {
+      await directory.delete(recursive: true);
+    }
+  }
+
+  /// Kills the debug process during a real SQLite write and verifies on relaunch.
+  Future<({int orders, int items, int payments})> runHardDatabaseCrashDrill() async {
+    if (!kDebugMode || !Platform.isAndroid || _isMasterStaging) {
+      throw StateError('The hard crash drill requires an Android debug build.');
+    }
+
+    if (_inspectPlaintextDatabase) {
+      throw StateError('Recovery drills require an encrypted database.');
+    }
+
+    final livePath = (await database).path;
+    final key = await _loadOrCreateEncryptionKey(livePath);
+    final directory = Directory(join(dirname(livePath), '.pos-hard-crash'));
+    final baseline = join(directory.path, 'baseline.db');
+    final copy = join(directory.path, 'test.db');
+    final marker = File(join(directory.path, 'interrupted'));
+    if (await marker.exists()) {
+      if (await marker.readAsString() == pid.toString()) {
+        throw StateError('Restart the app process before checking recovery.');
+      }
+      // A writable open lets SQLite replay the hot rollback journal.
+      final db = await _openBackupConnection(copy, key);
+      try {
+        final probe = (await db.query('crash_probe')).single;
+        if (probe['state'] != 'committed' || probe['payload'] != null) {
+          throw StateError('SQLite did not roll back the interrupted write.');
+        }
+      } finally {
+        await db.close();
+      }
+      final recovered = await _recoveryDrillCounts(copy, key);
+      if (recovered != await _recoveryDrillCounts(baseline, key)) {
+        throw StateError('Recovered counts differ from the pre-crash snapshot.');
+      }
+      await directory.delete(recursive: true);
+      return recovered;
+    }
+
+    if (await directory.exists()) await directory.delete(recursive: true);
+    await directory.create();
+    try {
+      await _exportVerifiedSnapshot(livePath, key, baseline);
+      await File(baseline).copy(copy);
+      final db = await _openBackupConnection(copy, key);
+      try {
+        await db.rawQuery('PRAGMA journal_mode = DELETE');
+        await db.execute('PRAGMA cache_size = 8');
+        await db.execute('PRAGMA cache_spill = ON');
+        await db.execute('CREATE TABLE crash_probe (state TEXT, payload BLOB)');
+        await db.insert('crash_probe', {'state': 'committed'});
+        await db.transaction((txn) async {
+          await txn.delete('payments');
+          await txn.execute(
+            "UPDATE crash_probe SET state = 'uncommitted', payload = randomblob(1048576)",
+          );
+          final journal = File('$copy-journal');
+          if (!await journal.exists() || await journal.length() <= 512) {
+            throw StateError('SQLite did not write a rollback journal.');
+          }
+          await marker.writeAsString(pid.toString(), flush: true);
+          if (!Process.killPid(pid, ProcessSignal.sigkill)) {
+            throw StateError('Could not kill the debug app process.');
+          }
+          await Future<void>.delayed(const Duration(seconds: 1));
+          throw StateError('The app process survived the kill signal.');
+        });
+      } finally {
+        await db.close();
+      }
+      throw StateError('The crash drill transaction unexpectedly completed.');
+    } catch (_) {
+      await directory.delete(recursive: true);
+      rethrow;
+    }
+  }
+
+  Future<({int orders, int items, int payments})> _recoveryDrillCounts(
+    String path,
+    String key,
+  ) async {
+    final db = await _openBackupConnection(path, key, readOnly: true);
+    try {
+      await _verifySnapshotIntegrity(db);
+      Future<int> count(String table) async =>
+          (await db.rawQuery('SELECT COUNT(*) FROM $table')).single.values.single as int;
+      return (
+        orders: await count('orders'),
+        items: await count('order_items'),
+        payments: await count('payments'),
+      );
+    } finally {
+      await db.close();
+    }
+  }
+
+  Future<void> _exportVerifiedSnapshot(String path, String key, String snapshot) async {
+    final source = await _openBackupConnection(path, key);
+    try {
+      await source.execute(
+        "ATTACH DATABASE ? AS snapshot KEY \"x'$key'\"",
+        [snapshot],
+      );
+      await source.execute('PRAGMA snapshot.synchronous = EXTRA');
+      await source.transaction((txn) async {
+        final versionRows = await txn.rawQuery('PRAGMA main.user_version');
+        final version = versionRows.single.values.single as int;
+        await txn.rawQuery("SELECT sqlcipher_export('snapshot', 'main')");
+        await txn.execute('PRAGMA snapshot.user_version = $version');
+      });
+    } finally {
+      await source.close();
+    }
+
+    final verification = await _openBackupConnection(
+      snapshot,
+      key,
+      readOnly: true,
+    );
+    try {
+      await _verifySnapshotIntegrity(verification);
+    } finally {
+      await verification.close();
+    }
+  }
+
+  Future<void> _verifySnapshotIntegrity(Database db) async {
+    final result = await db.rawQuery('PRAGMA integrity_check');
+    if (result.length != 1 || result.single.values.single != 'ok') {
+      throw StateError('Local database backup failed its integrity check.');
+    }
+  }
+
+  Future<Database> _openBackupConnection(
+    String path,
+    String key, {
+    bool readOnly = false,
+  }) =>
+      databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          readOnly: readOnly,
+          singleInstance: false,
+          onConfigure: (db) => _configureEncryptedDatabase(db, key),
+        ),
+      );
 
   Future<bool> _hasCipherSupport(Database db) async {
     final rows = await db.rawQuery('PRAGMA cipher_version');
     return rows.isNotEmpty && rows.first.values.first?.toString().isNotEmpty == true;
   }
 
-  Future<bool> _canOpenDatabase(String path, {String? key}) async {
+  Future<bool> _canOpenDatabase(
+    String path, {
+    String? key,
+    bool recoverJournal = false,
+  }) async {
     if (!await File(path).exists()) return false;
     Database? db;
     try {
       db = await databaseFactoryFfi.openDatabase(
         path,
         options: OpenDatabaseOptions(
-          readOnly: true,
+          readOnly: !recoverJournal,
           singleInstance: false,
           onConfigure: key == null ? null : (db) => _configureEncryptedDatabase(db, key),
         ),
@@ -274,8 +975,9 @@ class DatabaseHelper {
   Future<void> _encryptExistingDatabase(String path, String key) async {
     final databaseFile = File(path);
     if (!await databaseFile.exists()) return;
-    if (await _canOpenDatabase(path, key: key)) return;
-    if (!await _canOpenDatabase(path, key: null)) {
+    // SQLite needs a writable handle to replay an interrupted write at startup.
+    if (await _canOpenDatabase(path, key: key, recoverJournal: true)) return;
+    if (!await _canOpenDatabase(path, key: null, recoverJournal: true)) {
       throw StateError(
         'The local database cannot be opened with its stored key or as a '
         'legacy SQLite database. The file was left untouched.',
@@ -366,6 +1068,16 @@ class DatabaseHelper {
     if (!cols.contains('updated_at')) {
       await db.execute('ALTER TABLE orders ADD COLUMN updated_at TEXT');
     }
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS orders_server_id_idx ON orders(server_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS order_items_order_uuid_idx ON order_items(order_uuid)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS payments_order_uuid_created_at_idx '
+      'ON payments(order_uuid, created_at)',
+    );
   }
 
   Future<void> mergeTokenPrinterAssignments(
@@ -624,6 +1336,9 @@ class DatabaseHelper {
         );
       } catch (e) {}
     }
+    if (oldVersion < 25) {
+      await db.execute('ALTER TABLE captains ADD COLUMN ledger_pos_usr_id INTEGER');
+    }
   }
 
   Future _createDB(Database db, int version) async {
@@ -876,7 +1591,8 @@ CREATE TABLE orders (
       CREATE TABLE captains (
         ledger_id INTEGER PRIMARY KEY,
         ledger_name TEXT,
-        ledg_name_only TEXT
+        ledg_name_only TEXT,
+        ledger_pos_usr_id INTEGER
       )
     ''');
   }
@@ -938,6 +1654,9 @@ CREATE TABLE orders (
           'ledger_id': _toInt(captain['ledger_id']),
           'ledger_name': captain['ledger_name'],
           'ledg_name_only': captain['ledg_name_only'],
+          'ledger_pos_usr_id': int.tryParse(
+            captain['ledger_pos_usr_id']?.toString() ?? '',
+          ),
         }, conflictAlgorithm: ConflictAlgorithm.replace);
       }
       await batch.commit(noResult: true);
@@ -1232,6 +1951,66 @@ CREATE TABLE orders (
     return count;
   }
 
+  Future<void> cacheConfirmedSettlement({
+    required String originalId,
+    required String serverId,
+    required Map<String, dynamic> preview,
+    required String createdAt,
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'orders',
+        where: 'uuid IN (?, ?) OR server_id IN (?, ?)',
+        whereArgs: [originalId, serverId, originalId, serverId],
+      );
+      final invNo = preview['sales_odr_inv_no']?.toString() ?? '';
+      final branchInv = (preview['sales_odr_sales_branch_inv'] ??
+              preview['sales_odr_branch_inv'] ??
+              preview['sales_branch_inv'])
+          ?.toString();
+      final values = <String, Object?>{
+        'server_id': serverId,
+        if (invNo.isNotEmpty) 'inv_no': invNo,
+        if (branchInv != null && branchInv.isNotEmpty) 'branch_inv': branchInv,
+        'order_type_id': _toInt(preview['sales_odr_order_type']),
+        'table_id': preview['sales_odr_table_id']?.toString(),
+        'customer_name': (preview['sq_cust_name'] ??
+                preview['sales_odr_table_name'] ??
+                preview['customer_name'] ??
+                preview['ledger_name'])
+            ?.toString(),
+        'total_amount': _toDouble(preview['sales_odr_total']),
+        'total_tax': _toDouble(preview['sales_odr_tax']),
+        'status': 'paid',
+        'is_synced': 1,
+        'hub_synced': 1,
+        'created_at': createdAt,
+        'updated_at': DateTime.now().toIso8601String(),
+        'payload': jsonEncode(preview),
+      };
+
+      if (rows.isEmpty) {
+        await txn.insert('orders', {...values, 'uuid': serverId});
+      } else {
+        for (final row in rows) {
+          await txn.update(
+            'orders',
+            values,
+            where: 'uuid = ?',
+            whereArgs: [row['uuid']],
+          );
+          await txn.update(
+            'payments',
+            {'is_synced': 1},
+            where: 'order_uuid = ? AND is_synced = 0',
+            whereArgs: [row['uuid']],
+          );
+        }
+      }
+    });
+  }
+
   Future<void> cacheServerOrders(
     List<dynamic> serverOrders, {
     bool isSold = false,
@@ -1287,7 +2066,7 @@ CREATE TABLE orders (
 
         final existing = await txn.query(
           'orders',
-          columns: ['uuid', 'is_synced', 'hub_synced', 'payload', 'total_amount'],
+          columns: ['uuid', 'is_synced', 'hub_synced', 'payload', 'total_amount', 'status'],
           where: "server_id = ? OR uuid = ? OR (inv_no = ? AND inv_no != '')",
           whereArgs: [serverId, serverId, invNo],
           limit: 1,
@@ -1296,6 +2075,10 @@ CREATE TABLE orders (
         if (existing.isNotEmpty) {
           final row = existing.first;
           if (row['is_synced'] != 1 || row['hub_synced'] == 0) continue;
+          if (row['status'] == 'paid' && status != 'paid' &&
+              status != 'cancelled') {
+            continue;
+          }
 
           final oldPayload = row['payload'] as String? ?? '';
           final hasDetail = oldPayload.contains('"sales_order_sub"') ||
@@ -1424,8 +2207,11 @@ CREATE TABLE orders (
     bool refreshingCache = false,
   }) async {
     final db = await instance.database;
+    final paidGuard = status == 'paid' || status == 'cancelled'
+        ? ''
+        : " AND COALESCE(status, '') != 'paid'";
     final cacheGuard = refreshingCache
-        ? ''' AND is_synced = 1 AND hub_synced = 1 AND NOT EXISTS (
+        ? '''$paidGuard AND is_synced = 1 AND hub_synced = 1 AND NOT EXISTS (
               SELECT 1 FROM payments p
               WHERE p.is_synced = 0
                 AND p.order_uuid IN (orders.uuid, orders.server_id)
@@ -1455,6 +2241,48 @@ CREATE TABLE orders (
       );
     }
     return count;
+  }
+
+  /// Inserts a host order once and commits its items and sequence together.
+  Future<({Map<String, Object?> order, bool created})> createHostOrder(
+    Map<String, dynamic> order,
+    List<Map<String, dynamic>> items,
+  ) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final uuid = order['uuid'] as String;
+      final existing = await txn.query(
+        'orders',
+        where: 'uuid = ?',
+        whereArgs: [uuid],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        return (order: existing.single, created: false);
+      }
+
+      final saved = <String, Object?>{
+        ...order,
+        'updated_at': order['created_at'],
+        'offline_seq': await _getNextOfflineSeq(txn),
+      };
+      await txn.insert('orders', saved);
+      await _insertOrderItems(txn, uuid, items);
+      return (order: saved, created: true);
+    });
+  }
+
+  Future<void> _insertOrderItems(
+    Transaction txn,
+    String uuid,
+    List<Map<String, dynamic>> items,
+  ) async {
+    if (items.isEmpty) return;
+    final batch = txn.batch();
+    for (final item in items) {
+      batch.insert('order_items', {...item, 'order_uuid': uuid});
+    }
+    await batch.commit(noResult: true);
   }
 
   Future<void> saveOrderOffline(
@@ -1506,10 +2334,7 @@ CREATE TABLE orders (
         where: 'order_uuid = ?',
         whereArgs: [targetUuid],
       );
-      for (var item in itemValues) {
-        item['order_uuid'] = targetUuid;
-        await txn.insert('order_items', item);
-      }
+      await _insertOrderItems(txn, targetUuid, itemValues);
     });
   }
 
@@ -1643,10 +2468,69 @@ CREATE TABLE orders (
     return max;
   }
 
-  Future<int> getPendingSyncTotal() async {
-    final db = await instance.database;
+  Future<int> getPendingSyncTotal({bool usesHub = false}) async {
+    return _countPendingSales(await database, usesHub: usesHub);
+  }
+
+  Future<int> clearUserData({
+    required bool usesHub,
+    bool keepPendingSales = false,
+    bool clearBranch = false,
+  }) async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final pending = await _countPendingSales(txn, usesHub: usesHub);
+      if (pending > 0 && (clearBranch || !keepPendingSales)) return pending;
+
+      final tables = await txn.query(
+        'sqlite_master',
+        columns: ['name'],
+        where: 'type = ?',
+        whereArgs: ['table'],
+      );
+      const printerTables = {'token_printer_assignments', 'category_printers'};
+      const salesTables = ['order_items', 'payments', 'orders'];
+      if (pending == 0) {
+        for (final table in salesTables) {
+          await txn.delete(table);
+        }
+      }
+      for (final row in tables) {
+        final name = row['name'] as String;
+        if (name.startsWith('sqlite_') || name == 'android_metadata') continue;
+        if (salesTables.contains(name) ||
+            (!clearBranch && printerTables.contains(name))) {
+          continue;
+        }
+        if (name == 'app_settings') {
+          final retainedKeys = [
+            if (!clearBranch) ...['receipt_printer_*', 'receipt_paper_width'],
+            'local_inv_seq_*',
+            'local_so_seq_*',
+            if (pending > 0) ...['sync_step1_*', 'reserved_inv_*'],
+          ];
+          await txn.delete(
+            name,
+            where: List.filled(retainedKeys.length, 'key NOT GLOB ?').join(' AND '),
+            whereArgs: retainedKeys,
+          );
+        } else {
+          await txn.delete(name);
+        }
+      }
+      return pending;
+    });
+  }
+
+  Future<int> _countPendingSales(
+    DatabaseExecutor db, {
+    required bool usesHub,
+  }) async {
+    final orderFilter = usesHub
+        ? 'hub_synced = 0'
+        : 'is_synced = 0 OR hub_synced = 0';
     final o = await db.rawQuery(
-      'SELECT COUNT(*) AS c FROM orders WHERE is_synced = 0 OR hub_synced = 0',
+      'SELECT COUNT(*) AS c FROM orders WHERE $orderFilter',
     );
     final p = await db.rawQuery(
       'SELECT COUNT(*) AS c FROM payments WHERE is_synced = 0',
@@ -2477,25 +3361,22 @@ CREATE TABLE orders (
   }
 
   // --- Offline sequential numbering ---
-  Future<int> _getNextOfflineSeq() async {
-    final db = await instance.database;
-    return await db.transaction((txn) async {
-      final rows = await txn.query(
-        'app_settings',
-        where: 'key = ?',
-        whereArgs: ['offline_order_seq'],
-      );
-      int current = 0;
-      if (rows.isNotEmpty) {
-        current = int.tryParse(rows.first['value'].toString()) ?? 0;
-      }
-      final next = current + 1;
-      await txn.insert('app_settings', {
-        'key': 'offline_order_seq',
-        'value': next.toString(),
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
-      return next;
-    });
+  Future<int> _getNextOfflineSeq(Transaction txn) async {
+    final rows = await txn.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: ['offline_order_seq'],
+    );
+    final current = rows.isEmpty
+        ? 0
+        : int.tryParse(rows.single['value'].toString()) ?? 0;
+    final next = current + 1;
+    await txn.insert('app_settings', {
+      'key': 'offline_order_seq',
+      'value': next.toString(),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    return next;
   }
 
   Future<int?> getOfflineSeqForOrder(String uuidOrServerId) async {
@@ -2514,14 +3395,29 @@ CREATE TABLE orders (
   }
 
   Future<int> assignOfflineSeqForOrder(String uuidOrServerId) async {
-    final seq = await _getNextOfflineSeq();
     final db = await instance.database;
-    await db.update(
-      'orders',
-      {'offline_seq': seq},
-      where: 'uuid = ? OR server_id = ?',
-      whereArgs: [uuidOrServerId, uuidOrServerId],
-    );
-    return seq;
+    return db.transaction((txn) async {
+      final rows = await txn.query(
+        'orders',
+        columns: ['local_id', 'offline_seq'],
+        where: 'uuid = ? OR server_id = ?',
+        whereArgs: [uuidOrServerId, uuidOrServerId],
+        limit: 1,
+      );
+      final order = rows.firstOrNull;
+      final existing = order?['offline_seq'] as int?;
+      if (existing != null) return existing;
+
+      final seq = await _getNextOfflineSeq(txn);
+      // Printing can also request a fallback number for a remote-only order.
+      if (order == null) return seq;
+      await txn.update(
+        'orders',
+        {'offline_seq': seq},
+        where: 'local_id = ?',
+        whereArgs: [order['local_id']],
+      );
+      return seq;
+    });
   }
 }

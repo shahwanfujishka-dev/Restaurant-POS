@@ -1,13 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-
 import 'package:flutter/foundation.dart';
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
-
+import 'package:uuid/uuid.dart';
 import '../Device_Roles/device_roles.dart';
+import '../utils/AppState.dart';
 import 'api_endpoints.dart';
 import 'database_helper.dart';
 import 'local_hub_network.dart';
@@ -25,16 +25,24 @@ class LocalHubServer {
   int get port => _server?.port ?? defaultPort;
   bool get isRunning => _server != null;
   String? get hostAddress => lanIp;
+  int _activeDataRequests = 0;
+  bool get hasActiveDataRequests => _activeDataRequests > 0;
   final Map<String, String> _deviceTokens = {};
   final Map<String, Map<String, dynamic>> _deviceInfo = {}; // ← new
 
   List<Map<String, dynamic>> get connectedDevices => // ← new
       _deviceInfo.values.toList();
 
+  void clearRegistrations() {
+    _deviceTokens.clear();
+    _deviceInfo.clear();
+  }
+
   bool _isAuthorized(Request request) {
     final authorization = request.headers['authorization'];
-    if (authorization == null || !authorization.startsWith('Bearer '))
+    if (authorization == null || !authorization.startsWith('Bearer ')) {
       return false;
+    }
     final token = authorization.substring(7).trim();
     return token.isNotEmpty && _deviceTokens.containsValue(token);
   }
@@ -48,10 +56,12 @@ class LocalHubServer {
   }
 
   Future<void> start() async {
-    if (_server != null) return;
-    if (kIsWeb) return;
+    if (_server != null || kIsWeb || AppState.isCaptain) return;
 
     try {
+      if (DeviceConfig.deviceId.isEmpty) {
+        await DeviceConfig.setDeviceId(const Uuid().v4());
+      }
       final router = Router();
 
       router.get(ApiEndpoints.hubStatus, (Request request) {
@@ -162,9 +172,6 @@ class LocalHubServer {
         }
         try {
           final body = await _readJson(request);
-          debugPrint(
-            '[LocalHubServer] POST /orders/create body: ${jsonEncode(body)}',
-          );
           final result = await LocalHubOrderService.instance.createOrder(
             payload: body,
           );
@@ -183,9 +190,6 @@ class LocalHubServer {
         }
         try {
           final body = await _readJson(request);
-          debugPrint(
-            '[LocalHubServer] POST /orders/update body: ${jsonEncode(body)}',
-          );
           final result = await LocalHubOrderService.instance.updateOrder(
             payload: body,
           );
@@ -241,8 +245,9 @@ class LocalHubServer {
           return _errorResponse('Unauthorized', statusCode: 401);
         }
         try {
-          if (id == null)
+          if (id == null) {
             return _errorResponse('Order ID required', statusCode: 400);
+          }
           final result = await LocalHubOrderService.instance.getOrderDetails(
             id,
           );
@@ -362,8 +367,9 @@ class LocalHubServer {
           return _errorResponse('Unauthorized', statusCode: 401);
         }
         try {
-          if (productIdStr == null)
+          if (productIdStr == null) {
             return _errorResponse('Product ID required', statusCode: 400);
+          }
           final productId = int.tryParse(productIdStr) ?? 0;
           final result = await LocalHubOrderService.instance
               .fetchMasterProductUnits(productId, priceGroupId);
@@ -380,13 +386,35 @@ class LocalHubServer {
       });
 
       router.post(ApiEndpoints.hubCreateKot, (Request request) async {
-        debugPrint('[LocalHubServer] POST /kot/create called');
-        return _jsonResponse({'success': true, 'message': 'KOT received'});
+        if (!_isAuthorized(request)) {
+          return _errorResponse('Unauthorized', statusCode: 401);
+        }
+        return _errorResponse(
+          'Standalone KOT submission is unavailable.',
+          statusCode: 501,
+        );
       });
 
       final handler = const Pipeline()
           .addMiddleware(logRequests())
-          .addHandler(router.call);
+          .addHandler((request) async {
+            final path = '/${request.url.path}';
+            if (path == ApiEndpoints.hubStatus || path == ApiEndpoints.hubHealth) {
+              return router.call(request);
+            }
+            final canServe = path == ApiEndpoints.hubRegisterDevice
+                ? AppState.branchToken.isNotEmpty
+                : AppState.isLoggedIn;
+            if (!canServe || AppState.isChangingUser) {
+              return _errorResponse('POS user session unavailable', statusCode: 503);
+            }
+            _activeDataRequests++;
+            try {
+              return await router.call(request);
+            } finally {
+              _activeDataRequests--;
+            }
+          });
       _server = await shelf_io.serve(
         handler,
         InternetAddress.anyIPv4,

@@ -4,8 +4,10 @@ import 'package:get/get_state_manager/src/rx_flutter/rx_disposable.dart';
 import 'package:get_storage/get_storage.dart';
 
 import '../utils/AppState.dart';
+import 'api_endpoints.dart';
 
 class ApiService extends GetxService {
+  static const _sessionVersionKey = 'posSessionVersion';
   late Dio _dio;
   final storage = GetStorage();
 
@@ -46,16 +48,29 @@ class ApiService extends GetxService {
         onRequest: (options, handler) {
           options.baseUrl = baseUrl;
           options.headers['mobileapptoken'] = AppState.token;
+          if (AppState.isChangingUser) {
+            return handler.reject(_sessionChanged(options));
+          }
+          if (AppState.isLoggedIn &&
+              options.path != ApiEndpoints.login &&
+              options.path != ApiEndpoints.branchToken) {
+            options.extra[_sessionVersionKey] = AppState.sessionVersion;
+            _addUserId(options);
+          }
 
           if (kDebugMode) {
             print(
               '🚀 [API] REQUEST: ${options.method} ${options.baseUrl}${options.path}',
             );
-            if (options.data != null) print('📦 [API] DATA: ${options.data}');
           }
           return handler.next(options);
         },
         onResponse: (response, handler) {
+          final options = response.requestOptions;
+          final version = options.extra[_sessionVersionKey];
+          if (version != null && version != AppState.sessionVersion) {
+            return handler.reject(_sessionChanged(options));
+          }
           if (kDebugMode) {
             print(
               '✅ [API] RESPONSE [${response.statusCode}] ${response.requestOptions.path}',
@@ -69,6 +84,34 @@ class ApiService extends GetxService {
         },
       ),
     );
+  }
+
+  DioException _sessionChanged(RequestOptions options) => DioException(
+    requestOptions: options,
+    type: DioExceptionType.cancel,
+    error: 'POS user session changed',
+  );
+
+  void _addUserId(RequestOptions options) {
+    final userId = int.tryParse(AppState.userId);
+    if (userId == null || userId <= 0) return;
+
+    if (options.method == 'GET' || options.method == 'HEAD') {
+      options.queryParameters['usr_id'] = userId;
+      return;
+    }
+
+    final body = options.data;
+    if (body == null) {
+      options.data = {'usr_id': userId};
+    } else if (body is Map) {
+      // Queued sales can belong to another user on a connected POS device.
+      final ownerId = int.tryParse(body['usr_id']?.toString() ?? '');
+      options.data = {
+        ...body,
+        'usr_id': ownerId != null && ownerId > 0 ? ownerId : userId,
+      };
+    }
   }
 
   Future<Response> get(

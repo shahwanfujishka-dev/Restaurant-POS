@@ -275,36 +275,38 @@ class MobileCartSummary extends StatelessWidget {
                             icon: Icons.print,
                           ),
                         ),
-                        SizedBox(width: 8.w),
-                        Expanded(
-                          child: PrimaryButton(
-                            isLoading: controller.isProcessing.value,
-                            height: 48.h,
-                            onPressed: () async {
-                              if (controller.selectedCaptainId.value == null) {
-                                showSafeSnackbar(
-                                  "Captain Required",
-                                  "Please select a captain before placing the order.",
-                                );
-                                return;
-                              }
-                              if (DeviceConfig.isOnline &&
-                                  !await NetworkHelper.hasInternetConnection()) {
-                                showSafeSnackbar(
-                                  'no_internet'.tr,
-                                  'check_network_msg'.tr,
-                                );
-                                return;
-                              }
-                              _navigateToCashier();
-                            },
-                            color: colors.isDark
-                                ? Colors.redAccent.shade700
-                                : Colors.redAccent.shade400,
-                            text: "Receipt",
-                            icon: Icons.receipt,
+                        if (!AppState.isCaptain) ...[
+                          SizedBox(width: 8.w),
+                          Expanded(
+                            child: PrimaryButton(
+                              isLoading: controller.isProcessing.value,
+                              height: 48.h,
+                              onPressed: () async {
+                                if (controller.selectedCaptainId.value == null) {
+                                  showSafeSnackbar(
+                                    "Captain Required",
+                                    "Please select a captain before placing the order.",
+                                  );
+                                  return;
+                                }
+                                if (DeviceConfig.isOnline &&
+                                    !await NetworkHelper.hasInternetConnection()) {
+                                  showSafeSnackbar(
+                                    'no_internet'.tr,
+                                    'check_network_msg'.tr,
+                                  );
+                                  return;
+                                }
+                                _navigateToCashier();
+                              },
+                              color: colors.isDark
+                                  ? Colors.redAccent.shade700
+                                  : Colors.redAccent.shade400,
+                              text: "Receipt",
+                              icon: Icons.receipt,
+                            ),
                           ),
-                        ),
+                        ],
                       ],
                     ),
                   ],

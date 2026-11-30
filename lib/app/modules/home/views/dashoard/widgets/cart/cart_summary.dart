@@ -243,35 +243,37 @@ class CartSummary extends StatelessWidget {
                       text: 'kot_and_print'.tr,
                     ),
                   ),
-                  SizedBox(width: 2.w),
-                  Expanded(
-                    child: PrimaryButton(
-                      isLoading: controller.isProcessing.value,
-                      height: 48.h,
-                      onPressed: () async {
-                        if (controller.selectedCaptainId.value == null) {
-                          showSafeSnackbar(
-                            'captain_required'.tr,
-                            'captain_required_msg'.tr,
-                          );
-                          return;
-                        }
-                        if (DeviceConfig.isOnline &&
-                            !await NetworkHelper.hasInternetConnection()) {
-                          showSafeSnackbar(
-                            'no_internet'.tr,
-                            'check_network_msg'.tr,
-                          );
-                          return;
-                        }
-                        _navigateToCashier();
-                      },
-                      color: colors.isDark
-                          ? Colors.redAccent.shade700
-                          : Colors.redAccent.shade400,
-                      text: 'receipt'.tr,
+                  if (!AppState.isCaptain) ...[
+                    SizedBox(width: 2.w),
+                    Expanded(
+                      child: PrimaryButton(
+                        isLoading: controller.isProcessing.value,
+                        height: 48.h,
+                        onPressed: () async {
+                          if (controller.selectedCaptainId.value == null) {
+                            showSafeSnackbar(
+                              'captain_required'.tr,
+                              'captain_required_msg'.tr,
+                            );
+                            return;
+                          }
+                          if (DeviceConfig.isOnline &&
+                              !await NetworkHelper.hasInternetConnection()) {
+                            showSafeSnackbar(
+                              'no_internet'.tr,
+                              'check_network_msg'.tr,
+                            );
+                            return;
+                          }
+                          _navigateToCashier();
+                        },
+                        color: colors.isDark
+                            ? Colors.redAccent.shade700
+                            : Colors.redAccent.shade400,
+                        text: 'receipt'.tr,
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
               if (controller.isEditing && !controller.isProcessing.value)

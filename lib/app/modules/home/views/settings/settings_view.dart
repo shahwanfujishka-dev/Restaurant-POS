@@ -15,6 +15,7 @@ class SettingsView extends GetView<SettingsController> {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final isCaptain = AppState.isCaptain;
     return Scaffold(
       backgroundColor: colors.bg,
       appBar: ScreenType.isMobile()
@@ -23,138 +24,180 @@ class SettingsView extends GetView<SettingsController> {
               backgroundColor: colors.isDark ? Colors.black : Colors.white,
             )
           : null,
-      body: ListView(
-        padding: EdgeInsets.all(8.w),
-        children: [
-          Text(
-            'operation_mode'.tr,
-            style: AppTypography.cardTitle.copyWith(
-              fontWeight: FontWeight.bold,
-              color: colors.text,
-            ),
-          ),
-          SizedBox(height: 12.h),
-          _buildOperationModeCard(context),
-          Obx(
-            () => SwitchListTile(
-              title: const Text('Require order printing'),
-              subtitle: Text(
-                controller.isLocalMode
-                    ? 'Print before saving orders on this device. Drafts can always be saved.'
-                    : 'Check printers before posting, then print with the server order details. Drafts can always be saved.',
+      body: Padding(
+        padding: const EdgeInsets.all(8.0),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+          children: [
+            Text(
+              'operation_mode'.tr,
+              style: AppTypography.cardTitle.copyWith(
+                fontWeight: FontWeight.bold,
+                color: colors.text,
               ),
-              value: controller.requireOrderPrinting.value,
-              onChanged: controller.setRequireOrderPrinting,
             ),
-          ),
-          Obx(() {
-            if (!controller.isLocalMode) {
-              return const SizedBox.shrink();
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(height: 24.h),
-                Text(
-                  'local_hub'.tr,
-                  style: AppTypography.cardTitle.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: colors.text,
+            SizedBox(height: 12.h),
+            _buildOperationModeCard(context),
+            Obx(() {
+              if (!controller.isLocalMode) {
+                return const SizedBox.shrink();
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(height: 24.h),
+                  Text(
+                    (isCaptain ? 'main_cashier_connection' : 'local_hub').tr,
+                    style: AppTypography.cardTitle.copyWith(
+                      fontWeight: FontWeight.bold,
+                      color: colors.text,
+                    ),
                   ),
-                ),
-                SizedBox(height: 12.h),
-                _buildLocalHubCard(context),
-              ],
-            );
-          }),
-          Obx(() {
-            if (!controller.isLocalMode) {
-              return const SizedBox.shrink();
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(height: 24.h),
-                Text(
-                  'order_visibility'.tr,
-                  style: AppTypography.cardTitle.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: colors.text,
+                  SizedBox(height: 12.h),
+                  _buildLocalHubCard(context),
+                ],
+              );
+            }),
+            Obx(() {
+              if (!controller.isLocalMode) {
+                return const SizedBox.shrink();
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(height: 24.h),
+                  Text(
+                    'order_visibility'.tr,
+                    style: AppTypography.cardTitle.copyWith(
+                      fontWeight: FontWeight.bold,
+                      color: colors.text,
+                    ),
                   ),
-                ),
-                SizedBox(height: 12.h),
-                _buildOrderVisibilityCard(context),
-              ],
-            );
-          }),
-          Obx(() {
-            if (!controller.isLocalMode) return const SizedBox.shrink();
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(height: 24.h),
-                Text(
-                  'token_reset'.tr,
-                  style: AppTypography.cardTitle.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: colors.text,
-                  ),
-                ),
-                SizedBox(height: 12.h),
-                _buildOpeningTimeCard(context),
-              ],
-            );
-          }),
-          Obx(() {
-            if (controller.isLocalMode && controller.isClient ||
-                controller.isOnlineMode) {
-              return const SizedBox.shrink();
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SizedBox(height: 24.h),
-                Text(
-                  'sync_preferences'.tr,
-                  style: AppTypography.cardTitle.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: colors.text,
-                  ),
-                ),
-                SizedBox(height: 12.h),
-                _buildSyncPreferencesCard(context),
-              ],
-            );
-          }),
-          SizedBox(height: 24.h),
-          Text(
-            'about_app'.tr,
-            style: AppTypography.cardTitle.copyWith(
-              fontWeight: FontWeight.bold,
-              color: colors.text,
+                  SizedBox(height: 12.h),
+                  _buildOrderVisibilityCard(context),
+                ],
+              );
+            }),
+            if (!isCaptain)
+              Obx(() {
+                if (!controller.isLocalMode) return const SizedBox.shrink();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(height: 24.h),
+                    Text(
+                      'token_reset'.tr,
+                      style: AppTypography.cardTitle.copyWith(
+                        fontWeight: FontWeight.bold,
+                        color: colors.text,
+                      ),
+                    ),
+                    SizedBox(height: 12.h),
+                    _buildOpeningTimeCard(context),
+                  ],
+                );
+              }),
+            if (!isCaptain)
+              Obx(() {
+                if (controller.isLocalMode && controller.isClient ||
+                    controller.isOnlineMode) {
+                  return const SizedBox.shrink();
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(height: 24.h),
+                    Text(
+                      'sync_preferences'.tr,
+                      style: AppTypography.cardTitle.copyWith(
+                        fontWeight: FontWeight.bold,
+                        color: colors.text,
+                      ),
+                    ),
+                    SizedBox(height: 12.h),
+                    _buildSyncPreferencesCard(context),
+                  ],
+                );
+              }),
+            SizedBox(height: 24.h),
+            Text(
+              'about_app'.tr,
+              style: AppTypography.cardTitle.copyWith(
+                fontWeight: FontWeight.bold,
+                color: colors.text,
+              ),
             ),
-          ),
-          SizedBox(height: 12.h),
-          _buildInfoTile(context, Icons.info_outline, 'version'.tr, "1.0.0"),
-          _buildInfoTile(
-            context,
-            Icons.business_outlined,
-            'branch'.tr,
-            AppState.branchDisName.toUpperCase(),
-          ),
-          SizedBox(height: 24.h),
-          Text(
-            'account'.tr,
-            style: AppTypography.cardTitle.copyWith(
-              fontWeight: FontWeight.bold,
-              color: colors.text,
+            SizedBox(height: 12.h),
+            _buildInfoTile(context, Icons.info_outline, 'version'.tr, "1.0.0"),
+            _buildInfoTile(
+              context,
+              Icons.business_outlined,
+              'branch'.tr,
+              AppState.branchDisName.toUpperCase(),
             ),
+            if (!isCaptain)
+              Obx(() => ListTile(
+                leading: const Icon(Icons.fact_check_outlined),
+                title: const Text('Check latest order backup'),
+                onTap: controller.isCheckingOrderBackup.value
+                    ? null
+                    : controller.checkOrderBackup,
+              )),
+            if (!isCaptain)
+              ListTile(
+                leading: const Icon(Icons.restore),
+                title: const Text('Restore from backup'),
+                onTap: () => _requestDatabaseRecovery(context),
+              ),
+            SizedBox(height: 24.h),
+            Text(
+              'account'.tr,
+              style: AppTypography.cardTitle.copyWith(
+                fontWeight: FontWeight.bold,
+                color: colors.text,
+              ),
+            ),
+            SizedBox(height: 12.h),
+            _buildAccountCard(context),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _requestDatabaseRecovery(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Restore from backup'),
+        content: const Text(
+          'Save any open carts before quitting. The next time you open the app, '
+          'you can select a backup or continue with your current database.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
           ),
-          SizedBox(height: 12.h),
-          _buildAccountCard(context),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Open recovery on next launch'),
+          ),
         ],
       ),
     );
+    if (confirmed != true || !context.mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await AppState.requestDatabaseRecovery();
+      messenger.showSnackBar(const SnackBar(
+        content: Text('Quit and reopen the app to choose a backup file.'),
+      ));
+    } catch (_) {
+      messenger.showSnackBar(const SnackBar(
+        content: Text('Could not schedule database recovery.'),
+      ));
+    }
   }
 
   Widget _buildOperationModeCard(BuildContext context) {
@@ -236,6 +279,29 @@ class SettingsView extends GetView<SettingsController> {
                 onChanged: (_) => controller.changeOperationMode(true),
                 activeColor: AppTheme.primaryGreen,
               ),
+            ),
+            Divider(height: 1, color: colors.border),
+            SwitchListTile(
+              secondary: CircleAvatar(
+                backgroundColor: colors.textField,
+                child: Icon(Icons.print_outlined, color: colors.subtext),
+              ),
+              title: Text(
+                'require_order_printing'.tr,
+                style: TextStyle(
+                  color: colors.text,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              subtitle: Text(
+                (controller.isLocalMode
+                        ? 'require_order_printing_local_desc'
+                        : 'require_order_printing_online_desc')
+                    .tr,
+                style: TextStyle(color: colors.subtext),
+              ),
+              value: controller.requireOrderPrinting.value,
+              onChanged: controller.setRequireOrderPrinting,
             ),
           ],
         ),
@@ -346,86 +412,93 @@ class SettingsView extends GetView<SettingsController> {
       child: Obx(
         () => Column(
           children: [
-            ListTile(
-              onTap: controller.isChangingRole.value
-                  ? null
-                  : () => controller.becomeHost(),
-              leading: CircleAvatar(
-                backgroundColor: controller.isHost
-                    ? AppTheme.primaryGreen.withOpacity(0.1)
-                    : colors.textField,
-                child: Icon(
-                  Icons.dns_outlined,
-                  color: controller.isHost
-                      ? AppTheme.primaryGreen
-                      : colors.subtext,
+            if (AppState.isCaptain)
+              ListTile(
+                leading: Icon(Icons.wifi, color: colors.subtext),
+                title: Text('captain_hub_instructions'.tr),
+              )
+            else ...[
+              ListTile(
+                onTap: controller.isChangingRole.value
+                    ? null
+                    : () => controller.becomeHost(),
+                leading: CircleAvatar(
+                  backgroundColor: controller.isHost
+                      ? AppTheme.primaryGreen.withOpacity(0.1)
+                      : colors.textField,
+                  child: Icon(
+                    Icons.dns_outlined,
+                    color: controller.isHost
+                        ? AppTheme.primaryGreen
+                        : colors.subtext,
+                  ),
                 ),
-              ),
-              title: Text(
-                'host_this_device'.tr,
-                style: TextStyle(
-                  color: colors.text,
-                  fontWeight: FontWeight.w600,
+                title: Text(
+                  'host_this_device'.tr,
+                  style: TextStyle(
+                    color: colors.text,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-              subtitle: Text(
-                'host_desc'.tr,
-                style: TextStyle(color: colors.subtext),
-              ),
-              trailing: controller.isChangingRole.value
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Radio<bool>(
-                      value: true,
-                      groupValue: controller.isHost,
-                      onChanged: (_) => controller.becomeHost(),
-                      activeColor: AppTheme.primaryGreen,
-                    ),
-            ),
-            Divider(height: 1, color: colors.border),
-            ListTile(
-              onTap: controller.isChangingRole.value
-                  ? null
-                  : () => controller.becomeClient(),
-              leading: CircleAvatar(
-                backgroundColor: controller.isClient
-                    ? AppTheme.primaryGreen.withOpacity(0.1)
-                    : colors.textField,
-                child: Icon(
-                  Icons.smartphone,
-                  color: controller.isClient
-                      ? AppTheme.primaryGreen
-                      : colors.subtext,
+                subtitle: Text(
+                  'host_desc'.tr,
+                  style: TextStyle(color: colors.subtext),
                 ),
+                trailing: controller.isChangingRole.value
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Radio<bool>(
+                        value: true,
+                        groupValue: controller.isHost,
+                        onChanged: (_) => controller.becomeHost(),
+                        activeColor: AppTheme.primaryGreen,
+                      ),
               ),
-              title: Text(
-                'connect_as_client'.tr,
-                style: TextStyle(
-                  color: colors.text,
-                  fontWeight: FontWeight.w600,
+              Divider(height: 1, color: colors.border),
+              ListTile(
+                onTap: controller.isChangingRole.value
+                    ? null
+                    : () => controller.becomeClient(),
+                leading: CircleAvatar(
+                  backgroundColor: controller.isClient
+                      ? AppTheme.primaryGreen.withOpacity(0.1)
+                      : colors.textField,
+                  child: Icon(
+                    Icons.smartphone,
+                    color: controller.isClient
+                        ? AppTheme.primaryGreen
+                        : colors.subtext,
+                  ),
                 ),
+                title: Text(
+                  'connect_as_client'.tr,
+                  style: TextStyle(
+                    color: colors.text,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  'client_desc'.tr,
+                  style: TextStyle(color: colors.subtext),
+                ),
+                trailing: controller.isChangingRole.value
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Radio<bool>(
+                        value: true,
+                        groupValue: controller.isClient,
+                        onChanged: (_) => controller.becomeClient(),
+                        activeColor: AppTheme.primaryGreen,
+                      ),
               ),
-              subtitle: Text(
-                'client_desc'.tr,
-                style: TextStyle(color: colors.subtext),
-              ),
-              trailing: controller.isChangingRole.value
-                  ? const SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : Radio<bool>(
-                      value: true,
-                      groupValue: controller.isClient,
-                      onChanged: (_) => controller.becomeClient(),
-                      activeColor: AppTheme.primaryGreen,
-                    ),
-            ),
-            Divider(height: 1, color: colors.border),
+              Divider(height: 1, color: colors.border),
+            ],
 
             if (controller.isHost) ...[
               Divider(height: 1, color: colors.border),
@@ -481,11 +554,13 @@ class SettingsView extends GetView<SettingsController> {
                   style: TextStyle(color: colors.text),
                 ),
                 subtitle: Text(
-                  controller.hostIp.value ?? 'opening_time_not_set'.tr,
+                  controller.hostIp.value ?? 'hub_address_not_set'.tr,
                   style: TextStyle(color: colors.subtext),
                 ),
                 trailing: Icon(Icons.edit_outlined, color: colors.subtext),
-                onTap: () => _showHostIpDialog(context),
+                onTap: controller.isTestingHubConnection.value
+                    ? null
+                    : () => _showHostIpDialog(context),
               ),
               Divider(height: 1, color: colors.border),
               ListTile(
@@ -496,7 +571,9 @@ class SettingsView extends GetView<SettingsController> {
                   style: TextStyle(color: colors.subtext),
                 ),
                 trailing: Icon(Icons.edit_outlined, color: colors.subtext),
-                onTap: () => _showHostPortDialog(context),
+                onTap: controller.isTestingHubConnection.value
+                    ? null
+                    : () => _showHostPortDialog(context),
               ),
               Divider(height: 1, color: colors.border),
               _buildHubStatusTile(context, isHost: false),
@@ -553,7 +630,7 @@ class SettingsView extends GetView<SettingsController> {
                         height: 16,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
-                    : Text('confirm'.tr),
+                    : Text('connect_to_hub'.tr),
               ),
             ),
     );
@@ -686,6 +763,49 @@ class SettingsView extends GetView<SettingsController> {
               ),
             );
           }),
+          Obx(() {
+            final issues = controller.syncIssues;
+            if (issues.isEmpty) return const SizedBox.shrink();
+            return ListTile(
+              leading: const Icon(Icons.error_outline),
+              title: const Text('Sync issues'),
+              subtitle: Text('${issues.length} orders need attention'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => showDialog<void>(
+                context: context,
+                builder: (dialogContext) => AlertDialog(
+                  title: const Text('Sync issues'),
+                  content: SizedBox(
+                    width: 440,
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final issue in issues)
+                          ListTile(
+                            title: Text(
+                              'Order #${issue.reference}'
+                              '${issue.table.isEmpty ? '' : ' · ${issue.table}'}',
+                            ),
+                            subtitle: Text(issue.reason),
+                            trailing: const Text('Open order'),
+                            onTap: () {
+                              Navigator.of(dialogContext).pop();
+                              controller.viewSyncIssue(issue);
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(dialogContext).pop(),
+                      child: const Text('Close'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
           Divider(height: 1, color: colors.border),
           Obx(
             () => ListTile(
@@ -778,7 +898,7 @@ class SettingsView extends GetView<SettingsController> {
           ElevatedButton(
             onPressed: () {
               final port = int.tryParse(textController.text.trim());
-              if (port != null) {
+              if (port != null && port >= 1 && port <= 65535) {
                 controller.setHostPort(port);
                 Get.back();
               }
@@ -821,34 +941,53 @@ class SettingsView extends GetView<SettingsController> {
         color: colors.card,
         borderRadius: BorderRadius.circular(12.r),
       ),
-      child: ListTile(
-        leading: const CircleAvatar(
-          backgroundColor: Color(0xFFFEE2E2),
-          child: Icon(Icons.logout, color: Colors.red),
-        ),
-        title: Text('logout'.tr, style: const TextStyle(color: Colors.red)),
-        onTap: () => _showLogoutDialog(context),
+      child: Column(
+        children: [
+          _logoutTile('logout', Icons.logout, AppState.logout),
+          if (!AppState.isCaptain && AppState.branchToken.isNotEmpty)...[
+            SizedBox(height: AppTypography.smallText,),
+            _logoutTile(
+              'branch_logout',
+              Icons.storefront_outlined,
+              AppState.logoutBranch,
+            ),
+          ],
+        ],
       ),
     );
   }
 
-  void _showLogoutDialog(BuildContext context) {
-    Get.dialog(
-      CupertinoAlertDialog(
-        title: Text('logout'.tr),
-        content: Text('logout_warning'.tr),
-        actions: [
-          CupertinoDialogAction(
-            child: Text('cancel'.tr),
-            onPressed: () => Get.back(),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => AppState.logout(),
-            child: Text('logout'.tr),
-          ),
-        ],
+  Widget _logoutTile(
+    String label,
+    IconData icon,
+    Future<void> Function() logout,
+  ) {
+    return ListTile(
+      leading: CircleAvatar(
+        backgroundColor: const Color(0xFFFEE2E2),
+        child: Icon(icon, color: Colors.red),
       ),
+      title: Text(label.tr, style: const TextStyle(color: Colors.red)),
+      onTap: () async {
+        final confirmed = await Get.dialog<bool>(
+          CupertinoAlertDialog(
+            title: Text(label.tr),
+            content: Text('${label}_msg'.tr),
+            actions: [
+              CupertinoDialogAction(
+                child: Text('cancel'.tr),
+                onPressed: () => Get.back(result: false),
+              ),
+              CupertinoDialogAction(
+                isDestructiveAction: true,
+                onPressed: () => Get.back(result: true),
+                child: Text(label.tr),
+              ),
+            ],
+          ),
+        );
+        if (confirmed == true) await logout();
+      },
     );
   }
 }

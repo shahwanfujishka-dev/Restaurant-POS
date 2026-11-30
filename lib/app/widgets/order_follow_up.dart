@@ -64,7 +64,7 @@ Future<void> submitCartOrder({
     if (!await submission.checkReady(validateClient: validateClient)) return;
     final readinessMs = timing.elapsedMilliseconds;
     final printedBeforeSave =
-        DeviceConfig.requireOrderPrinting && DeviceConfig.isLocal;
+        DeviceConfig.requireOrderPrinting && controller.isLocalHubHost;
     final responseData = await submission.save(
       isDraft: isDraft,
       printBill: shouldPrintReceipt,
@@ -131,7 +131,9 @@ Future<void> submitCartOrder({
         fallbackTableName: snapshotTableName,
         fallbackChairCount: snapshotChairCount,
       );
-      if (DeviceConfig.isLocal) ordersController.updateExistingOrder(liveOrder);
+      if (liveOrder.id.isNotEmpty) {
+        ordersController.updateExistingOrder(liveOrder);
+      }
     } catch (e) {
       debugPrint("Pre-clear parse failed: $e");
     }
@@ -151,6 +153,10 @@ Future<void> submitCartOrder({
     }
 
     Get.offAllNamed(destination);
+
+    if (DeviceConfig.isOnline) {
+      unawaited(ordersController.fetchOrdersSafely());
+    }
 
     unawaited(
       _runOrderFollowUp(
@@ -311,13 +317,5 @@ Future<void> _runOrderFollowUp({
       debugPrint("Background Printing failed: $e");
       showSafeSnackbar('Print failed', '$e');
     }
-  }
-
-  try {
-    if (DeviceConfig.operationMode != OperationMode.local) {
-      await ordersController.fetchOrdersSafely();
-    }
-  } catch (e) {
-    debugPrint("Background Fetch Orders failed: $e");
   }
 }

@@ -9,6 +9,7 @@ import 'package:shimmer/shimmer.dart';
 import '../../../../../helper/KeepAliveWrapper.dart';
 import '../../../../../helper/screen_type.dart';
 import '../../../../data/models/order_model.dart';
+import '../../../../data/models/order_type.dart';
 import '../../../../data/services/database_helper.dart';
 import '../../../../theme/app_theme.dart';
 import '../../../../theme/app_typography.dart';
@@ -18,14 +19,47 @@ import '../../controller/printer_controller.dart';
 import '../dashoard/widgets/dashboard_widgets/food_item_shimmer.dart';
 import '../printers/widgets/printer_card.dart';
 
-class OrdersPage extends GetView<OrdersController> {
+class OrdersPage extends StatefulWidget {
   const OrdersPage({super.key});
+
+  @override
+  State<OrdersPage> createState() => _OrdersPageState();
+}
+
+class _OrdersPageState extends State<OrdersPage> {
+  final _searchController = TextEditingController();
+  OrdersController get controller => Get.find<OrdersController>();
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final DashboardController dashboardController =
         Get.find<DashboardController>();
     final colors = AppColors.of(context);
+
+    Widget buildDineInOrders(BuildContext context) {
+      return Obx(
+        () => controller.isLoading.value && controller.orders.isEmpty
+            ? const Center(child: FoodItemShimmer())
+            : _buildOrderList(
+                context,
+                controller.dineInOrders,
+                dashboardController,
+              ),
+      );
+    }
+
+    if (AppState.isCaptain) {
+      return Scaffold(
+        backgroundColor: colors.bg,
+        body: _withSearch(context, buildDineInOrders(context)),
+      );
+    }
 
     return DefaultTabController(
       length: 4,
@@ -45,53 +79,98 @@ class OrdersPage extends GetView<OrdersController> {
                 child: AnimatedTabBar(tabController: tabController),
               ),
             ),
-            body: TabBarView(
-              controller: tabController,
-              children: [
-                KeepAliveWrapper(
-                  child: Obx(
-                    () =>
-                        controller.isLoading.value && controller.orders.isEmpty
-                        ? const Center(child: FoodItemShimmer())
-                        : _buildOrderList(
-                            context,
-                            controller.dineInOrders,
-                            dashboardController,
-                          ),
+            body: _withSearch(
+              context,
+              TabBarView(
+                controller: tabController,
+                children: [
+                  KeepAliveWrapper(child: buildDineInOrders(context)),
+                  KeepAliveWrapper(
+                    child: Obx(
+                      () =>
+                          controller.isLoading.value && controller.orders.isEmpty
+                          ? const Center(child: FoodItemShimmer())
+                          : _buildOrderList(
+                              context,
+                              controller.deliveryOrders,
+                              dashboardController,
+                            ),
+                    ),
                   ),
-                ),
-                KeepAliveWrapper(
-                  child: Obx(
-                    () =>
-                        controller.isLoading.value && controller.orders.isEmpty
-                        ? const Center(child: FoodItemShimmer())
-                        : _buildOrderList(
-                            context,
-                            controller.deliveryOrders,
-                            dashboardController,
-                          ),
+                  KeepAliveWrapper(
+                    child: Obx(
+                      () =>
+                          controller.isLoading.value && controller.orders.isEmpty
+                          ? const Center(child: FoodItemShimmer())
+                          : _buildOrderList(
+                              context,
+                              controller.pickupOrders,
+                              dashboardController,
+                            ),
+                    ),
                   ),
-                ),
-                KeepAliveWrapper(
-                  child: Obx(
-                    () =>
-                        controller.isLoading.value && controller.orders.isEmpty
-                        ? const Center(child: FoodItemShimmer())
-                        : _buildOrderList(
-                            context,
-                            controller.pickupOrders,
-                            dashboardController,
-                          ),
+                  KeepAliveWrapper(
+                    child: _buildPaidOrderList(context, dashboardController),
                   ),
-                ),
-                KeepAliveWrapper(
-                  child: _buildPaidOrderList(context, dashboardController),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         },
       ),
+    );
+  }
+
+  Widget _withSearch(BuildContext context, Widget child) {
+    final colors = AppColors.of(context);
+    return Column(
+      children: [
+        Container(
+          color: colors.card,
+          padding: EdgeInsets.symmetric(
+            horizontal: ScreenType.isMobile() ? 12.w : 55.w,
+            vertical: 8.h,
+          ),
+          child: Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: TextField(
+                controller: _searchController,
+                textInputAction: TextInputAction.search,
+                style: TextStyle(color: colors.text),
+                decoration: InputDecoration(
+                  hintText: 'search_orders'.tr,
+                  hintStyle: TextStyle(color: colors.subtext),
+                  prefixIcon: Icon(Icons.search, color: colors.subtext),
+                  suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _searchController,
+                    builder: (context, value, child) {
+                      if (value.text.isEmpty) return const SizedBox.shrink();
+                      return IconButton(
+                        tooltip: 'clear_order_search'.tr,
+                        onPressed: _searchController.clear,
+                        icon: Icon(Icons.clear, color: colors.subtext),
+                      );
+                    },
+                  ),
+                  filled: true,
+                  fillColor: colors.textField,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12.r),
+                    borderSide: BorderSide.none,
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12.r),
+                    borderSide: const BorderSide(color: AppTheme.primaryGreen),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Expanded(child: child),
+      ],
     );
   }
 
@@ -195,6 +274,34 @@ class OrdersPage extends GetView<OrdersController> {
     List<OrderModel> orders,
     DashboardController dashboardController,
   ) {
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _searchController,
+      builder: (context, value, child) {
+        final query = value.text.trim().toLowerCase();
+        final results = query.isEmpty
+            ? orders
+            : orders.where((order) {
+                return order.invNo.toLowerCase().contains(query) ||
+                    order.displayInvNo.toLowerCase().contains(query) ||
+                    (order.sales_odr_order_type == OrderType.dineIn.id &&
+                        order.tableName.toLowerCase().contains(query));
+              }).toList();
+        return _buildOrderResults(
+          context,
+          results,
+          dashboardController,
+          isSearching: query.isNotEmpty,
+        );
+      },
+    );
+  }
+
+  Widget _buildOrderResults(
+    BuildContext context,
+    List<OrderModel> orders,
+    DashboardController dashboardController, {
+    required bool isSearching,
+  }) {
     final colors = AppColors.of(context);
 
     if (orders.isEmpty) {
@@ -217,14 +324,17 @@ class OrdersPage extends GetView<OrdersController> {
                       ),
                       SizedBox(height: 16.h),
                       Text(
-                        'no_orders'.tr,
+                        (isSearching ? 'no_matching_orders' : 'no_orders').tr,
                         style: AppTypography.subtitle.copyWith(
                           color: colors.subtext,
                         ),
                       ),
                       SizedBox(height: 8.h),
                       Text(
-                        'pull_to_refresh'.tr,
+                        (isSearching
+                                ? 'try_another_order_search'
+                                : 'pull_to_refresh')
+                            .tr,
                         style: AppTypography.cardInfo.copyWith(
                           color: colors.subtext.withOpacity(0.4),
                         ),
@@ -243,6 +353,7 @@ class OrdersPage extends GetView<OrdersController> {
       return RefreshIndicator(
         onRefresh: controller.fetchOrdersSafely,
         child: ListView.builder(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: EdgeInsets.all(12.w),
           physics: const AlwaysScrollableScrollPhysics(),
           itemCount: orders.length,
@@ -271,6 +382,7 @@ class OrdersPage extends GetView<OrdersController> {
     return RefreshIndicator(
       onRefresh: controller.fetchOrdersSafely,
       child: GridView.builder(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         padding: EdgeInsets.all(8.w),
         physics: const AlwaysScrollableScrollPhysics(),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
@@ -1031,7 +1143,8 @@ class _OrderTicket extends StatelessWidget {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    if (order.status.value != OrderStatus.paid &&
+                    if (!AppState.isCaptain &&
+                        order.status.value != OrderStatus.paid &&
                         order.status.value != OrderStatus.cancelled &&
                         order.status.value != OrderStatus.draft)
                       GestureDetector(
@@ -1500,7 +1613,8 @@ class _OrderDetailsContent extends StatelessWidget {
               ),
             ),
             SizedBox(height: 20.h),
-            if (detailsState == OrderDetailsState.loaded &&
+            if (!AppState.isCaptain &&
+                detailsState == OrderDetailsState.loaded &&
                 currentOrder.status.value != OrderStatus.paid &&
                 currentOrder.status.value != OrderStatus.cancelled)
               ElevatedButton(

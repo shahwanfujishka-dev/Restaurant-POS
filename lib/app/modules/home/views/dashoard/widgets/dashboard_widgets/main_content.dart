@@ -280,6 +280,7 @@ class MainContent extends GetView<DashboardController> {
           );
         }),
         _buildSearchBar(context),
+        _buildDietFilters(),
         _buildCategoryList(Axis.horizontal, context),
         const Expanded(child: FoodItemsGrid()),
       ],
@@ -290,6 +291,7 @@ class MainContent extends GetView<DashboardController> {
     return Column(
       children: [
         _buildSearchBar(context),
+        _buildDietFilters(),
         Expanded(
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -300,6 +302,40 @@ class MainContent extends GetView<DashboardController> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildDietFilters() {
+    return Padding(
+      padding: EdgeInsets.zero,
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Obx(() {
+          final selectedDiet = controller.selectedDiet.value;
+          return Wrap(
+            spacing: AppTypography.smallText,
+            children: [
+              ChoiceChip(
+                padding: EdgeInsets.symmetric(horizontal: 20),
+                label: Text('Veg'.tr),
+                selected: selectedDiet == FoodDiet.veg,
+                onSelected: (selected) {
+                  controller.selectedDiet.value = selected ? FoodDiet.veg : null;
+                },
+              ),
+              ChoiceChip(
+                padding: EdgeInsets.symmetric(horizontal: 20),
+                label: Text('Non-Veg'.tr),
+                selected: selectedDiet == FoodDiet.nonVeg,
+                onSelected: (selected) {
+                  controller.selectedDiet.value =
+                      selected ? FoodDiet.nonVeg : null;
+                },
+              ),
+            ],
+          );
+        }),
+      ),
     );
   }
 

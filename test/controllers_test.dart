@@ -21,8 +21,10 @@ import 'package:restaurant_pos/app/modules/home/controller/order_controller.dart
 import 'package:restaurant_pos/app/modules/home/controller/printer_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/settings_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/table_controller.dart';
+import 'package:restaurant_pos/app/modules/home/views/cashier/cashier_view.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/models/dashboard_models.dart';
 import 'package:restaurant_pos/app/modules/order_type/controller/order_type_controller.dart';
+import 'package:restaurant_pos/app/theme/app_theme.dart';
 import 'package:restaurant_pos/app/theme/theme_controller.dart';
 
 void main() {
@@ -433,6 +435,88 @@ void main() {
     await tester.runAsync(() => GetStorage().save());
   });
 
+  for (final (viewport, themeMode) in [
+    (const Size(1920, 1080), ThemeMode.light),
+    (const Size(1920, 1080), ThemeMode.dark),
+    (const Size(760, 1024), ThemeMode.light),
+    (const Size(390, 844), ThemeMode.light),
+    (const Size(390, 844), ThemeMode.dark),
+  ]) {
+    testWidgets('Checkout uses $themeMode and fits the footer at $viewport', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = viewport;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await tester.pumpWidget(
+        GetMaterialApp(
+          theme: AppTheme.lightTheme,
+          darkTheme: AppTheme.darkTheme,
+          themeMode: themeMode,
+          home: const SizedBox.shrink(),
+          getPages: [
+            GetPage(
+              name: '/checkout-layout-test',
+              binding: BindingsBuilder(() {
+                Get.put<CashierController>(_CashierForLayout());
+              }),
+              page: () => const CashierView(),
+            ),
+          ],
+        ),
+      );
+      Get.toNamed(
+        '/checkout-layout-test',
+        arguments: _order(id: '42', invoice: 'INV-42'),
+      );
+      await tester.pumpAndSettle();
+
+      final scaffold = find.byType(Scaffold);
+      final context = tester.element(scaffold);
+      final dark = themeMode == ThemeMode.dark;
+      expect(Theme.of(context).brightness, dark ? Brightness.dark : Brightness.light);
+      expect(AppColors.of(context).isDark, dark);
+      if (dark) {
+        expect(tester.widget<Scaffold>(scaffold).backgroundColor, AppTheme.darkBg);
+      }
+
+      final header = tester.getRect(find.byType(AppBar));
+      final body = tester.getRect(find.byType(Scrollable).first);
+      final footer = tester.getRect(find.ancestor(
+        of: find.text('settle_order'),
+        matching: find.byType(SafeArea),
+      ).first);
+
+      expect(header.height, greaterThan(0));
+      expect(body.height, greaterThan(viewport.height / 2));
+      expect(footer.top, greaterThanOrEqualTo(body.bottom));
+      expect(footer.bottom, viewport.height);
+      expect(find.text('checkout_payment_method').hitTestable(), findsOneWidget);
+      expect(find.text('settle_order').hitTestable(), findsOneWidget);
+
+      if (viewport.width < 600) {
+        expect(find.text('bill_summary'), findsNothing);
+        await tester.tap(find.text('checkout_bill_customer'));
+        await tester.pumpAndSettle();
+        expect(find.text('bill_summary').hitTestable(), findsOneWidget);
+        expect(find.text('checkout_payment_method'), findsNothing);
+        expect(find.text('split_amount'), findsOneWidget);
+        await tester.tap(find.textContaining('checkout_back_to_payment'));
+        await tester.pumpAndSettle();
+        expect(find.text('settle_order').hitTestable(), findsOneWidget);
+
+        await tester.tap(find.text('checkout_bill_customer'));
+        await tester.pumpAndSettle();
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('checkout_payment_method').hitTestable(), findsOneWidget);
+      } else {
+        expect(find.text('bill_summary').hitTestable(), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
     'CashierController recalculates payment and tracks split differences',
     (tester) async {
@@ -479,6 +563,16 @@ void main() {
       expect(controller.splitAmounts, [89.5]);
     },
   );
+}
+
+class _CashierForLayout extends CashierController {
+  @override
+  // This test lays out checkout without loading accounts or customers.
+  // ignore: must_call_super
+  void onInit() {
+    amountController.text = totalToPay.toStringAsFixed(2);
+    receivedAmount.value = totalToPay;
+  }
 }
 
 class _CartWithoutCaptainLoad extends CartController {

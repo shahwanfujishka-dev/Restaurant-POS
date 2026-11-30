@@ -14,13 +14,20 @@ import '../../modules/cart/controller/cart_controller.dart';
 import '../../modules/home/controller/order_controller.dart';
 import '../../modules/home/controller/printer_controller.dart';
 import '../../modules/home/controller/table_controller.dart';
-import '../../../helper/snackbar_helper.dart';
 import '../Device_Roles/device_roles.dart';
 import '../utils/AppState.dart';
 import 'api_endpoints.dart';
 import 'api_services.dart';
 import 'database_helper.dart';
 import 'local_hub_client.dart';
+
+typedef OrderSyncIssue = ({
+  String uuid,
+  String reference,
+  String table,
+  int seats,
+  String reason,
+});
 
 class SyncService extends GetxService with WidgetsBindingObserver {
   final ApiService _apiService = Get.find<ApiService>();
@@ -29,7 +36,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   final isMasterSyncing = false.obs;
   final masterSyncProgress = 0.0.obs;
   final isHubSyncing = false.obs;
+  final orderSyncIssues = <String, OrderSyncIssue>{}.obs;
   Timer? _syncTimer;
+  bool _archivingOrders = false;
   static DateTime _touchedAt(Map<String, dynamic> o) =>
       DateTime.tryParse(o['updated_at']?.toString() ?? '') ??
       DateTime.tryParse(o['created_at']?.toString() ?? '') ??
@@ -41,6 +50,10 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     super.onInit();
     WidgetsBinding.instance.addObserver(this);
     _startPeriodicSync();
+    if (AppState.isLoggedIn) {
+      unawaited(_archiveOrderDays());
+      unawaited(_backupLocalData());
+    }
   }
 
   @override
@@ -52,7 +65,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.resumed &&
+        AppState.isLoggedIn && !AppState.isChangingUser) {
+      unawaited(_archiveOrderDays());
       if (AppState.isBackgroundSyncEnabled) {
         log("SyncService: App resumed, triggering sync...");
         syncPendingOrders();
@@ -68,6 +83,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   void _startPeriodicSync() {
     _syncTimer?.cancel();
     _syncTimer = Timer.periodic(const Duration(minutes: 2), (timer) {
+      if (!AppState.isLoggedIn || AppState.isChangingUser) return;
+      unawaited(_archiveOrderDays());
+      unawaited(_backupLocalData());
       if (AppState.isBackgroundSyncEnabled) {
         syncPendingOrders();
       }
@@ -79,6 +97,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   }
 
   Future<void> checkSyncReminder() async {
+    if (!AppState.isLoggedIn || AppState.isChangingUser) return;
     // Clients in local mode never sync to live, so skip them
     if (DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client) return;
     if (Get.isDialogOpen == true) return;
@@ -166,9 +185,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     final msg = d is Map ? d['message'] : null;
     if (msg is Map && msg['status'] == 0) {
       log("SyncService: ❌ Step 1 rejected: ${msg['msg']}");
-      if (_isSeatUnavailableError(msg)) {
-        await _handleSeatUnavailable(msg);
-      }
+      await _reportOrderRejection(order, create, msg);
       return null;
     }
     final preview =
@@ -237,7 +254,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   }
 
   Future<void> syncPendingHubOrders() async {
-    if (isHubSyncing.value) return;
+    if (isHubSyncing.value || !AppState.isLoggedIn || AppState.isChangingUser) return;
     if (!(DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client))
       return;
 
@@ -245,15 +262,11 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     if (hostIp == null || hostIp.trim().isEmpty || !DeviceConfig.hasAuthToken)
       return;
 
-    final pending = await _dbHelper.getOrdersPendingHubSync();
-    if (pending.isEmpty) return;
-
     isHubSyncing.value = true;
-    log(
-      "SyncService: ${pending.length} order(s) pending hub sync, retrying...",
-    );
-
     try {
+      final pending = await _dbHelper.getOrdersPendingHubSync();
+      if (pending.isEmpty) return;
+      log('SyncService: ${pending.length} order(s) pending hub sync, retrying...');
       for (var order in pending) {
         final String uuid = order['uuid'];
         final String? payloadStr = order['payload'];
@@ -404,7 +417,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   }
 
   Future<void> syncPendingOrders() async {
-    if (isSyncing.value ||
+    if (!AppState.isLoggedIn ||
+        AppState.isChangingUser ||
+        isSyncing.value ||
         (DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client)) {
       return;
     }
@@ -412,6 +427,8 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     try {
       // ── PASS 1: create on server in PLACEMENT order (decides SO numbers) ──
       final all = await _dbHelper.getUnsyncedOrders();
+      final pendingIds = all.map((order) => order['uuid']).toSet();
+      orderSyncIssues.removeWhere((uuid, _) => !pendingIds.contains(uuid));
       final byPlaced = List<Map<String, dynamic>>.from(all)
         ..sort((a, b) {
           final c = _createdKey(a).compareTo(_createdKey(b));
@@ -454,6 +471,11 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         await _syncPayment(p);
       }
       try {
+        await _dbHelper.clearAcknowledgedOrderBackups();
+      } catch (error, stackTrace) {
+        log('Order backup cleanup failed', error: error, stackTrace: stackTrace);
+      }
+      try {
         await fillMissingProductUnits();
       } catch (e) {
         log("$e");
@@ -465,25 +487,36 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
   }
 
-  bool _isSeatUnavailableError(dynamic msg) {
-    if (msg == null) return false;
-    final text = (msg is Map ? (msg['msg'] ?? msg.toString()) : msg.toString()).toLowerCase();
-    return text.contains('seat') || text.contains('available') || text.contains('requested seat');
-  }
+  Future<void> _reportOrderRejection(
+    Map<String, dynamic> order,
+    Map<String, dynamic> payload,
+    Map message,
+  ) async {
+    final uuid = order['uuid'] as String;
+    final reference = [order['branch_inv'], order['inv_no'], uuid]
+        .map((value) => value?.toString().trim() ?? '')
+        .firstWhere((value) =>
+            value.isNotEmpty && value != '0' && value != 'LOCAL');
+    final table = payload['res_table'];
+    final tableName = (table is Map ? table['rt_name'] : null) ??
+        payload['table_name'] ?? '';
+    final reason = message['msg']?.toString() ?? 'The server rejected the order.';
+    orderSyncIssues[uuid] = (
+      uuid: uuid,
+      reference: reference,
+      table: tableName.toString().trim(),
+      seats: _safeInt(payload['no_seats']),
+      reason: reason,
+    );
 
-  Future<void> _handleSeatUnavailable(dynamic msg) async {
-    final errorMsg = msg is Map ? (msg['msg']?.toString() ?? 'Requested Seat Not available, Please Refresh and try again') : msg.toString();
-    log("SyncService: ⚠️ Table seat not available detected: $errorMsg. Refreshing tables...");
-    try {
-      if (Get.isRegistered<TablesController>()) {
+    if (reason.toLowerCase().contains('seat') &&
+        Get.isRegistered<TablesController>()) {
+      try {
         await Get.find<TablesController>().fetchTables(silent: true);
+      } catch (error) {
+        log('SyncService: table refresh failed after order rejection', error: error);
       }
-    } catch (e) {
-      log("SyncService: Error refreshing tables after seat unavailable rejection: $e");
     }
-    try {
-      showSafeSnackbar("Table Seat Notice", errorMsg);
-    } catch (_) {}
   }
 
   int _safeInt(dynamic value) {
@@ -563,7 +596,34 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _archiveOrderDays() async {
+    if (_archivingOrders || AppState.isChangingUser) return;
+    _archivingOrders = true;
+    try {
+      final openingMinutes = GetStorage().read<int>('opening_time_minutes') ?? 0;
+      await _dbHelper.archiveCompletedOrderDays(
+        openingMinutes: openingMinutes,
+        now: DateTime.now(),
+      );
+    } catch (error, stackTrace) {
+      log('Daily order archive failed', error: error, stackTrace: stackTrace);
+    } finally {
+      _archivingOrders = false;
+    }
+  }
+
+  Future<void> _backupLocalData({bool force = false}) async {
+    try {
+      await _dbHelper.backupLocalDatabase(force: force);
+    } catch (error, stackTrace) {
+      log('Local database backup failed', error: error, stackTrace: stackTrace);
+    }
+  }
+
   Future<void> runMasterSync(Future<void> Function() download) async {
+    if (!AppState.isLoggedIn || AppState.isChangingUser) {
+      throw StateError('Sign in before syncing master data');
+    }
     if (isMasterSyncing.value) {
       throw StateError('Master sync is already running');
     }
@@ -572,6 +632,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     final token = AppState.token;
     isMasterSyncing.value = true;
     try {
+      await _backupLocalData(force: true);
       await AppState.markMasterSyncPending();
       await download();
       if (!AppState.isLoggedIn ||
@@ -1124,9 +1185,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     final msg2 = d2 is Map ? d2['message'] : null;
     if (msg2 is Map && _safeInt(msg2['status']) == 0 && msg2['status'] != null) {
       log("SyncService: ❌ Step 2 rejected: ${msg2['msg']}");
-      if (_isSeatUnavailableError(msg2)) {
-        await _handleSeatUnavailable(msg2);
-      }
+      await _reportOrderRejection(order, body, msg2);
       return;
     }
     final preview2 =
@@ -1149,6 +1208,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       includesPayment: _safeInt(body['sale_pay_type']) != 0,
     );
     if (!acknowledged) return;
+    orderSyncIssues.remove(uuid);
     await _dbHelper.saveSetting('sync_step1_$uuid', '');
     log("SyncService: [STEP 2] ✅ $uuid settled, branchInv: $finalBranch");
   }
@@ -1304,9 +1364,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           final msg = data['message'] as Map;
           if (msg['status'] != null && _safeInt(msg['status']) == 0) {
             log("SyncService: ❌ Server rejected $uuid: ${msg['msg']}");
-            if (_isSeatUnavailableError(msg)) {
-              await _handleSeatUnavailable(msg);
-            }
+            await _reportOrderRejection(order, payload, msg);
             return;
           }
         }
@@ -1343,6 +1401,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
               includesPayment: _safeInt(payload['sale_pay_type']) != 0,
             );
             if (!acknowledged) return;
+            orderSyncIssues.remove(uuid);
             log(
               "SyncService: ✅ Synced $uuid → serverId: $serverId, invNo: $invNo, branchInv: $branchInv",
             );
