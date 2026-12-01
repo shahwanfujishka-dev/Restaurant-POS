@@ -15,14 +15,17 @@ class LocalHubClient {
     required String path,
     Map<String, String>? queryParameters,
   }) {
-    return Uri.http('$hostIp:$port', path, queryParameters);
+    return Uri.http('$hostIp:$port', path, {
+      ...?queryParameters,
+      if (AppState.isLoggedIn) 'usr_id': AppState.userId,
+    });
   }
 
   Future<Map<String, dynamic>> testConnection({
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubStatus}');
+    final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubStatus);
     try {
       final response = await http.get(url).timeout(const Duration(seconds: 5));
       if (response.statusCode != 200)
@@ -46,8 +49,15 @@ class LocalHubClient {
     String? userId,
     String? userName,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubRegisterDevice}');
+    final url = Uri.http('$hostIp:$port', ApiEndpoints.hubRegisterDevice);
+    final version = AppState.sessionVersion;
+    final currentUserId = AppState.isLoggedIn ? AppState.userId : '';
+    final registrationUserId =
+        userId == null || userId.trim().isEmpty ? currentUserId : userId;
     try {
+      if (AppState.isChangingUser) {
+        throw StateError('POS user session changed');
+      }
       final response = await http
           .post(
             url,
@@ -56,7 +66,9 @@ class LocalHubClient {
               'deviceId': deviceId,
               'device_name': deviceName,
               'role': role,
-              'user_id': userId,
+              'user_id': registrationUserId.isEmpty ? null : registrationUserId,
+              if (registrationUserId.isNotEmpty)
+                'usr_id': int.tryParse(registrationUserId) ?? registrationUserId,
               'user_name': userName,
             }),
           )
@@ -71,6 +83,9 @@ class LocalHubClient {
       final token = registrationData['authToken']?.toString() ?? '';
       if (token.isEmpty) throw Exception('No auth token returned');
 
+      if (AppState.isChangingUser || version != AppState.sessionVersion) {
+        throw StateError('POS user session changed');
+      }
       await DeviceConfig.setAuthToken(token);
       return data;
     } catch (e) {
@@ -84,13 +99,25 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
+    final version = AppState.sessionVersion;
+    void checkSession() {
+      if (AppState.isChangingUser || version != AppState.sessionVersion) {
+        throw StateError('POS user session changed');
+      }
+    }
+
     try {
+      checkSession();
       final response = await requestFn(_authenticatedHeaders());
+      checkSession();
       if (response.statusCode == 401) {
         debugPrint(
             '[LocalHubClient] Received 401 Unauthorized. Attempting auto re-registration...');
         await _autoReRegister(hostIp: hostIp, port: port);
-        return await requestFn(_authenticatedHeaders());
+        checkSession();
+        final retry = await requestFn(_authenticatedHeaders());
+        checkSession();
+        return retry;
       }
       return response;
     } catch (e) {
@@ -112,7 +139,6 @@ class LocalHubClient {
         deviceName: '${DeviceConfig.isDesktop ? "Desktop" : "Mobile"} Client',
         role: 'client',
         deviceId: devId,
-        userId: AppState.userId.isEmpty ? null : AppState.userId,
         userName: AppState.username.isEmpty ? null : AppState.username,
       );
     } catch (e) {
@@ -126,11 +152,11 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubCreateOrder}');
+    final url = Uri.http('$hostIp:$port', ApiEndpoints.hubCreateOrder);
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
-            .post(url, headers: headers, body: jsonEncode(order))
+            .post(url, headers: headers, body: _orderBody(order))
             .timeout(const Duration(seconds: 15)),
         hostIp: hostIp,
         port: port,
@@ -155,11 +181,11 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubUpdateOrder}');
+    final url = Uri.http('$hostIp:$port', ApiEndpoints.hubUpdateOrder);
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
-            .post(url, headers: headers, body: jsonEncode(order))
+            .post(url, headers: headers, body: _orderBody(order))
             .timeout(const Duration(seconds: 15)),
         hostIp: hostIp,
         port: port,
@@ -182,7 +208,7 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubListOrders}');
+    final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubListOrders);
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -205,7 +231,12 @@ class LocalHubClient {
     int port = 8080,
     required String date,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubListSoldOrders}?date=$date');
+    final url = _url(
+      hostIp: hostIp,
+      port: port,
+      path: ApiEndpoints.hubListSoldOrders,
+      queryParameters: {'date': date},
+    );
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -228,7 +259,12 @@ class LocalHubClient {
     int port = 8080,
     required String orderId,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubOrderDetails}?id=$orderId');
+    final url = _url(
+      hostIp: hostIp,
+      port: port,
+      path: ApiEndpoints.hubOrderDetails,
+      queryParameters: {'id': orderId},
+    );
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -252,7 +288,7 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubTables}');
+    final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubTables);
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -274,7 +310,7 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubCategories}');
+    final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubCategories);
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -296,7 +332,7 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubCaptains}');
+    final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubCaptains);
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -318,7 +354,7 @@ class LocalHubClient {
     required String hostIp,
     int port = 8080,
   }) async {
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubPrinterAssignments}');
+    final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubPrinterAssignments);
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -342,10 +378,15 @@ class LocalHubClient {
     String? categoryId,
     int priceGroupId = 0,
   }) async {
-    final query = categoryId != null
-        ? 'category_id=$categoryId&price_group_id=$priceGroupId'
-        : 'price_group_id=$priceGroupId';
-    final url = Uri.parse('http://$hostIp:$port${ApiEndpoints.hubProducts}?$query');
+    final url = _url(
+      hostIp: hostIp,
+      port: port,
+      path: ApiEndpoints.hubProducts,
+      queryParameters: {
+        if (categoryId != null) 'category_id': categoryId,
+        'price_group_id': priceGroupId.toString(),
+      },
+    );
     try {
       final response = await _sendAuthenticatedRequest(
         (headers) => http
@@ -362,6 +403,15 @@ class LocalHubClient {
       debugPrint('LOCAL HUB FETCH MASTER PRODUCTS ERROR: $e');
       rethrow;
     }
+  }
+
+  String _orderBody(Map<String, dynamic> order) {
+    final owner = int.tryParse(order['usr_id']?.toString() ?? '');
+    final userId = AppState.isLoggedIn ? int.tryParse(AppState.userId) : null;
+    return jsonEncode({
+      ...order,
+      if ((owner == null || owner <= 0) && userId != null) 'usr_id': userId,
+    });
   }
 
   Map<String, String> _authenticatedHeaders() {

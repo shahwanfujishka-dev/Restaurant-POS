@@ -2,6 +2,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:get_storage/get_storage.dart';
 
+import '../utils/AppState.dart';
+
 enum DeviceRole { server, client }
 
 enum OperationMode { online, local }
@@ -35,6 +37,7 @@ class DeviceConfig {
   // ============================================================
 
   static DeviceRole get role {
+    if (AppState.isCaptain) return DeviceRole.client;
     final stored = _storage.read<String>(_deviceRoleKey);
     if (stored != null) {
       return DeviceRole.values.firstWhere(
@@ -49,6 +52,7 @@ class DeviceConfig {
       isDesktop ? DeviceRole.server : DeviceRole.client;
 
   static Future<void> setRole(DeviceRole value) async {
+    if (AppState.isCaptain && value == DeviceRole.server) return;
     await _storage.write(_deviceRoleKey, value.name);
   }
 
@@ -104,6 +108,12 @@ class DeviceConfig {
 
     await _storage.write(_hostIpKey, value.trim());
   }
+
+  static String? get hostDeviceId => _storage.read<String>('hub_host_device_id');
+
+  static Future<void> setHostDeviceId(String? value) => value == null
+      ? _storage.remove('hub_host_device_id')
+      : _storage.write('hub_host_device_id', value);
 
   // ============================================================
   // HOST PORT
@@ -201,6 +211,7 @@ class DeviceConfig {
   // ============================================================
 
   static Future<void> clearDeviceConfig() async {
+    await setHostDeviceId(null);
     await _storage.remove(_hostIpKey);
     await _storage.remove(_hostPortKey);
     await _storage.remove(_deviceIdKey);
@@ -208,5 +219,6 @@ class DeviceConfig {
     await _storage.remove(_authTokenKey);
     await _storage.remove(_orderVisibilityKey);
     await _storage.remove(_deviceRoleKey);
+    await _storage.remove(_requireOrderPrintingKey);
   }
 }

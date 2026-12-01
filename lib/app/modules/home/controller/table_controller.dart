@@ -2,13 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show mapEquals, setEquals;
 import 'package:flutter/material.dart';
-import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 import 'package:restaurant_pos/app/modules/home/controller/dashboard_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/home_controller.dart';
 import 'package:restaurant_pos/app/modules/cart/controller/cart_controller.dart';
-import 'package:restaurant_pos/app/widgets/reusable_button.dart';
 import '../../../../helper/snackbar_helper.dart';
 import '../../../data/Device_Roles/device_roles.dart';
 import '../../../data/services/api_endpoints.dart';
@@ -17,7 +16,7 @@ import '../../../data/services/database_helper.dart';
 import '../../../data/services/local_hub_client.dart';
 import '../../../data/utils/AppState.dart';
 import '../../../theme/app_theme.dart';
-import '../../../theme/app_typography.dart';
+import '../../../widgets/navigation_rail.dart';
 
 enum TableStatus { vacant, partiallyOccupied, fullyOccupied }
 
@@ -116,6 +115,7 @@ class TablesController extends GetxController with WidgetsBindingObserver {
   final pendingUpdateIds = <String>{}.obs;
 
   bool _pollingActive = false;
+  int _activeFetches = 0;
 
   Timer? _pollingTimer;
 
@@ -143,7 +143,7 @@ class TablesController extends GetxController with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Only refresh on resume if the user is actually on the Tables page
     if (state == AppLifecycleState.resumed && _pollingActive) {
-      fetchTables(silent: true);
+      _refreshFromPoll();
     }
   }
 
@@ -164,9 +164,11 @@ class TablesController extends GetxController with WidgetsBindingObserver {
     final duration = DeviceConfig.operationMode == OperationMode.local
         ? const Duration(seconds: 5)
         : const Duration(seconds: 20);
-    _pollingTimer = Timer.periodic(duration, (_) {
-      fetchTables(silent: true);
-    });
+    _pollingTimer = Timer.periodic(duration, (_) => _refreshFromPoll());
+  }
+
+  void _refreshFromPoll() {
+    if (_activeFetches == 0) unawaited(fetchTables(silent: true));
   }
 
   int _safeInt(dynamic value) {
@@ -178,6 +180,7 @@ class TablesController extends GetxController with WidgetsBindingObserver {
 
   // Dual-Load Strategy: Load from DB first (instant), then API for fresh status
   Future<void> fetchTables({bool silent = false}) async {
+    _activeFetches++;
     try {
       if (!silent) {
         if (areas.isEmpty) isLoading.value = true;
@@ -241,6 +244,7 @@ class TablesController extends GetxController with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('Error fetching tables: $e');
     } finally {
+      _activeFetches--;
       if (!silent) isLoading.value = false;
     }
   }
@@ -287,32 +291,37 @@ class TablesController extends GetxController with WidgetsBindingObserver {
         }
         occupancy[tableId] = (occupancy[tableId] ?? 0) + seats;
       }
-      localOrdersOccupancy.assignAll(occupancy);
-      pendingUpdateIds.assignAll(skipIds);
+      if (!mapEquals(localOrdersOccupancy, occupancy)) {
+        localOrdersOccupancy.assignAll(occupancy);
+      }
+      if (!setEquals(pendingUpdateIds, skipIds)) {
+        pendingUpdateIds.assignAll(skipIds);
+      }
     } catch (e) {
       debugPrint("Error updating local occupancy: $e");
     }
   }
 
   Future<void> _loadFromLocalDB() async {
-    final localAreas = await _dbHelper.getAreas();
-    List<AreaModel> fetchedAreas = [];
-
-    for (var areaMap in localAreas) {
-      final tablesMap = await _dbHelper.getTablesForArea(areaMap['id']);
-
-      fetchedAreas.add(
-        AreaModel(
-          id: areaMap['id'],
-          name: areaMap['name'],
-          isDefault: areaMap['is_default'],
-          priceGroupID: areaMap['price_group_id'],
-          tables: tablesMap
-              .map((t) => TableModel.fromJson(t))
-              .toList(),
-        ),
-      );
+    final layout = await _dbHelper.getTableLayout();
+    final tablesByArea = <int, List<TableModel>>{};
+    for (final table in layout.tables) {
+      final areaId = table['area_id'] as int?;
+      if (areaId != null) {
+        (tablesByArea[areaId] ??= []).add(TableModel.fromJson(table));
+      }
     }
+
+    final fetchedAreas = [
+      for (final area in layout.areas)
+        AreaModel(
+          id: area['id'] as int,
+          name: area['name'] as String,
+          isDefault: area['is_default'] as int,
+          priceGroupID: area['price_group_id'] as int,
+          tables: tablesByArea[area['id']] ?? <TableModel>[],
+        ),
+    ];
 
     areas.assignAll(fetchedAreas);
     if (areas.isEmpty) {
@@ -456,130 +465,109 @@ class TablesController extends GetxController with WidgetsBindingObserver {
 }
 
 class ChairSelectionDialog extends GetView<TablesController> {
-  final TableModel table;
-  final int occupiedCount;
-
   const ChairSelectionDialog({
     super.key,
     required this.table,
     required this.occupiedCount,
   });
 
+  final TableModel table;
+  final int occupiedCount;
+
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    return AlertDialog(
-      backgroundColor: colors.card,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20.r)),
-      title: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            table.name,
-            style: AppTypography.cardTitle.copyWith(
-              fontWeight: FontWeight.bold,
-              color: colors.text,
-            ),
-          ),
-          SizedBox(height: 4.h),
-          Text(
-            'select_chair_count'.tr,
-            style: AppTypography.cardInfo.copyWith(color: colors.subtext),
-          ),
-        ],
-      ),
-      content: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.65,
+    final accent = posNavigationAccent(context);
+    final available = (table.chairCount - occupiedCount).clamp(0, table.chairCount);
+
+    return Obx(() {
+      final selected = controller.selectedChairCount.value;
+      return AlertDialog(
+        scrollable: true,
+        constraints: BoxConstraints.tightFor(
+          width: (MediaQuery.sizeOf(context).width - 32).clamp(0.0, 460.0),
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        backgroundColor: colors.card,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: BorderSide(color: colors.border),
+        ),
+        title: Row(
           children: [
-            Flexible(
-              child: SingleChildScrollView(
-                child: Obx(
-                  () => Wrap(
-              spacing: AppTypography.smallText,
-              runSpacing: AppTypography.smallText,
-              children: List.generate(table.chairCount, (index) {
-                final chairNum = index + 1;
-                final bool isAlreadyOccupied = chairNum <= occupiedCount;
-
-                // Correct logic as requested: Tapping chair X means selecting X - occupiedCount chairs.
-                // Highlights ONLY the tapped chair.
-                // final bool isCurrentlySelected = controller.selectedChairCount.value > 0 &&
-                //                                 (occupiedCount + controller.selectedChairCount.value == chairNum);
-                final bool isCurrentlySelected =
-                    chairNum > occupiedCount &&
-                    chairNum <=
-                        occupiedCount + controller.selectedChairCount.value;
-
-                return InkWell(
-                  onTap: isAlreadyOccupied
-                      ? null
-                      : () {
-                          controller.selectedChairCount.value =
-                              chairNum - occupiedCount;
-                        },
-                  child: Container(
-                    width: AppTypography.iconXL,
-                    height: AppTypography.iconXL,
-                    decoration: BoxDecoration(
-                      color: isCurrentlySelected
-                          ? AppTheme.primaryGreen
-                          : (isAlreadyOccupied
-                                ? Colors.red.withOpacity(0.2)
-                                : colors.textField),
-                      borderRadius: BorderRadius.circular(10.r),
-                      border: Border.all(
-                        color: isCurrentlySelected
-                            ? AppTheme.primaryGreen
-                            : colors.border,
-                        width: 1.5,
-                      ),
-                    ),
-                    child: Center(
-                      child: Text(
-                        chairNum.toString(),
-                        style: TextStyle(
-                          color: isCurrentlySelected
-                              ? Colors.white
-                              : (isAlreadyOccupied ? Colors.red : colors.text),
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  ),
-                );
-                  }),
-                ),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: .12),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: SizedBox.square(
+                dimension: 38,
+                child: Icon(Icons.table_restaurant_outlined, color: accent, size: 21),
               ),
             ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                table.name,
+                style: TextStyle(color: colors.text, fontWeight: FontWeight.w700),
+              ),
             ),
-            SizedBox(height: 24.h),
-          Row(
-            children: [
-              Expanded(
-                child: PrimaryButton(
-                  text: 'cancel'.tr,
-                  onPressed: () => Get.back(),
-                  color: Colors.grey.shade200,
-                  style: TextStyle(color: Colors.black87),
-                ),
-              ),
-              SizedBox(width: 12.w),
-              Expanded(
-                child: PrimaryButton(
-                  text: 'confirm'.tr,
-                  onPressed: () => controller.confirmSelection(table),
-                  color: AppTheme.primaryGreen,
-                ),
-              ),
-            ],
-          ),
           ],
         ),
-      ),
-    );
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('select_chair_count'.tr, style: TextStyle(color: colors.text, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 6),
+            Text(
+              'tables_seats_free'.trParams({
+                'available': '$available',
+                'total': '${table.chairCount}',
+              }),
+              style: TextStyle(color: colors.subtext),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (var count = 1; count <= available; count++)
+                  ChoiceChip(
+                    label: Text('$count'),
+                    selected: selected == count,
+                    showCheckmark: false,
+                    selectedColor: accent.withValues(alpha: .16),
+                    backgroundColor: colors.textField,
+                    labelStyle: TextStyle(
+                      color: selected == count ? accent : colors.text,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    onSelected: (_) => controller.selectedChairCount.value = count,
+                  ),
+              ],
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text('cancel'.tr),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: accent,
+              foregroundColor: colors.isDark ? AppTheme.darkBg : Colors.white,
+              minimumSize: const Size(0, 44),
+            ),
+            onPressed: selected < 1 || selected > available
+                ? null
+                : () => controller.confirmSelection(table),
+            child: Text('confirm'.tr),
+          ),
+        ],
+      );
+    });
   }
 }

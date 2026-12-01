@@ -1,6 +1,8 @@
-import 'package:get/get_navigation/src/routes/get_route.dart';
+import 'package:flutter/widgets.dart';
+import 'package:get/get.dart';
 import 'package:restaurant_pos/app/modules/home/views/blocked/blocked_screen.dart';
 
+import '../data/utils/AppState.dart';
 import '../modules/auth/bindings/auth_binding.dart';
 import '../modules/auth/bindings/sync_binding.dart';
 import '../modules/auth/views/auth_view.dart';
@@ -17,6 +19,12 @@ import '../modules/home/views/settings/settings_view.dart';
 import '../modules/order_type/bindings/order_type_binding.dart';
 import '../modules/order_type/views/order_type_view.dart';
 part 'app_routes.dart';
+
+class _CashierAccessMiddleware extends GetMiddleware {
+  @override
+  RouteSettings? redirect(String? route) =>
+      AppState.isCaptain ? const RouteSettings(name: Routes.HOME) : null;
+}
 
 class AppPages {
   AppPages._();
@@ -54,6 +62,7 @@ class AppPages {
       name: _Paths.CASHIER,
       page: () => const CashierView(),
       binding: CashierBinding(),
+      middlewares: [_CashierAccessMiddleware()],
     ),
     GetPage(
       name: _Paths.SETTINGS,

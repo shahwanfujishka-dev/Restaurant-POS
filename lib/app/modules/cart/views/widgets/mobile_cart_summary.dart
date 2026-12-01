@@ -1,7 +1,5 @@
-
 import 'package:flutter/material.dart';
 import 'package:restaurant_pos/app/widgets/order_follow_up.dart';
-import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 
 import '../../../../../helper/network_helper.dart';
@@ -11,17 +9,25 @@ import '../../../../data/models/order_model.dart';
 import '../../../../data/utils/AppState.dart';
 import '../../../../routes/app_pages.dart';
 import '../../../../theme/app_theme.dart';
-import '../../../../theme/app_typography.dart';
-import '../../../../widgets/reusable_button.dart';
+import '../../../../widgets/navigation_rail.dart';
 import '../../../home/controller/dashboard_controller.dart';
 import '../../controller/cart_controller.dart';
 
-class MobileCartSummary extends StatelessWidget {
+class MobileCartSummary extends StatefulWidget {
+  const MobileCartSummary({super.key, required this.controller});
+
   final CartController controller;
 
-  MobileCartSummary({super.key, required this.controller});
+  @override
+  State<MobileCartSummary> createState() => _MobileCartSummaryState();
+}
 
-  void _navigateToCashier() async {
+class _MobileCartSummaryState extends State<MobileCartSummary> {
+  bool _showBreakdown = false;
+
+  CartController get controller => widget.controller;
+
+  Future<void> _navigateToCashier() async {
     if (controller.cartItems.isEmpty || controller.isProcessing.value) return;
 
     if (AppState.orderType.id == 0 && !controller.hasSelectedTable) {
@@ -34,10 +40,7 @@ class MobileCartSummary extends StatelessWidget {
     );
 
     if (!hasValidItems) {
-      showSafeSnackbar(
-        "Empty Order",
-        "Please add at least one item before proceeding to receipt.",
-      );
+      showSafeSnackbar('empty_order'.tr, 'empty_order_msg'.tr);
       return;
     }
 
@@ -45,6 +48,8 @@ class MobileCartSummary extends StatelessWidget {
       showSafeSnackbar('no_internet'.tr, 'check_network_msg'.tr);
       return;
     }
+
+    if (!mounted || controller.isProcessing.value) return;
 
     final List<OrderItem> items = controller.cartItems
         .where((ci) => !ci.isDeleted.value && ci.quantity.value > 0)
@@ -93,231 +98,168 @@ class MobileCartSummary extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final accent = posNavigationAccent(context);
+    final dashboard = Get.find<DashboardController>();
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
 
     return Obx(() {
-      if (controller.cartItems.isEmpty) {
-        return const SizedBox.shrink();
-      }
+      if (controller.totalItemsCount == 0) return const SizedBox.shrink();
+      final showTax = dashboard.vatType.value == 0;
+      final total = showTax ? controller.grandTotal : controller.totalAmount;
+      final processing = controller.isProcessing.value;
 
-      final bottomInset = MediaQuery.of(context).viewPadding.bottom;
-
-      return AnimatedContainer(
-        duration: const Duration(milliseconds: 280),
-        curve: Curves.easeOutCubic,
-        padding: EdgeInsets.only(
-          left: 8.w,
-          right: 8.w,
-          top: 6.w,
-          bottom: bottomInset > 0 ? bottomInset : 8.h,
-        ),
+      return DecoratedBox(
         decoration: BoxDecoration(
           color: colors.card,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24.r)),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(colors.isDark ? 0.35 : 0.08),
-              blurRadius: 20,
-              offset: const Offset(0, -6),
-            ),
-          ],
-        ),
-
-        child: AnimatedSize(
-          duration: const Duration(milliseconds: 250),
-          curve: Curves.easeInOut,
-          child: _buildSummaryCard(context),
-        ),
-      );
-    });
-  }
-
-  Widget _buildSummaryCard(BuildContext context) {
-    final dashboardController = Get.find<DashboardController>();
-    final colors = AppColors.of(context);
-
-    return Obx(() {
-      if (controller.cartItems.isEmpty) return const SizedBox.shrink();
-
-      final showTax = dashboardController.vatType.value == 0;
-      final double grandTotalValue = showTax
-          ? controller.grandTotal
-          : controller.totalAmount;
-
-      return Container(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [
-              colors.card,
-              controller.isEditing
-                  ? Colors.blue.withOpacity(0.08)
-                  : AppTheme.primaryGreen.withOpacity(0.08),
-            ],
-          ),
-          borderRadius: BorderRadius.circular(24.r),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withOpacity(colors.isDark ? 0.2 : 0.05),
-              blurRadius: 10.r,
-              offset: const Offset(0, -5),
-            ),
-          ],
-          border: Border.all(
-            color: controller.isEditing
-                ? Colors.blue.withOpacity(0.2)
-                : AppTheme.primaryGreen.withOpacity(0.2),
-          ),
+          border: Border(top: BorderSide(color: colors.border)),
         ),
         child: Padding(
-          padding: EdgeInsets.all(3.w),
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _buildSummaryHeader(context),
-              SizedBox(height: 4.h),
-              _buildTotalRow(
-                context,
-                label: 'subtotal'.tr,
-                value: controller.totalAmount,
-                isBold: false,
+              Semantics(
+                expanded: _showBreakdown,
+                child: Tooltip(
+                  message: 'bill_summary'.tr,
+                  child: Material(
+                    color: colors.textField,
+                    borderRadius: BorderRadius.circular(10),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () =>
+                          setState(() => _showBreakdown = !_showBreakdown),
+                      child: Padding(
+                        padding: const EdgeInsetsDirectional.fromSTEB(
+                          12,
+                          10,
+                          8,
+                          10,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: _AmountRow(
+                                'grand_total'.tr,
+                                total,
+                                primary: true,
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            AnimatedRotation(
+                              turns: _showBreakdown ? .5 : 0,
+                              duration: duration,
+                              child: Icon(
+                                Icons.keyboard_arrow_down_rounded,
+                                color: colors.subtext,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               ),
-              if (showTax) ...[
-                SizedBox(height: 4.h),
-                if (AppState.cmpTaxType == 1) ...[
-                  _buildTotalRow(
-                    context,
-                    label: 'tax'.tr,
-                    value: controller.totalTaxAmount,
-                    isBold: false,
+              AnimatedSize(
+                duration: duration,
+                alignment: Alignment.topCenter,
+                child: !_showBreakdown
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        child: Column(
+                          children: [
+                            _AmountRow('subtotal'.tr, controller.totalAmount),
+                            if (showTax)
+                              if (AppState.cmpTaxType == 1)
+                                _AmountRow('tax'.tr, controller.totalTaxAmount)
+                              else ...[
+                                _AmountRow(
+                                  'cgst'.tr,
+                                  controller.totalTaxAmount / 2,
+                                ),
+                                _AmountRow(
+                                  'sgst'.tr,
+                                  controller.totalTaxAmount / 2,
+                                ),
+                              ],
+                          ],
+                        ),
+                      ),
+              ),
+              const SizedBox(height: 8),
+              FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 48),
+                  backgroundColor: accent,
+                  foregroundColor: colors.isDark
+                      ? AppTheme.darkBg
+                      : Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                ] else ...[
-                  _buildTotalRow(
+                ),
+                icon: processing
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.receipt_long_outlined, size: 19),
+                label: Text(
+                  (controller.isEditing ? 'update_kot' : 'place_order').tr,
+                  textAlign: TextAlign.center,
+                ),
+                onPressed: processing
+                    ? null
+                    : () => submitCartOrder(
+                        controller: controller,
+                        destination: Routes.ORDER_TYPE,
+                        validateClient: true,
+                      ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  _action(
                     context,
-                    label: 'CGST',
-                    value: (controller.totalTaxAmount / 2),
-                    isBold: false,
+                    'hold'.tr,
+                    processing
+                        ? null
+                        : () => submitCartOrder(
+                            controller: controller,
+                            destination: Routes.ORDER_TYPE,
+                            isDraft: true,
+                            validateClient: true,
+                          ),
                   ),
-                  _buildTotalRow(
+                  _action(
                     context,
-                    label: 'SGST',
-                    value: (controller.totalTaxAmount / 2),
-                    isBold: false,
+                    'kot_and_print'.tr,
+                    processing
+                        ? null
+                        : () => submitCartOrder(
+                            controller: controller,
+                            destination: Routes.ORDER_TYPE,
+                            shouldPrintReceipt: true,
+                            validateClient: true,
+                          ),
                   ),
+                  if (!AppState.isCaptain)
+                    _action(
+                      context,
+                      'receipt'.tr,
+                      processing ? null : _openReceipt,
+                    ),
                 ],
-              ],
-              SizedBox(height: 4.h),
-              _buildDivider(context),
-              SizedBox(height: 7.h),
-              _buildTotalRow(
-                context,
-                label: 'grand_total'.tr,
-                value: grandTotalValue,
-                isBold: true,
               ),
-              SizedBox(height: 5.h),
-              Padding(
-                padding: EdgeInsets.symmetric(horizontal: 10.w),
-                child: Column(
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          flex: 2,
-                          child: PrimaryButton(
-                            isLoading: controller.isProcessing.value,
-                            height: 48.h,
-                            onPressed: () => submitCartOrder(
-                              controller: controller,
-                              destination: Routes.ORDER_TYPE,
-                              isDraft: true,
-                              validateClient: true,
-                            ),
-                            color: colors.isDark
-                                ? Colors.orange.shade900
-                                : Colors.orange.shade700,
-                            text: "Hold",
-                            icon: Icons.pause,
-                          ),
-                        ),
-                        SizedBox(width: 8.w),
-                        Expanded(
-                          flex: 2,
-                          child: PrimaryButton(
-                            isLoading: controller.isProcessing.value,
-                            onPressed: () => submitCartOrder(
-                              controller: controller,
-                              destination: Routes.ORDER_TYPE,
-                              validateClient: true,
-                            ),
-                            text: controller.isEditing
-                                ? "Update KOT"
-                                : 'place_order'.tr,
-                          ),
-                        ),
-                      ],
-                    ),
-                    SizedBox(height: 8.h),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: PrimaryButton(
-                            isLoading: controller.isProcessing.value,
-                            height: 48.h,
-                            onPressed: () => submitCartOrder(
-                              controller: controller,
-                              destination: Routes.ORDER_TYPE,
-                              shouldPrintReceipt: true,
-                              validateClient: true,
-                            ),
-                            color: Colors.blueGrey,
-                            text: "KOT & Print",
-                            icon: Icons.print,
-                          ),
-                        ),
-                        SizedBox(width: 8.w),
-                        Expanded(
-                          child: PrimaryButton(
-                            isLoading: controller.isProcessing.value,
-                            height: 48.h,
-                            onPressed: () async {
-                              if (controller.selectedCaptainId.value == null) {
-                                showSafeSnackbar(
-                                  "Captain Required",
-                                  "Please select a captain before placing the order.",
-                                );
-                                return;
-                              }
-                              if (DeviceConfig.isOnline &&
-                                  !await NetworkHelper.hasInternetConnection()) {
-                                showSafeSnackbar(
-                                  'no_internet'.tr,
-                                  'check_network_msg'.tr,
-                                );
-                                return;
-                              }
-                              _navigateToCashier();
-                            },
-                            color: colors.isDark
-                                ? Colors.redAccent.shade700
-                                : Colors.redAccent.shade400,
-                            text: "Receipt",
-                            icon: Icons.receipt,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-              if (controller.isEditing && !controller.isProcessing.value)
-                TextButton(
-                  onPressed: controller.stopEditing,
-                  child: const Text(
-                    "Cancel Edit",
-                    style: TextStyle(color: Colors.red),
-                  ),
-                ),
             ],
           ),
         ),
@@ -325,78 +267,67 @@ class MobileCartSummary extends StatelessWidget {
     });
   }
 
-  Widget _buildSummaryHeader(BuildContext context) {
-    final colors = AppColors.of(context);
-    final color = controller.isEditing ? Colors.blue : AppTheme.primaryGreen;
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Container(
-          padding: EdgeInsets.all(8.w),
-          decoration: BoxDecoration(
-            color: color.withOpacity(0.15),
-            borderRadius: BorderRadius.circular(8.r),
-          ),
-          child: Icon(Icons.receipt_long, size: 20.sp, color: color),
-        ),
-        SizedBox(width: 8.w),
-        Text(
-          controller.isEditing ? "Edit Order Summary" : 'bill_summary'.tr,
-          style: AppTypography.cardTitle.copyWith(
-            fontWeight: FontWeight.bold,
-            fontSize: 16.sp,
-            color: colors.text,
-          ),
-        ),
-      ],
-    );
+  Future<void> _openReceipt() async {
+    if (controller.selectedCaptainId.value == null) {
+      showSafeSnackbar('captain_required'.tr, 'captain_required_msg'.tr);
+      return;
+    }
+    await _navigateToCashier();
   }
 
-  Widget _buildDivider(BuildContext context) {
+  Widget _action(BuildContext context, String label, VoidCallback? onPressed) {
     final colors = AppColors.of(context);
-    return Container(
-      height: 1,
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [Colors.transparent, colors.border, Colors.transparent],
-        ),
+    return OutlinedButton(
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        foregroundColor: colors.text,
+        side: BorderSide(color: colors.border),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       ),
+      onPressed: onPressed,
+      child: Text(label, textAlign: TextAlign.center),
     );
   }
+}
 
-  Widget _buildTotalRow(
-    BuildContext context, {
-    required String label,
-    required double value,
-    required bool isBold,
-  }) {
+class _AmountRow extends StatelessWidget {
+  const _AmountRow(this.label, this.amount, {this.primary = false});
+
+  final String label;
+  final double amount;
+  final bool primary;
+
+  @override
+  Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    final accentColor = controller.isEditing
-        ? Colors.blue
-        : AppTheme.primaryGreen;
-
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text(
-          label,
-          style: isBold
-              ? AppTypography.cardTitle.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: colors.text,
-                )
-              : AppTypography.cardSubtitle.copyWith(color: colors.subtext),
-        ),
-        Text(
-          value.toStringAsFixed(2),
-          style: isBold
-              ? AppTypography.cardTitle.copyWith(
-                  fontWeight: FontWeight.bold,
-                  color: accentColor,
-                )
-              : AppTypography.cardTitle.copyWith(color: colors.text),
-        ),
-      ],
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: primary ? colors.text : colors.subtext,
+                fontWeight: primary ? FontWeight.w700 : FontWeight.w500,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              amount.toStringAsFixed(2),
+              textAlign: TextAlign.end,
+              style: TextStyle(
+                color: primary ? posNavigationAccent(context) : colors.text,
+                fontSize: primary ? 18 : 14,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:developer';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
@@ -12,6 +12,7 @@ import 'package:restaurant_pos/app/modules/home/controller/table_controller.dart
 import 'package:restaurant_pos/helper/snackbar_helper.dart';
 import 'package:uuid/uuid.dart';
 import '../../../data/Device_Roles/device_roles.dart';
+import '../../../data/services/api_services.dart';
 import '../../../data/services/database_helper.dart';
 import '../../../data/services/local_hub_client.dart';
 import '../../../data/services/local_hub_network.dart';
@@ -19,8 +20,16 @@ import '../../../data/services/local_hub_server.dart';
 import '../../../data/services/sync_service.dart';
 import '../../../data/utils/AppState.dart';
 
+class HubIdentityMismatch implements Exception {
+  const HubIdentityMismatch();
+}
+
 class SettingsController extends GetxController {
   final SyncService _syncService = Get.find<SyncService>();
+  List<OrderSyncIssue> get syncIssues => _syncService.orderSyncIssues.values.toList();
+
+  Future<void> viewSyncIssue(OrderSyncIssue issue) =>
+      Get.find<OrdersController>().openSyncIssue(issue);
   final isBackgroundSync = AppState.isBackgroundSyncEnabled.obs;
   RxBool get isMasterSyncing => _syncService.isMasterSyncing;
   RxDouble get masterSyncProgress => _syncService.masterSyncProgress;
@@ -120,18 +129,30 @@ class SettingsController extends GetxController {
 
   Future<bool> verifyConnection() async {
     final ip = hostIp.value;
-    if (ip == null || ip.isEmpty) {
+    if (isTestingHubConnection.value) return false;
+    final port = hostPort.value;
+    if (ip == null || ip.isEmpty || !DeviceConfig.hasAuthToken) {
       isHubConnected.value = false;
       return false;
     }
     try {
       await LocalHubClient.instance
-          .testConnection(hostIp: ip, port: hostPort.value)
+          .testConnection(hostIp: ip, port: port)
           .timeout(const Duration(seconds: 3));
+      if (!isLocalMode ||
+          hostIp.value != ip ||
+          hostPort.value != port ||
+          isTestingHubConnection.value ||
+          !DeviceConfig.hasAuthToken) {
+        return false;
+      }
       isHubConnected.value = true;
       return true;
     } catch (_) {
-      isHubConnected.value = false;
+      if (hostIp.value == ip && hostPort.value == port &&
+          !isTestingHubConnection.value) {
+        isHubConnected.value = false;
+      }
       return false;
     }
   }
@@ -155,8 +176,8 @@ class SettingsController extends GetxController {
 
   bool get isLocalMode => operationMode.value == OperationMode.local;
   bool get isOnlineMode => operationMode.value == OperationMode.online;
-  bool get isHost => deviceRoleRx.value == DeviceRole.server;
-  bool get isClient => deviceRoleRx.value == DeviceRole.client;
+  bool get isHost => !AppState.isCaptain && deviceRoleRx.value == DeviceRole.server;
+  bool get isClient => !isHost;
   String get deviceRoleLabel => DeviceConfig.roleName;
   String get operationModeLabel => DeviceConfig.operationModeName;
 
@@ -173,6 +194,7 @@ class SettingsController extends GetxController {
   }
 
   Future<void> changeOperationMode(bool local) async {
+    if (isChangingRole.value || isTestingHubConnection.value) return;
     final newMode = local ? OperationMode.local : OperationMode.online;
     if (!local && isLocalMode && isHost && connectedDevices.isNotEmpty) {
       final confirm = await Get.dialog<bool>(
@@ -208,7 +230,7 @@ class SettingsController extends GetxController {
         await startLocalServer();
       } else {
         toggleBackgroundSync(false);
-        if (isHost) await startLocalServer();
+        await verifyConnection();
       }
     } else {
       if (LocalHubServer.instance.isRunning) {
@@ -261,7 +283,7 @@ class SettingsController extends GetxController {
   }
 
   Future<void> becomeHost() async {
-    if (isChangingRole.value) return;
+    if (AppState.isCaptain || isChangingRole.value) return;
     isChangingRole.value = true;
     try {
       final String myDeviceId = await _getOrCreateDeviceId();
@@ -359,6 +381,7 @@ class SettingsController extends GetxController {
   }
 
   Future<void> startLocalServer() async {
+    if (AppState.isCaptain) return;
     try {
       final String myDeviceId = await _getOrCreateDeviceId();
       final String? probeIp = await LocalHubNetwork.getLocalIp();
@@ -394,21 +417,32 @@ class SettingsController extends GetxController {
   }
 
   Future<void> setHostIp(String ip) async {
-    hostIp.value = ip.trim();
-    await DeviceConfig.setHostIp(ip.trim());
+    final address = ip.trim();
+    if (isTestingHubConnection.value || address == hostIp.value) return;
     isHubConnected.value = false;
-    verifyConnection().then((connected) {
-      if (connected) testHubConnection();
-    });
+    await DeviceConfig.clearAuthToken();
+    await DeviceConfig.setHostDeviceId(null);
+    await DeviceConfig.setHostIp(address);
+    hostIp.value = address.isEmpty ? null : address;
+    if (!AppState.isCaptain && address.isNotEmpty) await testHubConnection();
   }
 
   Future<void> setHostPort(int port) async {
-    hostPort.value = port;
-    await DeviceConfig.setHostPort(port);
+    if (isTestingHubConnection.value ||
+        port == hostPort.value ||
+        port < 1 ||
+        port > 65535) {
+      return;
+    }
     isHubConnected.value = false;
+    await DeviceConfig.clearAuthToken();
+    await DeviceConfig.setHostDeviceId(null);
+    await DeviceConfig.setHostPort(port);
+    hostPort.value = port;
   }
 
   Future<void> testHubConnection() async {
+    if (!isLocalMode || !isClient || isTestingHubConnection.value) return;
     final ip = hostIp.value?.trim();
     if (ip == null || ip.isEmpty) {
       Get.snackbar(
@@ -419,42 +453,67 @@ class SettingsController extends GetxController {
       return;
     }
     try {
-      isTestingHubConnection.value = true;
-      await LocalHubClient.instance.testConnection(
-        hostIp: ip,
-        port: hostPort.value,
+      await _connectHub(ip);
+      Get.snackbar(
+        'Success',
+        'Connected to Main Cashier',
+        snackPosition: SnackPosition.BOTTOM,
       );
-      final currentDeviceId = await _getOrCreateDeviceId();
-      final registration = await LocalHubClient.instance.registerDevice(
-        hostIp: ip,
-        port: hostPort.value,
-        deviceName: '${DeviceConfig.isDesktop ? "Desktop" : "Mobile"} Client',
-        role: 'client',
-        deviceId: currentDeviceId,
-        userId: AppState.userId?.toString(),
-        userName: AppState.username,
-      );
-      final token = registration['data']?['authToken']?.toString() ?? '';
-      if (token.isNotEmpty) {
-        await DeviceConfig.setAuthToken(token);
-        isHubConnected.value = true;
-        Get.find<SyncService>().syncPendingHubOrders();
-        _refreshControllers();
-        if (Get.isRegistered<PrinterController>())
-          Get.find<PrinterController>().syncPrinterAssignmentsFromHub();
-        Get.snackbar(
-          'Success',
-          'Connected to Main Cashier',
-          snackPosition: SnackPosition.BOTTOM,
-        );
-      }
-    } catch (e) {
+    } catch (_) {
       isHubConnected.value = false;
       Get.snackbar(
         'Connection Failed',
         'Could not reach Main Cashier.',
         snackPosition: SnackPosition.BOTTOM,
       );
+    }
+  }
+
+  Future<void> reconnectToHub(String ip) => _connectHub(ip);
+
+  Future<void> _connectHub(String ip) async {
+    if (!isLocalMode || !isClient || isTestingHubConnection.value) {
+      throw StateError('Main Cashier connection unavailable');
+    }
+
+    final port = hostPort.value;
+    final session = AppState.sessionVersion;
+    isTestingHubConnection.value = true;
+    try {
+      final status = await LocalHubClient.instance.testConnection(
+        hostIp: ip,
+        port: port,
+      );
+      final hostId = status['hostDeviceId']?.toString();
+      final expectedHostId = DeviceConfig.hostDeviceId;
+      if (hostId == null ||
+          hostId.isEmpty ||
+          (expectedHostId != null && expectedHostId != hostId)) {
+        throw const HubIdentityMismatch();
+      }
+      if (AppState.isChangingUser || session != AppState.sessionVersion) {
+        throw StateError('POS user session changed');
+      }
+      final currentDeviceId = await _getOrCreateDeviceId();
+      await LocalHubClient.instance.registerDevice(
+        hostIp: ip,
+        port: port,
+        deviceName: '${DeviceConfig.isDesktop ? "Desktop" : "Mobile"} Client',
+        role: 'client',
+        deviceId: currentDeviceId,
+        userName: AppState.username,
+      );
+      await DeviceConfig.setHostDeviceId(hostId);
+      if (hostIp.value != ip) {
+        await DeviceConfig.setHostIp(ip);
+        hostIp.value = ip;
+      }
+      isHubConnected.value = true;
+      _syncService.syncPendingHubOrders();
+      _refreshControllers();
+      if (Get.isRegistered<PrinterController>()) {
+        Get.find<PrinterController>().syncPrinterAssignmentsFromHub();
+      }
     } finally {
       isTestingHubConnection.value = false;
     }
@@ -508,6 +567,130 @@ class SettingsController extends GetxController {
     }
   }
 
+  final isCheckingOrderBackup = false.obs;
+
+  Future<void> checkOrderBackup() async {
+    if (isCheckingOrderBackup.value) return;
+    isCheckingOrderBackup.value = true;
+    try {
+      final report = await DatabaseHelper.instance.inspectLatestOrderBackup();
+      if (isClosed) return;
+      await Get.dialog<void>(
+        AlertDialog(
+          title: const Text('Order backup check'),
+          content: SingleChildScrollView(
+            child: Text(
+              report == null
+                  ? 'No order backup file is available yet.'
+                  : '${report.fileName}\n\n'
+                    'Orders marked synced: ${report.acknowledgedOrders}\n'
+                    'Orders to verify on server: ${report.ordersToVerify}\n'
+                    'Payments marked synced: ${report.acknowledgedPayments}\n'
+                    'Payments to verify on server: ${report.paymentsToVerify}\n'
+                    'Orders marked pending on local hub: ${report.ordersPendingHub}\n\n'
+                    'These flags were recorded when the file was created.',
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Get.back(), child: const Text('Close')),
+          ],
+        ),
+      );
+    } catch (error, stackTrace) {
+      log('Order backup check failed', error: error, stackTrace: stackTrace);
+      if (!isClosed) {
+        showSafeSnackbar(
+          'Order backup check failed',
+          'Check that the archive and its original encryption key are available.',
+        );
+      }
+    } finally {
+      isCheckingOrderBackup.value = false;
+    }
+  }
+
+  final isRunningRecoveryDrill = false.obs;
+
+  Future<void> runDatabaseRecoveryDrill() async {
+    if (isRunningRecoveryDrill.value) return;
+    isRunningRecoveryDrill.value = true;
+    try {
+      final restored = await DatabaseHelper.instance.runDatabaseRecoveryDrill();
+      await Get.dialog<void>(
+        AlertDialog(
+          title: const Text('Database recovery passed'),
+          content: Text(
+            'The damaged test copy was rejected. The restored copy passed '
+            'the integrity check.\n\n'
+            'Orders: ${restored.orders}\n'
+            'Order items: ${restored.items}\n'
+            'Payments: ${restored.payments}',
+          ),
+          actions: [
+            TextButton(onPressed: () => Get.back(), child: const Text('Close')),
+          ],
+        ),
+      );
+    } catch (error, stackTrace) {
+      log('Database recovery drill failed', error: error, stackTrace: stackTrace);
+      showSafeSnackbar(
+        'Database recovery drill failed',
+        'See the debug log for details.',
+        duration: const Duration(seconds: 5),
+      );
+    } finally {
+      isRunningRecoveryDrill.value = false;
+    }
+  }
+
+  bool get supportsHardCrashDrill => Platform.isAndroid;
+
+  Future<void> runHardDatabaseCrashDrill() async {
+    if (isRunningRecoveryDrill.value) return;
+    isRunningRecoveryDrill.value = true;
+    try {
+      final confirmed = await Get.dialog<bool>(
+        AlertDialog(
+          title: const Text('Hard database crash test'),
+          content: const Text(
+            'Save any open cart first. Starting this test will immediately close '
+            'the app while SQLite is writing to a test copy.\n\n'
+            'After relaunch, open this test again to check recovery.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Get.back(), child: const Text('Cancel')),
+            TextButton(
+              onPressed: () => Get.back(result: true),
+              child: const Text('Run or check test'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+      final recovered = await DatabaseHelper.instance.runHardDatabaseCrashDrill();
+      await Get.dialog<void>(
+        AlertDialog(
+          title: const Text('Hard crash recovery passed'),
+          content: Text(
+            'SQLite rolled back the interrupted write. The recovered copy passed '
+            'the integrity check.\n\n'
+            'Orders: ${recovered.orders}\n'
+            'Order items: ${recovered.items}\n'
+            'Payments: ${recovered.payments}',
+          ),
+          actions: [
+            TextButton(onPressed: () => Get.back(), child: const Text('Close')),
+          ],
+        ),
+      );
+    } catch (error, stackTrace) {
+      log('Hard database crash test failed', error: error, stackTrace: stackTrace);
+      showSafeSnackbar('Hard crash test failed', error.toString());
+    } finally {
+      isRunningRecoveryDrill.value = false;
+    }
+  }
+
   Future<void> refreshPendingCount() async {
     // 🔥 Fix: Use distinct UUID count so an order + payment count as 1 item
     pendingCount.value = await DatabaseHelper.instance
@@ -517,21 +700,6 @@ class SettingsController extends GetxController {
   Future<void> syncOrdersToLive() async {
     if (isLocalMode && isClient) return;
     if (isSyncingOrders.value) return;
-    try {
-      final result = await InternetAddress.lookup(
-        'google.com',
-      ).timeout(const Duration(seconds: 5));
-      if (result.isEmpty || result[0].rawAddress.isEmpty) {
-        showSafeSnackbar(
-          "No Internet",
-          "Please check your network connection.",
-        );
-        return;
-      }
-    } catch (_) {
-      showSafeSnackbar("No Internet", "Please check your network connection.");
-      return;
-    }
     if (_syncService.isSyncing.value) {
       showSafeSnackbar(
         "Sync In Progress",
@@ -541,6 +709,18 @@ class SettingsController extends GetxController {
     }
     isSyncingOrders.value = true;
     try {
+      try {
+        final server = Uri.parse(Get.find<ApiService>().baseUrl);
+        final socket = await Socket.connect(
+          server.host,
+          server.port,
+          timeout: const Duration(seconds: 5),
+        );
+        socket.destroy();
+      } on SocketException {
+        showSafeSnackbar('no_internet'.tr, 'check_network_msg'.tr);
+        return;
+      }
       await _syncService.syncPendingOrders();
       await refreshPendingCount();
       _refreshControllers();
@@ -549,11 +729,25 @@ class SettingsController extends GetxController {
           "Sync Complete",
           "All data has been synced to the live server.",
         );
-      } else {
+      } else if (syncIssues.isNotEmpty) {
+        final issue = syncIssues.first;
+        final table = issue.table.isEmpty ? '' : ' · ${issue.table}';
         showSafeSnackbar(
-          "Sync Partial",
-          "Some items could not be synced. Check logs for details.",
+          'Order #${issue.reference}$table',
+          syncIssues.length == 1
+              ? issue.reason
+              : '${issue.reason} See Sync issues for all ${syncIssues.length} orders.',
+          duration: const Duration(seconds: 5),
+          mainButton: TextButton(
+            onPressed: () {
+              Get.closeAllSnackbars();
+              unawaited(viewSyncIssue(issue));
+            },
+            child: const Text('Open order'),
+          ),
         );
+      } else {
+        showSafeSnackbar('Sync Partial', 'Some orders or payments are still pending.');
       }
     } catch (e) {
       showSafeSnackbar("Sync Error", "An error occurred: $e");

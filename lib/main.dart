@@ -6,7 +6,6 @@ import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:sqflite/sqflite.dart' as mobile_sqflite;
@@ -18,14 +17,69 @@ import 'app/data/services/local_hub_server.dart';
 import 'app/data/services/sync_service.dart';
 import 'app/data/translations/app_translations.dart';
 import 'app/data/utils/AppState.dart';
+import 'app/widgets/database_recovery_app.dart';
 import 'app/routes/app_pages.dart';
 import 'app/theme/app_theme.dart';
 import 'app/theme/theme_controller.dart';
 
-void main() async {
-  WidgetsFlutterBinding.ensureInitialized();
+final Stopwatch? _startupClock = kProfileMode ? (Stopwatch()..start()) : null;
 
-  // Initialize Firebase and disable Crashlytics collection in debug mode
+void _markStartup(String phase) {
+  final clock = _startupClock;
+  if (clock != null) debugPrint('POS_STARTUP $phase ${clock.elapsedMilliseconds}');
+}
+
+void main() async {
+  _markStartup('begin');
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const MaterialApp(
+    debugShowCheckedModeBanner: false,
+    home: Scaffold(body: Center(child: CircularProgressIndicator())),
+  ));
+
+  final crashReporting = _initializeCrashReporting();
+
+// GetStorage().erase();
+  // Capture the existing native database directory on mobile before switching
+  // the sqflite-compatible API to the SQLCipher-backed FFI implementation.
+  final legacyMobileDatabasesPath =
+      Platform.isAndroid || Platform.isIOS
+          ? await mobile_sqflite.getDatabasesPath()
+          : null;
+
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
+  DatabaseHelper.configureDatabasesDirectory(
+    legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath(),
+    inspectPlaintextInDebug: true,
+  );
+
+  await GetStorage.init();
+  if (!kDebugMode && AppState.databaseRecoveryRequested) {
+    await crashReporting;
+    runApp(DatabaseRecoveryApp(
+      allowContinue: true,
+      onRestored: () async {
+        await AppState.clearDatabaseRecoveryRequest();
+        await _startNormalApp();
+      },
+    ));
+    return;
+  }
+  try {
+    await DatabaseHelper.instance.verifyStartupDatabase();
+    _markStartup('database');
+  } catch (error, stackTrace) {
+    await crashReporting;
+    log('Local database startup failed', error: error, stackTrace: stackTrace);
+    runApp(DatabaseRecoveryApp(onRestored: _startNormalApp));
+    return;
+  }
+  await crashReporting;
+  await _startNormalApp();
+}
+
+Future<void> _initializeCrashReporting() async {
   try {
     await Firebase.initializeApp();
     await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(!kDebugMode);
@@ -41,21 +95,10 @@ void main() async {
     debugPrint("Firebase/Crashlytics setup: $e");
   }
 
-// GetStorage().erase();
-  // Capture the existing native database directory on mobile before switching
-  // the sqflite-compatible API to the SQLCipher-backed FFI implementation.
-  final legacyMobileDatabasesPath =
-      Platform.isAndroid || Platform.isIOS
-          ? await mobile_sqflite.getDatabasesPath()
-          : null;
+  _markStartup('firebase');
+}
 
-  sqfliteFfiInit();
-  databaseFactory = databaseFactoryFfi;
-  DatabaseHelper.configureDatabasesDirectory(
-    legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath(),
-  );
-
-  await GetStorage.init();
+Future<void> _startNormalApp() async {
   final savedLang = GetStorage().read('app_language') ?? 'en';
   final initialLocale = savedLang == 'ar' ? const Locale('ar', 'AR') : const Locale('en', 'US');
   try {
@@ -63,20 +106,9 @@ void main() async {
   } catch (e) {
     debugPrint("Main: Failed to start LocalHubServer (port in use or network error): $e");
   }
+  _markStartup('local_hub');
   final apiService = Get.put(ApiService(), permanent: true);
   Get.put(SyncService(), permanent: true);
-  debugPrint(
-    'STORAGE: ${GetStorage().getKeys()} -> ${GetStorage().getValues()}',
-  );
-  final secureStorage = Platform.isMacOS
-      ? const FlutterSecureStorage(
-          mOptions: MacOsOptions(usesDataProtectionKeychain: false),
-        )
-      : const FlutterSecureStorage();
-  final databaseKey = await secureStorage.read(
-    key: 'pos_app_database_key_v1',
-  );
-  debugPrint('Database encryption key available: ${databaseKey != null}');
   final themeController = Get.put(ThemeController(), permanent: true);
 
   final storage = GetStorage();
@@ -85,6 +117,7 @@ void main() async {
   if (AppState.isLoggedIn) {
     final requiresSync = await AppState.requiresMasterSync();
     initialRoute = requiresSync ? Routes.SYNC : Routes.HOME;
+    _markStartup('master_sync_lookup');
 
     try {
       final tempDio = Dio(
@@ -96,6 +129,7 @@ void main() async {
       );
       final response = await tempDio.post(
         ApiEndpoints.checkActiveApp,
+        data: {'usr_id': int.tryParse(AppState.userId) ?? AppState.userId},
         options: Options(headers: {'mobileapptoken': AppState.token}),
       );
       final body = response.data;
@@ -107,13 +141,14 @@ void main() async {
       log("Main: Session check failed: ${e.type}");
     }
 
+    _markStartup('session_check');
     if (sessionExpired) {
-      await AppState.clearAllData();
+      await AppState.expireUserSession();
       initialRoute = AppPages.INITIAL;
     }
   }
 
-  if (AppState.upiId.isEmpty) {
+  if (AppState.isLoggedIn && AppState.upiId.isEmpty) {
     final dbUpi = await DatabaseHelper.instance.getSetting('as_upi_id');
     if (dbUpi != null && dbUpi.isNotEmpty) {
       storage.write('as_upi_id', dbUpi);
@@ -129,7 +164,10 @@ void main() async {
   if (sessionExpired) {
     storage.write('session_expired_flag', true);
   }
-  // print("UPI: ${AppState.upiId}");
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    _markStartup('initial_route_frame');
+    _startupClock?.stop();
+  });
   runApp(MyApp(initialRoute: initialRoute, themeController: themeController, initialLocale: initialLocale));
 }
 

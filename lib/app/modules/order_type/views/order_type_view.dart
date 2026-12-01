@@ -7,6 +7,7 @@ import 'package:shimmer/shimmer.dart';
 
 import '../../../../helper/screen_type.dart';
 import '../../../data/models/order_type.dart';
+import '../../../data/utils/AppState.dart';
 import '../../../theme/app_theme.dart';
 import '../../../theme/app_typography.dart';
 import '../controller/order_type_controller.dart';
@@ -106,26 +107,28 @@ class OrderTypeView extends GetView<OrderTypeController> {
                       isSelected:
                           controller.selectedType.value == OrderType.dineIn,
                     ),
-                    SizedBox(height: 16.h),
-                    _buildTypeCard(
-                      context: context,
-                      type: OrderType.pickUp,
-                      icon: Icons.takeout_dining,
-                      color: Colors.orange.shade600,
-                      description: 'customer_collects'.tr,
-                      isSelected:
-                          controller.selectedType.value == OrderType.pickUp,
-                    ),
-                    SizedBox(height: 16.h),
-                    _buildTypeCard(
-                      context: context,
-                      type: OrderType.delivery,
-                      icon: Icons.delivery_dining,
-                      color: Colors.purple.shade600,
-                      description: 'send_to_address'.tr,
-                      isSelected:
-                          controller.selectedType.value == OrderType.delivery,
-                    ),
+                    if (!AppState.isCaptain) ...[
+                      SizedBox(height: 16.h),
+                      _buildTypeCard(
+                        context: context,
+                        type: OrderType.pickUp,
+                        icon: Icons.takeout_dining,
+                        color: Colors.orange.shade600,
+                        description: 'customer_collects'.tr,
+                        isSelected:
+                            controller.selectedType.value == OrderType.pickUp,
+                      ),
+                      SizedBox(height: 16.h),
+                      _buildTypeCard(
+                        context: context,
+                        type: OrderType.delivery,
+                        icon: Icons.delivery_dining,
+                        color: Colors.purple.shade600,
+                        description: 'send_to_address'.tr,
+                        isSelected:
+                            controller.selectedType.value == OrderType.delivery,
+                      ),
+                    ],
                   ],
                 );
               }),
@@ -163,10 +166,12 @@ class OrderTypeView extends GetView<OrderTypeController> {
           ),
           SizedBox(height: 24.h),
           _buildShimmerCard(),
-          SizedBox(height: 16.h),
-          _buildShimmerCard(),
-          SizedBox(height: 16.h),
-          _buildShimmerCard(),
+          if (!AppState.isCaptain) ...[
+            SizedBox(height: 16.h),
+            _buildShimmerCard(),
+            SizedBox(height: 16.h),
+            _buildShimmerCard(),
+          ],
         ],
       ),
     );

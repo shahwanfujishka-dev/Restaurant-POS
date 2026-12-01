@@ -19,6 +19,15 @@ import '../views/dashoard/models/dashboard_models.dart';
 import '../views/dashoard/widgets/product_details_dialog.dart';
 import 'settings_controller.dart';
 
+enum FoodDiet {
+  veg(1),
+  nonVeg(2);
+
+  const FoodDiet(this.code);
+
+  final int code;
+}
+
 class DashboardController extends GetxController {
   final ApiService _apiService = Get.find<ApiService>();
   final CartController cartController = Get.find<CartController>();
@@ -35,6 +44,7 @@ class DashboardController extends GetxController {
   late final TextEditingController searchController;
   late final FocusNode searchFocusNode;
   final filteredFoodItems = <FoodItemModel>[].obs;
+  final selectedDiet = Rxn<FoodDiet>();
   final isLoadingProducts = false.obs;
   final searchKeyword = ''.obs;
   final productUnits = <ProductUnit>[].obs;

@@ -26,7 +26,7 @@ class OrderTypeController extends GetxController {
   }
 
   Future<void> selectOrderType(OrderType type, {bool navigate = true}) async {
-    if (isLoading.value) return;
+    if (isLoading.value || !AppState.availableOrderTypes.contains(type)) return;
 
     selectedType.value = type;
     AppState.orderType = type;

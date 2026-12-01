@@ -1,105 +1,193 @@
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:get/get.dart' hide ScreenType;
-import 'package:restaurant_pos/helper/screen_type.dart';
+import 'package:get/get.dart';
 import '../../../../../data/utils/AppState.dart';
 import '../../../../../theme/app_theme.dart';
 import '../../../../../theme/app_typography.dart';
 
 class CashierWidgets {
-  CashierWidgets._(); // private constructor (prevents instantiation)
+  CashierWidgets._();
 
-  // ─────────────────────────────────────────────
-  // PAYMENT METHOD ITEM
-  // ─────────────────────────────────────────────
-  static Widget paymentMethodItem(
-    String method,
-    RxString paymentMethod,
-    dynamic colors,
-    VoidCallback onTap,
-  ) {
-    return Obx(() {
-      final isSelected = paymentMethod.value == method;
-      return GestureDetector(
-        onTap: onTap,
-        child: Container(
-          width: double.infinity,
-          margin: EdgeInsets.only(bottom: 6.h),
-          padding: EdgeInsets.symmetric(horizontal: 10.w, vertical: 16.h),
-          decoration: BoxDecoration(
-            color: isSelected
-                ? AppTheme.primaryGreen.withOpacity(0.1)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(6.r),
-            border: Border.all(
-              color: isSelected ? AppTheme.primaryGreen : colors.border,
-              width: 1,
-            ),
-          ),
-          child: Text(
-            method.tr,
-            style: AppTypography.cardSubtitle.copyWith(
-              color: isSelected ? AppTheme.primaryGreen : colors.text,
-              fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
-            ),
-          ),
-        ),
-      );
-    });
-  }
+  static Color accent(AppColors colors) =>
+      colors.isDark ? const Color(0xFF82D99C) : const Color(0xFF176C4D);
 
-  // ─────────────────────────────────────────────
-  // SPLIT TOGGLE
-  // ─────────────────────────────────────────────
-  static Widget splitToggle(
-    RxBool isSplit,
-    dynamic colors,
-    VoidCallback onTap,
-  ) {
-    return Obx(
-      () => GestureDetector(
-        onTap: onTap,
-        child: Container(
-          width: double.infinity,
-          margin: EdgeInsets.only(top: 8.h),
-          padding: EdgeInsets.symmetric(horizontal: 10.w, vertical: 8.h),
-          decoration: BoxDecoration(
-            color: isSplit.value
-                ? Colors.orange.withOpacity(0.1)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(6.r),
-            border: Border.all(
-              color: isSplit.value ? Colors.orange : colors.border,
-              width: 1,
-            ),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                Icons.call_split,
-                size: 16.sp,
-                color: isSplit.value ? Colors.orange : colors.text,
-              ),
-              SizedBox(width: 8.w),
-              Text(
-                "split_amount".tr,
-                style: AppTypography.cardSubtitle.copyWith(
-                  color: isSplit.value ? Colors.orange : colors.text,
-                  fontWeight: isSplit.value ? FontWeight.bold : FontWeight.w500,
+  static Color tint(AppColors colors) => colors.isDark
+      ? Color.alphaBlend(accent(colors).withValues(alpha: 0.12), colors.card)
+      : const Color(0xFFE8F5EE);
+
+  static Color warning(AppColors colors) =>
+      colors.isDark ? AppTheme.accentAmber : const Color(0xFF875600);
+
+  static Duration motion(BuildContext context) =>
+      MediaQuery.disableAnimationsOf(context)
+      ? Duration.zero
+      : const Duration(milliseconds: 180);
+
+  static Widget panel({
+    required String title,
+    required AppColors colors,
+    required List<Widget> children,
+    Widget? trailing,
+    double minHeight = 0,
+    bool bare = false,
+  }) {
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(
+                  color: colors.text,
+                  fontWeight: FontWeight.w700,
+                  fontSize: bare ? 14 : 18,
                 ),
               ),
-            ],
-          ),
+            ),
+            if (trailing != null) ...[const SizedBox(width: 8), trailing],
+          ],
         ),
+        SizedBox(height: bare ? 8 : 16),
+        ...children,
+      ],
+    );
+    if (bare) return content;
+    return Container(
+      width: double.infinity,
+      constraints: BoxConstraints(minHeight: minHeight),
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: colors.card,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(16),
       ),
+      child: content,
     );
   }
 
-  // ─────────────────────────────────────────────
-  // CUSTOMER SECTION
-  // ─────────────────────────────────────────────
+  static Widget amount(
+    BuildContext context,
+    double value,
+    Color color,
+    double size,
+  ) => AnimatedSwitcher(
+    duration: motion(context),
+    switchInCurve: Curves.easeOut,
+    layoutBuilder: (current, previous) => Stack(
+      alignment: AlignmentDirectional.centerEnd,
+      children: [...previous, ?current],
+    ),
+    child: Text(
+      value.toStringAsFixed(2),
+      key: ValueKey(value.toStringAsFixed(2)),
+      maxLines: 1,
+      style: TextStyle(
+        color: color,
+        fontSize: size,
+        fontWeight: FontWeight.w700,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+    ),
+  );
+
+  static Widget paymentMethods(
+    List<String> methods,
+    RxString current,
+    AppColors colors,
+    ValueChanged<String> onSelect, {
+    bool compact = false,
+  }) => LayoutBuilder(
+    builder: (context, constraints) {
+      final count = !compact && constraints.maxWidth >= 550 ? methods.length : 3;
+      const gap = 8.0;
+      double widthFor(int index) {
+        final remainder = methods.length % count;
+        final lastRow = remainder > 0 && index >= methods.length - remainder;
+        final columns = compact && lastRow ? remainder : count;
+        return (constraints.maxWidth - gap * (columns - 1)) / columns;
+      }
+      return Obx(() {
+        final selected = current.value;
+        return Wrap(
+          spacing: gap,
+          runSpacing: gap,
+          children: [
+            for (final (index, method) in methods.indexed)
+              SizedBox(
+                width: widthFor(index),
+                child: Semantics(
+                  selected: method == selected,
+                  child: AnimatedContainer(
+                    duration: motion(context),
+                    curve: Curves.easeOutCubic,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      color: method == selected ? tint(colors) : colors.card,
+                      border: Border.all(
+                        color: method == selected ? accent(colors) : colors.border,
+                        width: method == selected ? 2 : 1,
+                        strokeAlign: BorderSide.strokeAlignInside,
+                      ),
+                    ),
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: () => onSelect(method),
+                        borderRadius: BorderRadius.circular(10),
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(
+                            vertical: compact ? 11 : 12,
+                            horizontal: 4,
+                          ),
+                          child: Column(
+                            children: [
+                              Text(
+                                compact && method == selected
+                                    ? '✓ ${method.tr}'
+                                    : method.tr,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: method == selected
+                                      ? accent(colors)
+                                      : colors.text,
+                                  fontSize: compact ? 14 : null,
+                                ),
+                              ),
+                              if (!compact) const SizedBox(height: 3),
+                              if (!compact) Text(
+                                (method == selected
+                                        ? 'checkout_selected'
+                                        : 'checkout_method_${method.toLowerCase()}')
+                                    .tr,
+                                textAlign: TextAlign.center,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: method == selected
+                                      ? accent(colors)
+                                      : colors.subtext,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      });
+    },
+  );
+
   static Widget customerSection(
     RxString paymentMethod,
     RxBool isCustomerSelectEnabled,
@@ -110,135 +198,69 @@ class CashierWidgets {
     TextEditingController customerVatController,
     List<Map<String, dynamic>> customers,
     Function(Map<String, dynamic>?) onCustomerSelected,
-    dynamic colors,
-  ) {
-    return Obx(() {
-      final isCard = paymentMethod.value == 'Card';
-      final isCredit = paymentMethod.value == 'Credit';
-      final isSelectEnabled = isCustomerSelectEnabled.value;
-
-      return Container(
-        decoration: BoxDecoration(
-          color: colors.card,
-          borderRadius: BorderRadius.circular(12.r),
-          border: Border.all(color: colors.border.withOpacity(0.3)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 8.h),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.person_outline,
-                        size: AppTypography.sizeCategory,
-                        color: colors.subtext,
-                      ),
-                      SizedBox(width: 6.w),
-                      Text(
-                        "customer_info".tr,
-                        style: AppTypography.cardInfo.copyWith(
-                          color: colors.subtext,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.5,
-                          // fontSize: AppTypography.sizeCategory,
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (isCard || isCredit)
-                    CupertinoSwitch(
-                      value: isSelectEnabled,
-                      onChanged: (val) => isCustomerSelectEnabled.value = val,
-                      activeColor: AppTheme.primaryGreen,
-                      trackColor: colors.border,
-                    ),
-                ],
+    AppColors colors, {
+    double minHeight = 0,
+  }) => Obx(() {
+    final method = paymentMethod.value;
+    final useAccount = isCustomerSelectEnabled.value;
+    return panel(
+      title: 'customer_info'.tr,
+      trailing: method == 'Card' || method == 'Credit'
+          ? Tooltip(
+              message: 'select_customer'.tr,
+              child: Switch(
+                value: useAccount,
+                onChanged: (value) => isCustomerSelectEnabled.value = value,
               ),
+            )
+          : Text(
+              'checkout_optional'.tr,
+              style: TextStyle(color: colors.subtext, fontSize: 12),
             ),
-            Divider(height: 1, color: colors.border.withOpacity(0.3)),
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: 10.w, vertical: 10.h),
-              child: (isSelectEnabled)
-                  ? Column(
-                      children: [
-                        minimalCustomerField(
-                          "mobile".tr,
-                          customerMobileController,
-                          colors,
-                          Keyboard: TextInputType.number,
-                        ),
-                        SizedBox(height: 8.h),
-                        minimalCustomerSelector(
-                          selectedCustomer,
-                          customers,
-                          onCustomerSelected,
-                          colors,
-                        ),
-                        SizedBox(height: 10.h),
-                        AppState.cmpTaxType == 1?
-                        minimalCustomerField(
-                          "vat".tr,
-                          customerVatController,
-                          colors,
-                          Keyboard: TextInputType.phone,
-                        ) :  minimalCustomerField(
-                          "gstin".tr,
-                          customerVatController,
-                          colors,
-                          Keyboard: TextInputType.phone,
-                        ),
-                        SizedBox(height: 8.h),
-                        minimalCustomerField(
-                          "address".tr,
-                          customerAddressController,
-                          colors,
-                          maxLines: 1,
-                          Keyboard: TextInputType.text,
-                        ),
-                      ],
-                    )
-                  : Column(
-                      children: [
-                        minimalCustomerField(
-                          "mobile".tr,
-                          customerMobileController,
-                          colors,
-                          Keyboard: TextInputType.number,
-                        ),
-                        SizedBox(height: 8.h),
-                        minimalCustomerField(
-                          "customer".tr,
-                          customerNameController,
-                          colors,
-                          isReadOnly: false,
-                          Keyboard: TextInputType.text,
-                        ),
-                        SizedBox(height: 10.h),
-
-                        minimalCustomerField(
-                          "address".tr,
-                          customerAddressController,
-                          colors,
-                          maxLines: 1,
-                          Keyboard: TextInputType.text,
-                        ),
-                      ],
-                    ),
-            ),
-          ],
+      colors: colors,
+      minHeight: minHeight,
+      children: [
+        if (useAccount)
+          minimalCustomerSelector(
+            selectedCustomer,
+            customers,
+            onCustomerSelected,
+            colors,
+          )
+        else
+          minimalCustomerField(
+            'customer'.tr,
+            customerNameController,
+            colors,
+            keyboardType: TextInputType.name,
+          ),
+        const SizedBox(height: 10),
+        minimalCustomerField(
+          'mobile'.tr,
+          customerMobileController,
+          colors,
+          keyboardType: TextInputType.phone,
         ),
-      );
-    });
-  }
+        const SizedBox(height: 10),
+        if (useAccount) ...[
+          minimalCustomerField(
+            (AppState.cmpTaxType == 1 ? 'vat' : 'gstin').tr,
+            customerVatController,
+            colors,
+            keyboardType: TextInputType.text,
+          ),
+          const SizedBox(height: 10),
+        ],
+        minimalCustomerField(
+          'address'.tr,
+          customerAddressController,
+          colors,
+          keyboardType: TextInputType.streetAddress,
+        ),
+      ],
+    );
+  });
 
-  // ─────────────────────────────────────────────
-  // MINIMAL CUSTOMER SELECTOR
-  // ─────────────────────────────────────────────
   static Widget minimalCustomerSelector(
     Rx<Map<String, dynamic>?> selectedCustomer,
     List<Map<String, dynamic>> customers,
@@ -257,7 +279,7 @@ class CashierWidgets {
         decoration: BoxDecoration(
           color: colors.bg,
           borderRadius: BorderRadius.circular(8.r),
-          border: Border.all(color: colors.border.withOpacity(0.5)),
+          border: Border.all(color: colors.border.withValues(alpha: 0.5)),
         ),
         child: Row(
           children: [
@@ -301,463 +323,166 @@ class CashierWidgets {
     dynamic colors, {
     int maxLines = 1,
     bool isReadOnly = false,
-    required TextInputType Keyboard,
+    required TextInputType keyboardType,
   }) {
-    return Container(
-      padding: EdgeInsets.symmetric(horizontal: 4.w, vertical: 2.h),
-      decoration: BoxDecoration(
-        color: colors.bg,
-        borderRadius: BorderRadius.circular(8.r),
-        border: Border.all(color: colors.border.withOpacity(0.5)),
-      ),
-      child: Row(
-        children: [
-          SizedBox(
-            width: ScreenType.isMobile() ? 80.w : 30.w,
-            child: Text(
-              label,
-              style: AppTypography.cardInfo.copyWith(
-                color: colors.subtext,
-                // fontSize: AppTypography.sizeCategory,
-              ),
-            ),
-          ),
-          Expanded(
-            child: TextField(
-              controller: ctrl,
-              readOnly: isReadOnly,
-              maxLines: maxLines,
-              keyboardType: Keyboard,
-              style: AppTypography.cardSubtitle.copyWith(
-                color: colors.text,
-                // fontSize: AppTypography.sizeCategory,
-              ),
-              decoration: InputDecoration(
-                isDense: true,
-                contentPadding: EdgeInsets.symmetric(vertical: 8.h),
-                border: InputBorder.none,
-                hintText: isReadOnly ? "cash_customer".tr : "enter_label".trParams({'label': label}),
-                hintStyle: AppTypography.cardInfo.copyWith(
-                  color: colors.subtext.withOpacity(0.5),
-                  // fontSize: AppTypography.sizeCategory,
-                ),
-              ),
-            ),
-          ),
-        ],
+    return TextField(
+      controller: ctrl,
+      readOnly: isReadOnly,
+      maxLines: maxLines,
+      keyboardType: keyboardType,
+      style: TextStyle(color: colors.text, fontSize: 14),
+      decoration: _fieldDecoration(
+        colors,
+        label: label,
+        hint: 'enter_label'.trParams({'label': label}),
       ),
     );
   }
 
-  // ─────────────────────────────────────────────
-  // SUMMARY ROW
-  // ─────────────────────────────────────────────
-  static Widget summaryRow(
-    String label,
-    String value,
-    dynamic colors, {
-    bool isTotal = false,
+  static InputDecoration _fieldDecoration(
+    AppColors colors, {
+    String? label,
+    String? hint,
+    String? prefix,
+    bool emphasized = false,
   }) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        Text(
-          label.tr,
-          style: isTotal
-              ? AppTypography.cardTitle.copyWith(
-                  color: colors.text,
-                  // fontSize: AppTypography.sizeCategory,
-                )
-              : AppTypography.cardSubtitle.copyWith(
-                  color: colors.subtext,
-                  // fontSize: AppTypography.sizeCategory,
-                ),
-        ),
-        Text(
-          value,
-          style: isTotal
-              ? AppTypography.headline2.copyWith(
-                  color: AppTheme.primaryGreen,
-                  // fontSize: AppTypography.sizeCategory,
-                )
-              : AppTypography.cardSubtitle.copyWith(
-                  color: colors.text,
-                  fontWeight: FontWeight.w600,
-                  // fontSize: AppTypography.sizeCategory,
-                ),
-        ),
-      ],
+    final shape = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: BorderSide(color: emphasized ? accent(colors) : colors.border),
+    );
+    return InputDecoration(
+      labelText: label,
+      floatingLabelBehavior: FloatingLabelBehavior.always,
+      hintText: hint,
+      prefixText: prefix,
+      filled: true,
+      fillColor: emphasized ? colors.card : colors.textField,
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: 14,
+        vertical: emphasized ? 15 : 11,
+      ),
+      enabledBorder: shape,
+      border: shape,
+      focusedBorder: shape.copyWith(
+        borderSide: BorderSide(color: accent(colors), width: 2),
+      ),
+      labelStyle: TextStyle(color: colors.subtext),
+      hintStyle: TextStyle(color: colors.subtext),
     );
   }
 
-  static Widget grandTotalCard(
-      double total,
-      dynamic colors,
-      ) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(
-        horizontal: 20,
-        vertical: 18,
+  static Widget summaryRow(String label, String value, AppColors colors) => Row(
+    children: [
+      Expanded(
+        child: Text(label.tr, style: TextStyle(color: colors.subtext)),
       ),
+      Text(
+        value,
+        style: TextStyle(color: colors.text, fontWeight: FontWeight.w600),
+      ),
+    ],
+  );
+
+  static Widget grandTotalCard(double total, AppColors colors) => Builder(
+    builder: (context) => Container(
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: AppTheme.primaryGreen,
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: [
-          BoxShadow(
-            color: AppTheme.primaryGreen.withValues(alpha: 0.20),
-            blurRadius: 14,
-            offset: const Offset(0, 6),
-          ),
-        ],
+        color: tint(colors),
+        borderRadius: BorderRadius.circular(12),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Receipt icon
-          Container(
-            width: AppTypography.sizeTable,
-            height: AppTypography.sizeTable,
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.16),
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Icon(
-              Icons.receipt_long_rounded,
-              color: Colors.white,
-              size: AppTypography.sizeText,
+          Text(
+            'checkout_total_due'.tr,
+            style: TextStyle(
+              color: accent(colors),
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
             ),
           ),
-
-          const SizedBox(width: 16),
-
-          // Total labels
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'GRAND TOTAL',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.85),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 1.2,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                const Text(
-                  'Amount to Pay',
-                  style: TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          const SizedBox(width: 12),
-
-          // Total amount
-          Flexible(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerRight,
-              child: Text(
-                total.toStringAsFixed(2),
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: AppTypography.sizeText,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                ),
-              ),
-            ),
-          ),
+          const SizedBox(height: 4),
+          amount(context, total, accent(colors), 30),
         ],
       ),
-    );
-  }
+    ),
+  );
 
-  // ─────────────────────────────────────────────
-  // MINIMAL DISCOUNT INPUT
-  // ─────────────────────────────────────────────
   static Widget minimalDiscountInput(
-    TextEditingController discountController,
-    Function(String) onChanged,
-    dynamic colors,
-  ) {
-    return Row(
-      children: [
-        Text(
-          "discount".tr,
-          style: AppTypography.cardSubtitle.copyWith(
-            color: colors.subtext,
-            // fontSize: AppTypography.sizeCategory,
-          ),
-        ),
-        SizedBox(width: ScreenType.isMobile() ? 8.w : 120.w),
-        Expanded(
-          child: SizedBox(
-            height: 30.h,
-            child: TextField(
-              controller: discountController,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
-              onChanged: onChanged,
-              onTap: () {
-                if (discountController.text == "0.00") {
-                  discountController.clear();
-                }
-              },
-              textAlign: TextAlign.right,
-              style: AppTypography.cardSubtitle.copyWith(
-                color: colors.text,
-                fontWeight: FontWeight.bold,
-                // fontSize: AppTypography.sizeCategory,
-              ),
-              decoration: InputDecoration(
-                hintText: "0.00",
-                contentPadding: EdgeInsets.symmetric(horizontal: 0.w),
-                filled: true,
-                fillColor: colors.bg,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6.r),
-                  borderSide: BorderSide(color: colors.border),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6.r),
-                  borderSide: BorderSide(color: colors.border),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6.r),
-                  borderSide: BorderSide(color: AppTheme.primaryGreen),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
+    TextEditingController controller,
+    ValueChanged<String> onChanged,
+    AppColors colors,
+  ) => _adjustment('discount', controller, onChanged, colors, prefix: '− ');
 
-  // ─────────────────────────────────────────────
-  // MINIMAL ROUND OFF INPUT
-  // ─────────────────────────────────────────────
   static Widget minimalRoundOffInput(
-      TextEditingController roundOffController,
-      Function(String) onChanged,
-      RxBool isNegative,
-      Function(bool) onSignChanged,
-      dynamic colors,
-      ) {
-    return Row(
-      children: [
-        Text(
-          "round_off".tr,
-          style: AppTypography.cardSubtitle.copyWith(color: colors.subtext),
-        ),
-        SizedBox(width: 8.w),
-        Obx(
-              () => Row(
-            children: [
-              _signBtn(Icons.remove, isNegative.value, Colors.red,
-                      () => onSignChanged(true), colors),
-              SizedBox(width: 4.w),
-              _signBtn(Icons.add, !isNegative.value, AppTheme.primaryGreen,
-                      () => onSignChanged(false), colors),
-            ],
-          ),
-        ),
-        SizedBox(width: 8.w),
-        Expanded(
-          child: SizedBox(
-            height: 32.h,
-            child: TextField(
-              controller: roundOffController,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-              ],
-              onChanged: onChanged,
-              textAlign: TextAlign.right,
-              style: AppTypography.cardSubtitle.copyWith(
-                color: colors.text,
-                fontWeight: FontWeight.bold,
-              ),
-              decoration: InputDecoration(
-                hintText: "0.00",
-                contentPadding: EdgeInsets.symmetric(horizontal: 8.w),
-                filled: true,
-                fillColor: colors.bg,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6.r),
-                  borderSide: BorderSide(color: colors.border),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6.r),
-                  borderSide: BorderSide(color: colors.border),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(6.r),
-                  borderSide: BorderSide(color: AppTheme.primaryGreen),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  static Widget _signBtn(
-      IconData icon,
-      bool selected,
-      Color activeColor,
-      VoidCallback onTap,
-      dynamic colors,
-      ) {
-    final size = ScreenType.isMobile() ? 28.h : 32.h;
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        height: size,
-        width: size,
-        decoration: BoxDecoration(
-          color: selected ? activeColor : colors.card,
-          borderRadius: BorderRadius.circular(6.r),
-          border: Border.all(color: selected ? activeColor : colors.border),
-        ),
-        child: Icon(
-          icon,
-          size: AppTypography.sizeCategory,
-          color: selected ? Colors.white : colors.text,
-        ),
+    TextEditingController controller,
+    ValueChanged<String> onChanged,
+    RxBool isNegative,
+    ValueChanged<bool> onSignChanged,
+    AppColors colors,
+  ) => Obx(() {
+    final negative = isNegative.value;
+    return _adjustment(
+      'round_off',
+      controller,
+      onChanged,
+      colors,
+      sign: IconButton(
+        tooltip:
+            (negative ? 'checkout_make_positive' : 'checkout_make_negative').tr,
+        onPressed: () => onSignChanged(!negative),
+        icon: Icon(negative ? Icons.remove : Icons.add, size: 18),
       ),
     );
-  }
+  });
 
-  static Widget roundOffBtn(IconData icon, VoidCallback onTap, dynamic colors) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        height: ScreenType.isMobile() ? 25.h : 32.h,
-        width: ScreenType.isMobile() ? 25.h : 32.h,
-        margin: EdgeInsets.symmetric(horizontal: 4.w),
-        decoration: BoxDecoration(
-          color: colors.card,
-          borderRadius: BorderRadius.circular(6.r),
-          border: Border.all(color: colors.border),
-        ),
-        child: Icon(icon, size: AppTypography.sizeCategory, color: colors.text),
+  static Widget _adjustment(
+    String label,
+    TextEditingController controller,
+    ValueChanged<String> onChanged,
+    AppColors colors, {
+    String? prefix,
+    Widget? sign,
+  }) => Row(
+    children: [
+      Expanded(
+        child: Text(label.tr, style: TextStyle(color: colors.subtext)),
       ),
-    );
-  }
-
-  // ─────────────────────────────────────────────
-  // INPUT FIELD ROW
-  // ─────────────────────────────────────────────
-  // ─────────────────────────────────────────────
-  // CASH RECEIVED ROW (styled like splitSummaryRow)
-  // ─────────────────────────────────────────────
-  static Widget cashReceivedRow(
-    TextEditingController ctrl,
-    Function(String) onChg,
-    RxDouble receivedAmount,
-    double totalToPay,
-    dynamic colors, {
-    bool readOnly = false,
-  }) {
-    return Obx(() {
-      final bool sufficient = receivedAmount.value >= totalToPay;
-      final double change = (receivedAmount.value - totalToPay).clamp(
-        0,
-        double.infinity,
-      );
-
-      return Container(
-        padding: EdgeInsets.symmetric(horizontal: 6.w),
-        decoration: BoxDecoration(
-          color: sufficient
-              ? AppTheme.primaryGreen.withOpacity(0.1)
-              : Colors.red.withOpacity(0.1),
-          borderRadius: BorderRadius.circular(4.r),
-          border: Border.all(
-            color: sufficient ? AppTheme.primaryGreen : Colors.red,
+      ?sign,
+      Flexible(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 148),
+          child: TextField(
+            controller: controller,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            inputFormatters: [
+              FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+            ],
+            textAlign: TextAlign.end,
+            selectAllOnFocus: true,
+            onChanged: onChanged,
+            decoration: _fieldDecoration(colors, hint: '0.00', prefix: prefix),
           ),
         ),
-        child: Column(
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  "cash_received".tr,
-                  style: AppTypography.cardSubtitle.copyWith(
-                    fontWeight: FontWeight.bold,
-                    color: colors.text,
-                    // fontSize: AppTypography.sizeCategory,
-                  ),
-                ),
-                SizedBox(
-                  width: AppTypography.foodIcon,
-                  child: TextField(
-                    controller: ctrl,
-                    readOnly: readOnly,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    onChanged: readOnly ? null : onChg,
-                    textAlign: TextAlign.right,
-                    style: AppTypography.cardSubtitle.copyWith(
-                      color: sufficient ? AppTheme.primaryGreen : Colors.red,
-                      fontWeight: FontWeight.bold,
-                      // fontSize: AppTypography.sizeCategory,
-                    ),
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      contentPadding: EdgeInsets.zero,
-                      border: InputBorder.none,
-                      hintText: "0.00",
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            if (change > 0) ...[
-              Divider(height: 1, color: colors.border.withOpacity(0.3)),
-              SizedBox(height: 4.h),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    "change".tr,
-                    style: AppTypography.cardSubtitle.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: AppTheme.primaryGreen,
-                      // fontSize: AppTypography.sizeCategory,
-                    ),
-                  ),
-                  Text(
-                    change.toStringAsFixed(2),
-                    style: AppTypography.cardSubtitle.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: AppTheme.primaryGreen,
-                      // fontSize: AppTypography.sizeCategory,
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ],
-        ),
-      );
-    });
-  }
+      ),
+    ],
+  );
+
+  static Widget cashEntry(
+    TextEditingController controller,
+    ValueChanged<String> onChanged,
+    RxDouble received,
+    double total,
+    AppColors colors, {
+    bool compact = false,
+  }) => _CashEntry(
+    controller: controller,
+    onChanged: onChanged,
+    received: received,
+    total: total,
+    colors: colors,
+    compact: compact,
+  );
 
   static Widget inputFieldRow(
     String label,
@@ -813,68 +538,37 @@ class CashierWidgets {
     String label,
     List<Map<String, dynamic>> items,
     int selected,
-    ValueChanged<int?> onChg,
-    dynamic colors,
+    ValueChanged<int?> onChanged,
+    AppColors colors,
   ) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label.tr,
-          style: AppTypography.cardSubtitle.copyWith(
-            color: colors.subtext,
-            fontWeight: FontWeight.w500,
-            // fontSize: AppTypography.sizeCategory,
-          ),
-        ),
-        SizedBox(height: 6.h),
-        Container(
-          height: 44.h,
-          padding: EdgeInsets.symmetric(horizontal: 12.w),
-          decoration: BoxDecoration(
-            color: colors.card,
-            borderRadius: BorderRadius.circular(8.r),
-            border: Border.all(color: colors.border),
-          ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<int>(
-              isExpanded: true,
-              value:
-                  items.any((e) => (e['ledger_id'] as num).toInt() == selected)
-                  ? selected
-                  : null,
-              dropdownColor: colors.card,
-              icon: Icon(
-                Icons.expand_more,
-                size: AppTypography.sizeCategory,
-                color: colors.subtext,
+    final ledgers = {
+      for (final item in items) (item['ledger_id'] as num).toInt(): item,
+    };
+    return InputDecorator(
+      decoration: _fieldDecoration(colors, label: label.tr),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<int>(
+          isDense: true,
+          isExpanded: true,
+          value: ledgers.containsKey(selected) ? selected : null,
+          hint: Text('select_acc'.tr, overflow: TextOverflow.ellipsis),
+          dropdownColor: colors.card,
+          items: [
+            for (final entry in ledgers.entries)
+              DropdownMenuItem(
+                value: entry.key,
+                child: Text(
+                  entry.value['ledger_name']?.toString() ?? '',
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
-              items: items
-                  .map(
-                    (acc) => DropdownMenuItem<int>(
-                      value: (acc['ledger_id'] as num).toInt(),
-                      child: Text(
-                        acc['ledger_name'] ?? "",
-                        style: AppTypography.cardSubtitle.copyWith(
-                          color: colors.text,
-                          fontWeight: FontWeight.w500,
-                          // fontSize: AppTypography.sizeCategory,
-                        ),
-                      ),
-                    ),
-                  )
-                  .toList(),
-              onChanged: onChg,
-            ),
-          ),
+          ],
+          onChanged: ledgers.isEmpty ? null : onChanged,
         ),
-      ],
+      ),
     );
   }
 
-  // ─────────────────────────────────────────────
-  // INLINE AMOUNT FIELD
-  // ─────────────────────────────────────────────
   static Widget inlineAmountField(
     String label,
     TextEditingController ctrl,
@@ -919,13 +613,13 @@ class CashierWidgets {
                 filled: true,
                 fillColor: readOnly
                     ? colors.card
-                    : highlightColor.withOpacity(0.06),
+                    : highlightColor.withValues(alpha: 0.06),
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(6.r),
                   borderSide: BorderSide(
                     color: readOnly
                         ? colors.border
-                        : highlightColor.withOpacity(0.4),
+                        : highlightColor.withValues(alpha: 0.4),
                   ),
                 ),
                 enabledBorder: OutlineInputBorder(
@@ -933,7 +627,7 @@ class CashierWidgets {
                   borderSide: BorderSide(
                     color: readOnly
                         ? colors.border
-                        : highlightColor.withOpacity(0.4),
+                        : highlightColor.withValues(alpha: 0.4),
                   ),
                 ),
                 focusedBorder: OutlineInputBorder(
@@ -958,7 +652,7 @@ class CashierWidgets {
     RxDouble multiCashAmount,
     RxDouble multiBankAmount,
     double totalToPay,
-    dynamic colors,
+    AppColors colors,
   ) {
     return Obx(() {
       final entered = multiCashAmount.value + multiBankAmount.value;
@@ -970,13 +664,13 @@ class CashierWidgets {
         padding: EdgeInsets.symmetric(horizontal: 10.w, vertical: 8.h),
         decoration: BoxDecoration(
           color: isValid
-              ? AppTheme.primaryGreen.withOpacity(0.08)
-              : Colors.orange.withOpacity(0.08),
+              ? AppTheme.primaryGreen.withValues(alpha: 0.08)
+              : Colors.orange.withValues(alpha: 0.08),
           borderRadius: BorderRadius.circular(6.r),
           border: Border.all(
             color: isValid
-                ? AppTheme.primaryGreen.withOpacity(0.4)
-                : Colors.orange.withOpacity(0.4),
+                ? AppTheme.primaryGreen.withValues(alpha: 0.4)
+                : Colors.orange.withValues(alpha: 0.4),
           ),
         ),
         child: Row(
@@ -985,7 +679,7 @@ class CashierWidgets {
             Text(
               isValid ? "change".tr : "remaining".tr,
               style: AppTypography.cardSubtitle.copyWith(
-                color: isValid ? AppTheme.primaryGreen : Colors.orange.shade800,
+                color: isValid ? accent(colors) : warning(colors),
                 fontWeight: FontWeight.w600,
                 // fontSize: AppTypography.sizeCategory,
               ),
@@ -995,7 +689,7 @@ class CashierWidgets {
                   ? (entered - total).toStringAsFixed(2)
                   : remaining.toStringAsFixed(2),
               style: AppTypography.cardSubtitle.copyWith(
-                color: isValid ? AppTheme.primaryGreen : Colors.orange.shade800,
+                color: isValid ? accent(colors) : warning(colors),
                 fontWeight: FontWeight.bold,
                 // fontSize: AppTypography.sizeCategory,
               ),
@@ -1039,9 +733,7 @@ class CashierWidgets {
                 AppState.cmpTaxType == 1
                     ? 'VAT: ${vatAmount.toStringAsFixed(2)}'
                     : 'CGST: ${(vatAmount / 2).toStringAsFixed(2)} | SGST: ${(vatAmount / 2).toStringAsFixed(2)}',
-                style: AppTypography.cardInfo.copyWith(
-                  color: colors.subtext,
-                ),
+                style: AppTypography.cardInfo.copyWith(color: colors.subtext),
               ),
             ],
           ),
@@ -1096,19 +788,18 @@ class CashierWidgets {
     double currentTotal,
     double diff,
     double currentVatTotal,
-    dynamic colors,
+    AppColors colors,
   ) {
     final bool balanced = diff.abs() < 0.01;
+    final statusColor = balanced
+        ? accent(colors)
+        : (colors.isDark ? const Color(0xFFFFB4AB) : const Color(0xFF9E3834));
     return Container(
       padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 10.h),
       decoration: BoxDecoration(
-        color: balanced
-            ? AppTheme.primaryGreen.withOpacity(0.1)
-            : Colors.red.withOpacity(0.1),
+        color: statusColor.withValues(alpha: 0.1),
         borderRadius: BorderRadius.circular(8.r),
-        border: Border.all(
-          color: balanced ? AppTheme.primaryGreen : Colors.red,
-        ),
+        border: Border.all(color: statusColor),
       ),
       child: Column(
         children: [
@@ -1118,12 +809,14 @@ class CashierWidgets {
               Text(
                 "total_split".tr,
                 style: AppTypography.cardSubtitle.copyWith(
+                  color: colors.text,
                   fontWeight: FontWeight.bold,
                 ),
               ),
               Text(
                 currentTotal.toStringAsFixed(2),
                 style: AppTypography.cardSubtitle.copyWith(
+                  color: colors.text,
                   fontWeight: FontWeight.bold,
                 ),
               ),
@@ -1199,14 +892,14 @@ class CashierWidgets {
                 Text(
                   diff > 0 ? "under_by".tr : "over_by".tr,
                   style: AppTypography.cardInfo.copyWith(
-                    color: Colors.red,
+                    color: statusColor,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
                 Text(
                   diff.abs().toStringAsFixed(2),
                   style: AppTypography.cardInfo.copyWith(
-                    color: Colors.red,
+                    color: statusColor,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
@@ -1284,14 +977,16 @@ class CashierWidgets {
               child: Obx(
                 () => ListView.separated(
                   itemCount: filteredCustomers.length,
-                  separatorBuilder: (_, __) =>
+                  separatorBuilder: (_, _) =>
                       Divider(height: 1, color: colors.border),
                   itemBuilder: (context, index) {
                     final customer = filteredCustomers[index];
                     return ListTile(
                       leading: CircleAvatar(
                         radius: 18.r,
-                        backgroundColor: AppTheme.primaryGreen.withOpacity(0.1),
+                        backgroundColor: AppTheme.primaryGreen.withValues(
+                          alpha: 0.1,
+                        ),
                         child: Icon(
                           Icons.person,
                           size: AppTypography.sizeCategory,
@@ -1325,4 +1020,258 @@ class CashierWidgets {
       isScrollControlled: true,
     );
   }
+}
+
+class _CashEntry extends StatelessWidget {
+  const _CashEntry({
+    required this.controller,
+    required this.onChanged,
+    required this.received,
+    required this.total,
+    required this.colors,
+    required this.compact,
+  });
+
+  final bool compact;
+  final TextEditingController controller;
+  final ValueChanged<String> onChanged;
+  final RxDouble received;
+  final double total;
+  final AppColors colors;
+
+  static final _money = RegExp(r'^\d{0,12}(\.\d{0,2})?$');
+  static const _keys = [
+    '1',
+    '2',
+    '3',
+    '4',
+    '5',
+    '6',
+    '7',
+    '8',
+    '9',
+    '.',
+    '0',
+    '⌫',
+  ];
+
+  void _setAmount(String text, {bool selectAll = false, int? caret}) {
+    controller.value = TextEditingValue(
+      text: text,
+      selection: selectAll
+          ? TextSelection(baseOffset: 0, extentOffset: text.length)
+          : TextSelection.collapsed(offset: caret ?? text.length),
+    );
+    onChanged(text);
+  }
+
+  void _press(String key) {
+    final text = controller.text;
+    final selection = controller.selection;
+    var start = selection.isValid
+        ? selection.start.clamp(0, text.length).toInt()
+        : 0;
+    final end = selection.isValid
+        ? selection.end.clamp(0, text.length).toInt()
+        : text.length;
+    if (key == '⌫' && start == end && start > 0) start--;
+    final insert = key == '⌫' ? '' : key;
+    final next = text.replaceRange(start, end, insert);
+    if (_money.hasMatch(next)) _setAmount(next, caret: start + insert.length);
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final wide = !compact && constraints.maxWidth >= 500;
+      final presets = {
+        for (final step in [50, 100, 500]) (total ~/ step + 1) * step,
+      }.toList()..sort();
+      final entry = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (compact)
+            Row(
+              children: [
+                Expanded(child: Text('cash_received'.tr)),
+                TextButton(
+                  onPressed: () => _setAmount(''),
+                  child: Text('checkout_clear'.tr),
+                ),
+              ],
+            ),
+          TextField(
+            controller: controller,
+            selectAllOnFocus: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            inputFormatters: [
+              TextInputFormatter.withFunction(
+                (oldValue, newValue) =>
+                    _money.hasMatch(newValue.text) ? newValue : oldValue,
+              ),
+            ],
+            onChanged: onChanged,
+            style: TextStyle(
+              color: colors.text,
+              fontSize: 30,
+              fontWeight: FontWeight.w700,
+            ),
+            decoration: CashierWidgets._fieldDecoration(
+              colors,
+              label: compact ? null : 'cash_received'.tr,
+              hint: '0.00',
+              emphasized: true,
+            ),
+          ),
+          if (compact) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(child: _preset('checkout_exact'.tr, total, exact: true)),
+                for (final preset in presets) ...[
+                  const SizedBox(width: 8),
+                  Expanded(child: _preset(preset.toString(), preset.toDouble())),
+                ],
+              ],
+            ),
+          ],
+          const SizedBox(height: 12),
+          Obx(() {
+            final difference = received.value - total;
+            final enough = difference >= 0;
+            final color = enough
+                ? CashierWidgets.accent(colors)
+                : colors.isDark
+                    ? Theme.of(context).colorScheme.error
+                    : const Color(0xFF9E3834);
+            return AnimatedContainer(
+              duration: CashierWidgets.motion(context),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: enough
+                    ? CashierWidgets.tint(colors)
+                    : colors.isDark
+                        ? Color.alphaBlend(color.withValues(alpha: 0.12), colors.card)
+                        : const Color(0xFFFFEFED),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      (enough
+                              ? 'checkout_change_to_return'
+                              : 'checkout_remaining')
+                          .tr,
+                      style: TextStyle(
+                        color: color,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: AlignmentDirectional.centerEnd,
+                      child: CashierWidgets.amount(
+                        context,
+                        difference.abs(),
+                        color,
+                        26,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      );
+      final keypad = Column(
+        children: [
+          if (!compact) Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'checkout_quick_entry'.tr,
+                  style: TextStyle(color: colors.subtext),
+                ),
+              ),
+              TextButton(
+                onPressed: () => _setAmount(''),
+                child: Text('checkout_clear'.tr),
+              ),
+            ],
+          ),
+          for (var row = 0; row < 4; row++) ...[
+            if (row > 0) const SizedBox(height: 8),
+            Row(
+              children: [
+                for (var col = 0; col < 3; col++) ...[
+                  if (col > 0) const SizedBox(width: 8),
+                  Expanded(child: _key(_keys[row * 3 + col])),
+                ],
+              ],
+            ),
+          ],
+        ],
+      );
+      return wide
+          ? Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: entry,
+                  ),
+                ),
+                const SizedBox(width: 20),
+                Expanded(child: keypad),
+              ],
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [entry, const SizedBox(height: 8), keypad],
+            );
+    },
+  );
+
+  Widget _preset(String label, double value, {bool exact = false}) =>
+      OutlinedButton(
+        onPressed: () => _setAmount(value.toStringAsFixed(2), selectAll: true),
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          backgroundColor: exact ? CashierWidgets.tint(colors) : colors.card,
+          foregroundColor: exact ? CashierWidgets.accent(colors) : colors.text,
+          side: BorderSide(color: colors.border),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        ),
+        child: Text(label),
+      );
+
+  Widget _key(String key) => OutlinedButton(
+    onPressed: () => _press(key),
+    style: OutlinedButton.styleFrom(
+      minimumSize: Size(0, compact ? 60 : 56),
+      padding: EdgeInsets.zero,
+      backgroundColor: key == '⌫'
+          ? CashierWidgets.tint(colors)
+          : compact ? colors.card : colors.textField,
+      foregroundColor: colors.text,
+      side: BorderSide(color: colors.border),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+    ),
+    child: key == '⌫'
+        ? Icon(
+            Icons.backspace_outlined,
+            size: 20,
+            semanticLabel: 'checkout_backspace'.tr,
+          )
+        : Text(
+            key,
+            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w600),
+          ),
+  );
 }

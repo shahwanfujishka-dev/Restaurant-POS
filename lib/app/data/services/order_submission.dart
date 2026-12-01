@@ -4,7 +4,6 @@ import '../../../helper/network_helper.dart';
 import '../../../helper/snackbar_helper.dart';
 import '../../modules/cart/controller/cart_controller.dart';
 import '../Device_Roles/device_roles.dart';
-import 'local_hub_client.dart';
 
 typedef SaveOrder =
     Future<Map<String, dynamic>?> Function({
@@ -51,27 +50,6 @@ class OrderSubmission {
       showSafeSnackbar('no_internet'.tr, 'check_network_msg'.tr);
       return false;
     }
-    if (!validateClient || !cart.isLocalHubClient) return true;
-
-    final ip = DeviceConfig.hostIp;
-    if (ip == null || ip.trim().isEmpty) {
-      showSafeSnackbar('main_cashier_not_set'.tr, 'main_cashier_ip_hint'.tr);
-      return false;
-    }
-
-    if (!DeviceConfig.hasAuthToken) {
-      showSafeSnackbar('device_not_registered'.tr, 'connect_to_hub_msg'.tr);
-      return false;
-    }
-
-    try {
-      await LocalHubClient.instance
-          .testConnection(hostIp: ip, port: DeviceConfig.hostPort)
-          .timeout(const Duration(seconds: 2));
-    } catch (_) {
-      // Warn but allow: placeOrder saves locally and SyncService retries later
-      showSafeSnackbar('hub_unreachable'.tr, 'offline_save_msg'.tr);
-    }
-    return true;
+    return !validateClient || await cart.ensureHubReachable();
   }
 }

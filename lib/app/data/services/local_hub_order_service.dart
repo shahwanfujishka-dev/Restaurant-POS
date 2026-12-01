@@ -219,22 +219,7 @@ class LocalHubOrderService {
     final existingOrders = await _step('findOrder', () => _findOrder(uuid));
 
     if (existingOrders.isNotEmpty) {
-      String? existingToken;
-      try {
-        existingToken =
-            (jsonDecode(existingOrders.first['payload']?.toString() ?? '{}')
-                    as Map)['sales_odr_token_no']
-                ?.toString();
-      } catch (_) {}
-      return {
-        'success': true,
-        'duplicate': true,
-        'message': 'Order already exists',
-        'order': {
-          ..._injectStatus(existingOrders.first),
-          'token_no': existingToken,
-        },
-      };
+      return _duplicateOrderResponse(existingOrders.single);
     }
 
     final int resStatus = _toInt(payload['res_status']);
@@ -335,12 +320,8 @@ class LocalHubOrderService {
       'created_at': payload['created_at'] ?? now,
     };
 
-    await _step('saveOrderOffline', () => _db.saveOrderOffline(order, items));
-
-    final offlineSeq = await _step(
-      'offlineSeq',
-      () => _db.assignOfflineSeqForOrder(uuid),
-    );
+    final saved = await _db.createHostOrder(order, items);
+    if (!saved.created) return _duplicateOrderResponse(saved.order);
 
     try {
       if (Get.isRegistered<OrdersController>()) {
@@ -367,8 +348,7 @@ class LocalHubOrderService {
       'duplicate': false,
       'message': 'Order created successfully',
       'order': {
-        ..._injectStatus(order),
-        'offline_seq': offlineSeq,
+        ..._injectStatus(saved.order),
         'token_no': token,
       },
     };
@@ -791,6 +771,22 @@ class LocalHubOrderService {
     } catch (e) {
       return {'success': false, 'message': 'Failed to fetch product units: $e'};
     }
+  }
+
+  Map<String, dynamic> _duplicateOrderResponse(Map<String, dynamic> order) {
+    String? token;
+    try {
+      final payload = jsonDecode(order['payload']?.toString() ?? '{}');
+      if (payload is Map) token = payload['sales_odr_token_no']?.toString();
+    } on FormatException {
+      // Legacy orders can still be acknowledged without a decoded token.
+    }
+    return {
+      'success': true,
+      'duplicate': true,
+      'message': 'Order already exists',
+      'order': {..._injectStatus(order), 'token_no': token},
+    };
   }
 
   Future<List<Map<String, dynamic>>> _findOrder(String uuid) async {

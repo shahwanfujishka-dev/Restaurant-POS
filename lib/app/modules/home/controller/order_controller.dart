@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:intl/intl.dart';
@@ -40,6 +41,8 @@ class OrdersController extends GetxController {
       .obs;
 
   Timer? _timer;
+  int _activeOrdersRevision = 0;
+  int _soldOrdersRevision = 0;
   final currentTime = DateTime
       .now()
       .obs;
@@ -224,6 +227,7 @@ class OrdersController extends GetxController {
   }
 
   Future<void> _fetchActiveOrders() async {
+    final revision = ++_activeOrdersRevision;
     try {
       final bool isLocalHost =
           DeviceConfig.operationMode == OperationMode.local &&
@@ -378,7 +382,7 @@ class OrdersController extends GetxController {
         try {
           final response = await _apiService.post(
             ApiEndpoints.listOrders,
-            data: {"usr_id": int.tryParse(AppState.userId) ?? 18},
+            data: {"usr_id": int.tryParse(AppState.userId) ?? 0},
           );
 
           if (response.statusCode == 200) {
@@ -524,8 +528,26 @@ class OrdersController extends GetxController {
         return;
       }
 
+      final paidRows = await _dbHelper.getOrdersByStatus(['paid']);
+      final paidIds = {
+        for (final row in paidRows) ...[
+          row['uuid']?.toString(),
+          row['server_id']?.toString(),
+        ],
+      }..removeAll({null, ''});
+      final paidInvoices = paidRows
+          .map((row) => row['inv_no']?.toString() ?? '')
+          .where(_isRealInvNo)
+          .toSet();
+      bool isPaid(OrderModel order) =>
+          paidIds.contains(order.id) || paidInvoices.contains(order.invNo);
+
+      // A refresh started before a submitted order can have an older snapshot.
+      if (revision != _activeOrdersRevision) return;
+      finalOrders.removeWhere(isPaid);
+
       void reconcileOrder(OrderModel serverOrder) {
-        if (!_isVisibleOrder(serverOrder)) return;
+        if (!_isVisibleOrder(serverOrder) || isPaid(serverOrder)) return;
         final int existingIndex = finalOrders.indexWhere((o) {
           if (o.invNo != "LOCAL" &&
               o.invNo != "OFFLINE" &&
@@ -557,6 +579,7 @@ class OrdersController extends GetxController {
             localOrder.id,
             localOrder.status.value.name,
             isSynced: 1,
+            refreshingCache: true,
             serverId: serverOrder.id,
             invNo: serverOrder.invNo,
             branchInv: serverOrder.branchInv,
@@ -601,7 +624,7 @@ class OrdersController extends GetxController {
     try {
       final res = await _apiService.post(
         ApiEndpoints.listOrders,
-        data: {"usr_id": int.tryParse(AppState.userId) ?? 18},
+        data: {"usr_id": int.tryParse(AppState.userId) ?? 0},
       );
       if (res.statusCode == 200) {
         final List<dynamic> data = res.data['data'] ?? [];
@@ -617,7 +640,7 @@ class OrdersController extends GetxController {
         ).format(DateTime.now().subtract(Duration(days: i)));
         final r = await _apiService.post(
           ApiEndpoints.listSoldOrders,
-          data: {"usr_id": int.tryParse(AppState.userId) ?? 18, "date": d},
+          data: {"usr_id": int.tryParse(AppState.userId) ?? 0, "date": d},
         );
         if (r.statusCode == 200)
           await _dbHelper.cacheSoldOrders(r.data['data'] ?? []);
@@ -656,65 +679,64 @@ class OrdersController extends GetxController {
   }
 
   Future<void> _fetchSoldOrders() async {
-    try {
-      final cachedSoldData = await _dbHelper.getOrdersByStatus(['paid']);
-      final List<OrderModel> cachedSoldOrders = cachedSoldData
-          .map((json) => _mapJsonToOrderModel(json))
-          .toList();
+    final revision = ++_soldOrdersRevision;
+    final dateStr = DateFormat('yyyy-MM-dd').format(selectedSoldDate.value);
 
-      if (cachedSoldOrders.isNotEmpty) {
-        soldOrders.assignAll(cachedSoldOrders.where(_isVisibleOrder));
+    Future<void> publish(List<OrderModel> remoteOrders) async {
+      // Settlement or sync may have committed while the request was in flight.
+      final cachedRows = await _dbHelper.getOrdersByStatus(['paid']);
+      if (revision != _soldOrdersRevision || isClosed) return;
+
+      final merged = <OrderModel>[];
+      for (final order in [
+        ...remoteOrders,
+        ...cachedRows.map(_mapJsonToOrderModel),
+      ]) {
+        if (!_isVisibleOrder(order) ||
+            merged.any((existing) => _sameOrder(existing, order))) {
+          continue;
+        }
+        merged.add(order);
       }
+      merged.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      soldOrders.assignAll(merged);
+    }
+
+    try {
+      if (soldOrders.isEmpty) await publish([]);
 
       if (DeviceConfig.operationMode == OperationMode.local) {
-        if (DeviceConfig.role == DeviceRole.client) {
-          final hostIp = DeviceConfig.hostIp;
-          if (hostIp != null &&
-              hostIp
-                  .trim()
-                  .isNotEmpty &&
-              DeviceConfig.hasAuthToken) {
-            try {
-              final String dateStr = DateFormat(
-                'yyyy-MM-dd',
-              ).format(selectedSoldDate.value);
-              final hubResult = await LocalHubClient.instance.fetchSoldOrders(
-                hostIp: hostIp,
-                port: DeviceConfig.hostPort,
-                date: dateStr,
-              );
-              final List<dynamic> rows = hubResult['data'] ?? [];
-              final hubSoldOrders = rows
-                  .whereType<Map>()
-                  .map(
-                    (row) =>
-                    _mapJsonToOrderModel(Map<String, dynamic>.from(row)),
-              )
-                  .toList();
-
-              final hubIds = hubSoldOrders.map((o) => o.id).toSet();
-              final mergedList = [
-                ...hubSoldOrders,
-                ...cachedSoldOrders.where((c) => !hubIds.contains(c.id)),
-              ];
-              mergedList.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-              soldOrders.assignAll(mergedList.where(_isVisibleOrder));
-            } catch (e) {
-              log("OrdersController: Local Hub sold fetch failed: $e");
-            }
+        final hostIp = DeviceConfig.hostIp;
+        if (DeviceConfig.role == DeviceRole.client &&
+            hostIp != null &&
+            hostIp.trim().isNotEmpty &&
+            DeviceConfig.hasAuthToken) {
+          try {
+            final hubResult = await LocalHubClient.instance.fetchSoldOrders(
+              hostIp: hostIp,
+              port: DeviceConfig.hostPort,
+              date: dateStr,
+            );
+            final List<dynamic> rows = hubResult['data'] ?? [];
+            final hubSoldOrders = rows
+                .whereType<Map>()
+                .map((row) => _mapJsonToOrderModel(Map<String, dynamic>.from(row)))
+                .toList();
+            await publish(hubSoldOrders);
+          } catch (e) {
+            log("OrdersController: Local Hub sold fetch failed: $e");
           }
+        } else {
+          await publish([]);
         }
         return;
       }
 
       try {
-        final String dateStr = DateFormat(
-          'yyyy-MM-dd',
-        ).format(selectedSoldDate.value);
         final response = await _apiService.post(
           ApiEndpoints.listSoldOrders,
           data: {
-            "usr_id": int.tryParse(AppState.userId) ?? 18,
+            "usr_id": int.tryParse(AppState.userId) ?? 0,
             "date": dateStr,
           },
         );
@@ -785,70 +807,18 @@ class OrdersController extends GetxController {
             );
           }).toList();
 
+          if (revision != _soldOrdersRevision || isClosed) return;
           await _dbHelper.cacheSoldOrders(data);
-
-          final Map<String, String> localUuidToRealInvNo = {};
-          final db = await _dbHelper.database;
-          for (var cached in cachedSoldOrders) {
-            if (cached.invNo == "LOCAL" ||
-                cached.invNo == "OFFLINE" ||
-                cached.invNo.isEmpty) {
-              final rows = await db.query(
-                'orders',
-                columns: ['inv_no', 'is_synced'],
-                where: 'uuid = ? OR server_id = ?',
-                whereArgs: [cached.id, cached.id],
-                limit: 1,
-              );
-              if (rows.isNotEmpty) {
-                final dbInvNo = rows.first['inv_no']?.toString() ?? '';
-                final isSynced = rows.first['is_synced'] as int? ?? 0;
-                if (isSynced == 1 &&
-                    dbInvNo.isNotEmpty &&
-                    dbInvNo != "LOCAL" &&
-                    dbInvNo != "OFFLINE") {
-                  localUuidToRealInvNo[cached.id] = dbInvNo;
-                }
-              }
-            }
+          await publish(apiSoldOrders);
+          if (revision == _soldOrdersRevision && !isClosed) {
+            unawaited(_backgroundFetchSoldOrderDetails(apiSoldOrders));
           }
-
-          final Set<String> apiInvNos = apiSoldOrders
-              .map((o) => o.invNo)
-              .toSet();
-          final List<OrderModel> mergedList = [];
-          mergedList.addAll(apiSoldOrders);
-          for (var cached in cachedSoldOrders) {
-            if (cached.invNo != "LOCAL" &&
-                cached.invNo != "OFFLINE" &&
-                cached.invNo.isNotEmpty &&
-                apiInvNos.contains(cached.invNo)) {
-              continue;
-            }
-            final realInvNo = localUuidToRealInvNo[cached.id];
-            if (realInvNo != null && apiInvNos.contains(realInvNo)) {
-              await _dbHelper.deleteOrder(cached.id);
-              continue;
-            }
-            if (apiSoldOrders.any((api) => api.id == cached.id)) {
-              continue;
-            }
-            mergedList.add(cached);
-          }
-
-          List<OrderModel> visibleSold = mergedList;
-          if (DeviceConfig.operationMode == OperationMode.local &&
-              DeviceConfig.showMyOrdersOnly) {
-            visibleSold = mergedList
-                .where((o) => o.createdByDeviceId == DeviceConfig.deviceId)
-                .toList();
-          }
-          soldOrders.assignAll(visibleSold.where(_isVisibleOrder));
-
-          _backgroundFetchSoldOrderDetails(apiSoldOrders);
+        } else {
+          await publish([]);
         }
       } catch (e) {
         log("OrderController: API fetch failed (Sold), using cache: $e");
+        await publish([]);
       }
     } catch (e) {
       debugPrint("Error fetching sold orders: $e");
@@ -1133,12 +1103,20 @@ class OrdersController extends GetxController {
             as num)
                 .toDouble();
 
-            final double quantity = (isServerRows && derived)
+            // Order details return salesub_qty and rate in the selected unit.
+            // Save previews return sales_ord_sub_qty and rate in base units.
+            final bool hasSelectedUnitQty = si['salesub_qty'] is num;
+            final bool convertBaseQty =
+                isServerRows && derived && !hasSelectedUnitQty;
+            final double quantity = convertBaseQty
                 ? (rawQty / unitBase).roundToDouble().clamp(1.0, 1e9)
                 : rawQty;
-            final double price = (isServerRows && derived)
-                ? rawRate * unitBase
-                : rawRate;
+            final double? selectedUnitRate = isServerRows && hasSelectedUnitQty
+                ? (si['rate'] as num?)?.toDouble()
+                : null;
+            final double price =
+                selectedUnitRate ??
+                ((isServerRows && derived) ? rawRate * unitBase : rawRate);
 
             final double productBaseRate = derived ? price / unitBase : price;
             final addons = addonItems
@@ -1326,6 +1304,7 @@ class OrdersController extends GetxController {
   }
 
   void markOrderAsPaidLocally(String orderId) {
+    _activeOrdersRevision++;
     final idx = orders.indexWhere((o) => o.id == orderId || o.invNo == orderId);
     if (idx != -1) {
       orders.removeAt(idx);
@@ -1448,24 +1427,29 @@ class OrdersController extends GetxController {
 
     if (type == 0) {
       if (table != null && table.isNotEmpty) return table;
-      if (tableNameField != null && tableNameField.isNotEmpty)
+      if (tableNameField != null && tableNameField.isNotEmpty) {
         return tableNameField;
+      }
       if (ledger != null && ledger.isNotEmpty) return ledger;
       if (customer != null && customer.isNotEmpty) return customer;
     } else {
-      if (ledger != null && ledger.isNotEmpty && !dummyNames.contains(ledger))
+      if (ledger != null && ledger.isNotEmpty && !dummyNames.contains(ledger)) {
         return ledger;
+      }
       if (customer != null &&
           customer.isNotEmpty &&
-          !dummyNames.contains(customer))
+          !dummyNames.contains(customer)) {
         return customer;
+      }
 
-      if (fallback.isNotEmpty && !dummyNames.contains(fallback))
+      if (fallback.isNotEmpty && !dummyNames.contains(fallback)) {
         return fallback;
+      }
 
       if (table != null && table.isNotEmpty) return table;
-      if (tableNameField != null && tableNameField.isNotEmpty)
+      if (tableNameField != null && tableNameField.isNotEmpty) {
         return tableNameField;
+      }
     }
     return (fallback.isNotEmpty) ? fallback : 'cash_customer'.tr;
   }
@@ -1477,6 +1461,7 @@ class OrdersController extends GetxController {
           invNo != "0";
 
   void updateExistingOrder(OrderModel updatedOrder) {
+    _activeOrdersRevision++;
     _rememberItems(updatedOrder);
     final activeIndex = orders.indexWhere(
           (o) =>
@@ -1634,7 +1619,7 @@ class OrdersController extends GetxController {
               : ApiEndpoints.getOrderDetails;
 
           final Map<String, dynamic> requestData = {
-            "usr_id": int.tryParse(AppState.userId) ?? 18,
+            "usr_id": int.tryParse(AppState.userId) ?? 0,
             "sales_odr_inv_no": int.tryParse(order.invNo) ?? 0,
             "cmp_tax": AppState.cmpTaxType,
           };
@@ -2157,7 +2142,93 @@ class OrdersController extends GetxController {
     );
   }
 
-  Future<void> editOrder(OrderModel order) async {
+  Future<void> openSyncIssue(OrderSyncIssue issue) async {
+    try {
+      final db = await _dbHelper.database;
+      final rows = await db.query(
+        'orders',
+        columns: [
+          'orders.*',
+          'EXISTS (SELECT 1 FROM payments WHERE order_uuid = orders.uuid) AS has_payment',
+        ],
+        where: 'uuid = ? AND is_synced = 0',
+        whereArgs: [issue.uuid],
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        showSafeSnackbar('Order #${issue.reference}', 'This order is no longer pending.');
+        return;
+      }
+
+      final row = rows.single;
+      final order = _mapJsonToOrderModel(row);
+      final hasPayment = row['has_payment'] == 1 ||
+          row['status'] == 'paid' ||
+          order.status.value == OrderStatus.paid;
+      final cart = Get.isRegistered<CartController>()
+          ? Get.find<CartController>()
+          : null;
+      final canEdit = !hasPayment &&
+          row['status'] != 'cancelled' &&
+          order.status.value != OrderStatus.cancelled &&
+          order.items.isNotEmpty &&
+          cart != null &&
+          Get.isRegistered<HomeController>();
+      final cartInUse = cart != null && (cart.cartItems.isNotEmpty || cart.isEditing);
+
+      if (canEdit && !cartInUse) {
+        if (Get.currentRoute == Routes.SETTINGS) Get.back();
+        await editOrder(order, useLoadedOrder: true);
+        if (cart?.editingOrderId.value == order.id &&
+            issue.reason.toLowerCase().contains('seat')) {
+          showSafeSnackbar(
+            'Order #${issue.reference}',
+            'Tap the table name to change the table or seat count, then save and sync again.',
+            duration: const Duration(seconds: 6),
+          );
+        }
+        return;
+      }
+
+      await Get.dialog<void>(
+        AlertDialog(
+          title: Text('Order #${issue.reference}'),
+          content: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (issue.table.isNotEmpty) Text('Table ${issue.table}'),
+                if (issue.seats > 0) Text('Requested seats: ${issue.seats}'),
+                Text('Status: ${order.status.value.name}'),
+                Text('Total: ${order.totalAmount.toStringAsFixed(2)}'),
+                const SizedBox(height: 8),
+                Text(issue.reason),
+                if (hasPayment)
+                  const Text('A payment is already recorded. This order is read-only.')
+                else if (canEdit && cartInUse)
+                  const Text('Finish or save the current cart, then open this order again to edit it.'),
+                const SizedBox(height: 8),
+                for (final item in order.items)
+                  Text('${item.quantity} × ${item.product.name}'),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Get.back(),
+              child: const Text('Close'),
+            ),
+          ],
+        ),
+      );
+    } catch (error, stackTrace) {
+      log('Failed to open sync issue for ${issue.uuid}', error: error, stackTrace: stackTrace);
+      showSafeSnackbar('Order #${issue.reference}', 'Unable to open the saved order.');
+    }
+  }
+
+  Future<void> editOrder(OrderModel order, {bool useLoadedOrder = false}) async {
     if (order.isUnsynced && order.items.isEmpty) {
       await _loadOrderDetailsFromLocal(order);
     }
@@ -2167,10 +2238,12 @@ class OrdersController extends GetxController {
       if (!order.isUnsynced && order.items.isEmpty) {
         await fetchOrderDetails(order);
       }
-      final updatedOrder = (orders + soldOrders).firstWhere(
-        (o) => o.id == order.id,
-        orElse: () => order,
-      );
+      final updatedOrder = useLoadedOrder
+          ? order
+          : (orders + soldOrders).firstWhere(
+              (o) => o.id == order.id,
+              orElse: () => order,
+            );
 
       if (updatedOrder.items.isNotEmpty) {
         final orderType = OrderType.values.firstWhere(
@@ -2198,6 +2271,8 @@ class OrdersController extends GetxController {
   }
 
   Future<void> goToCashier(OrderModel order) async {
+    if (AppState.isCaptain) return;
+
     try {
       isLoading.value = true;
       if (!order.isUnsynced && order.items.isEmpty) {
@@ -2422,7 +2497,7 @@ class OrdersController extends GetxController {
   }
 
   Future<void> handlePrint(OrderModel ref, {bool isBill = false}) async {
-    if (printingOrderIds.contains(ref.id)) return;
+    if (kDebugMode || printingOrderIds.contains(ref.id)) return;
 
     var order = resolveOrder(ref);
     if (order.items.isEmpty) {

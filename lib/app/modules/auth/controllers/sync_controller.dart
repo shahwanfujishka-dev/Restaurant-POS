@@ -15,10 +15,14 @@ import '../../../routes/app_pages.dart';
 import '../../cart/controller/cart_controller.dart';
 import '../../../../helper/screen_type.dart';
 
+enum SyncStage { connection, tables, menu, workspace, finalizing }
+
 class SyncController extends GetxController {
   final ApiService _apiService = Get.find<ApiService>();
   final DatabaseHelper _dbHelper = DatabaseHelper.instance;
 
+  final isCaptain = AppState.isCaptain;
+  final stage = SyncStage.connection.obs;
   final progress = 0.0.obs;
   final statusMessage = 'initializing_sync'.tr.obs;
   bool _running = false;
@@ -40,6 +44,7 @@ class SyncController extends GetxController {
   void onReady() {
     super.onReady();
     if (isClosed) return;
+    _setOrientation();
     _clearCartState();
     unawaited(startSync());
   }
@@ -61,8 +66,8 @@ class SyncController extends GetxController {
     }
   }
 
-  void setOrientation({required bool isMobile}) {
-    if (isMobile) {
+  void _setOrientation() {
+    if (ScreenType.isMobile()) {
       SystemChrome.setPreferredOrientations([
         DeviceOrientation.portraitUp,
         DeviceOrientation.portraitDown,
@@ -122,6 +127,7 @@ class SyncController extends GetxController {
     hasError.value = false;
     isComplete.value = false;
     progress.value = 0.0;
+    stage.value = SyncStage.connection;
     syncedCount.value = 0;
     totalCount.value = 0;
     statusMessage.value = 'fetching_data'.tr;
@@ -250,7 +256,13 @@ class SyncController extends GetxController {
       soldOrders = await _downloadCatalog(staging);
     }, fullRefresh: true, isCancelled: () => isClosed);
     if (isClosed) return;
+    if (isCaptain) {
+      stage.value = SyncStage.workspace;
+      statusMessage.value = 'sync_saving_orders'.tr;
+    }
     await _dbHelper.cacheSoldOrders(soldOrders);
+    stage.value = SyncStage.finalizing;
+    statusMessage.value = 'sync_finishing'.tr;
     unawaited(_cacheSoldOrderDetails(soldOrders));
   }
 
@@ -400,6 +412,8 @@ class SyncController extends GetxController {
       }
     }
 
+    stage.value = SyncStage.tables;
+    statusMessage.value = 'sync_saving_tables'.tr;
     await Future.wait([
       staging.insertCategories(categories),
       staging.insertAreas(areasData.cast<Map<String, dynamic>>()),
@@ -408,6 +422,8 @@ class SyncController extends GetxController {
 
     progress.value = 0.15;
 
+    stage.value = SyncStage.menu;
+    statusMessage.value = 'processing_metadata'.tr;
     final List<dynamic> unitsData = apiResults[10].data['data'] ?? [];
     await staging.insertUnits(unitsData);
 
@@ -417,9 +433,14 @@ class SyncController extends GetxController {
 
     await _syncProductsParallel(staging, posCategories, priceGroupIds, favorites);
 
+    if (!isCaptain) {
+      stage.value = SyncStage.workspace;
+      statusMessage.value = 'sync_saving_stock'.tr;
+    }
     final List<dynamic> ratesData = apiResults[11].data['data'] ?? [];
     await staging.insertStockUnitRates(ratesData);
 
+    if (!isCaptain) stage.value = SyncStage.finalizing;
     statusMessage.value = 'finalizing_addons'.tr;
     progress.value = 0.90;
 

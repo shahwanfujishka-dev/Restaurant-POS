@@ -366,13 +366,11 @@ class AuthController extends GetxController {
         "usr_password": password,
         "system_id": systemId,
       };
-      debugPrint("📤 LOGIN REQUEST BODY: $requestBody");
       final response = await _apiService.post(
         ApiEndpoints.login,
         data: requestBody,
       );
       debugPrint("📥 STATUS CODE: ${response.statusCode}");
-      debugPrint("📥 RESPONSE DATA: ${response.data}");
       debugPrint("Branch Name: ${AppState.branchDisName}");
 
       if (response.statusCode == 200 && response.data != null) {
@@ -381,7 +379,12 @@ class AuthController extends GetxController {
         if (data['status'] == 200) {
           debugPrint("✅ LOGIN SUCCESS");
 
-          await AppState.updateSession(profile: data['profile'] ?? {});
+          final profile = data['profile'];
+          if (profile is! Map<String, dynamic>) {
+            throw StateError('Login response is missing the user profile');
+          }
+          await AppState.updateSession(profile: profile);
+          passwordController.clear();
           debugPrint("Branch Disp: ${AppState.branchDisName}");
           Get.offAllNamed('/sync');
         } else {
@@ -394,7 +397,7 @@ class AuthController extends GetxController {
       debugPrint("❌ LOGIN EXCEPTION: $e");
       debugPrint("📌 STACKTRACE: $stackTrace");
 
-      showSafeSnackbar("Error", "Login failed");
+      showSafeSnackbar("Error", e is StateError ? e.message : "Login failed");
     } finally {
       isLoading.value = false;
     }
