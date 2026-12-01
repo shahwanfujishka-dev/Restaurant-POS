@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:intl/intl.dart';
@@ -2496,7 +2497,7 @@ class OrdersController extends GetxController {
   }
 
   Future<void> handlePrint(OrderModel ref, {bool isBill = false}) async {
-    if (printingOrderIds.contains(ref.id)) return;
+    if (kDebugMode || printingOrderIds.contains(ref.id)) return;
 
     var order = resolveOrder(ref);
     if (order.items.isEmpty) {

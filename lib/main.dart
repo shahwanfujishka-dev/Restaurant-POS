@@ -6,7 +6,6 @@ import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:sqflite/sqflite.dart' as mobile_sqflite;
@@ -23,23 +22,22 @@ import 'app/routes/app_pages.dart';
 import 'app/theme/app_theme.dart';
 import 'app/theme/theme_controller.dart';
 
+final Stopwatch? _startupClock = kProfileMode ? (Stopwatch()..start()) : null;
+
+void _markStartup(String phase) {
+  final clock = _startupClock;
+  if (clock != null) debugPrint('POS_STARTUP $phase ${clock.elapsedMilliseconds}');
+}
+
 void main() async {
+  _markStartup('begin');
   WidgetsFlutterBinding.ensureInitialized();
+  runApp(const MaterialApp(
+    debugShowCheckedModeBanner: false,
+    home: Scaffold(body: Center(child: CircularProgressIndicator())),
+  ));
 
-  try {
-    await Firebase.initializeApp();
-    await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(!kDebugMode);
-
-    if (!kDebugMode) {
-      FlutterError.onError = FirebaseCrashlytics.instance.recordFlutterFatalError;
-      PlatformDispatcher.instance.onError = (error, stack) {
-        FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
-        return true;
-      };
-    }
-  } catch (e) {
-    debugPrint("Firebase/Crashlytics setup: $e");
-  }
+  final crashReporting = _initializeCrashReporting();
 
 // GetStorage().erase();
   // Capture the existing native database directory on mobile before switching
@@ -58,6 +56,7 @@ void main() async {
 
   await GetStorage.init();
   if (!kDebugMode && AppState.databaseRecoveryRequested) {
+    await crashReporting;
     runApp(DatabaseRecoveryApp(
       allowContinue: true,
       onRestored: () async {
@@ -69,12 +68,34 @@ void main() async {
   }
   try {
     await DatabaseHelper.instance.verifyStartupDatabase();
+    _markStartup('database');
   } catch (error, stackTrace) {
+    await crashReporting;
     log('Local database startup failed', error: error, stackTrace: stackTrace);
     runApp(DatabaseRecoveryApp(onRestored: _startNormalApp));
     return;
   }
+  await crashReporting;
   await _startNormalApp();
+}
+
+Future<void> _initializeCrashReporting() async {
+  try {
+    await Firebase.initializeApp();
+    await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(!kDebugMode);
+
+    if (!kDebugMode) {
+      FlutterError.onError = FirebaseCrashlytics.instance.recordFlutterFatalError;
+      PlatformDispatcher.instance.onError = (error, stack) {
+        FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
+        return true;
+      };
+    }
+  } catch (e) {
+    debugPrint("Firebase/Crashlytics setup: $e");
+  }
+
+  _markStartup('firebase');
 }
 
 Future<void> _startNormalApp() async {
@@ -85,17 +106,9 @@ Future<void> _startNormalApp() async {
   } catch (e) {
     debugPrint("Main: Failed to start LocalHubServer (port in use or network error): $e");
   }
+  _markStartup('local_hub');
   final apiService = Get.put(ApiService(), permanent: true);
   Get.put(SyncService(), permanent: true);
-  final secureStorage = Platform.isMacOS
-      ? const FlutterSecureStorage(
-          mOptions: MacOsOptions(usesDataProtectionKeychain: false),
-        )
-      : const FlutterSecureStorage();
-  final databaseKey = await secureStorage.read(
-    key: 'pos_app_database_key_v1',
-  );
-  debugPrint('Database encryption key available: ${databaseKey != null}');
   final themeController = Get.put(ThemeController(), permanent: true);
 
   final storage = GetStorage();
@@ -104,6 +117,7 @@ Future<void> _startNormalApp() async {
   if (AppState.isLoggedIn) {
     final requiresSync = await AppState.requiresMasterSync();
     initialRoute = requiresSync ? Routes.SYNC : Routes.HOME;
+    _markStartup('master_sync_lookup');
 
     try {
       final tempDio = Dio(
@@ -127,6 +141,7 @@ Future<void> _startNormalApp() async {
       log("Main: Session check failed: ${e.type}");
     }
 
+    _markStartup('session_check');
     if (sessionExpired) {
       await AppState.expireUserSession();
       initialRoute = AppPages.INITIAL;
@@ -149,7 +164,10 @@ Future<void> _startNormalApp() async {
   if (sessionExpired) {
     storage.write('session_expired_flag', true);
   }
-  // print("UPI: ${AppState.upiId}");
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    _markStartup('initial_route_frame');
+    _startupClock?.stop();
+  });
   runApp(MyApp(initialRoute: initialRoute, themeController: themeController, initialLocale: initialLocale));
 }
 

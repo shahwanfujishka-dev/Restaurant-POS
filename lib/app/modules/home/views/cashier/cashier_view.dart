@@ -339,10 +339,7 @@ class _CashierViewState extends State<CashierView> {
 
   Widget _bounded(Widget child) => Center(
     heightFactor: 1,
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: _maxWidth),
-      child: child,
-    ),
+    child: child,
   );
 
   Widget _summary(AppColors colors, {double minHeight = 0}) => CashierWidgets.panel(

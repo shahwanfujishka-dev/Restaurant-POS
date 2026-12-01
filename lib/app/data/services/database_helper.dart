@@ -2878,6 +2878,21 @@ CREATE TABLE orders (
     return await db.query('areas', orderBy: 'sort_order ASC');
   }
 
+  Future<({
+    List<Map<String, Object?>> areas,
+    List<Map<String, Object?>> tables,
+  })> getTableLayout() async {
+    final db = await database;
+    return db.transaction((txn) async {
+      final areas = await txn.query('areas', orderBy: 'sort_order ASC');
+      final tables = await txn.query(
+        'pos_tables',
+        orderBy: 'area_id ASC, sort_order ASC',
+      );
+      return (areas: areas, tables: tables);
+    });
+  }
+
   Future<List<Map<String, dynamic>>> getTablesForArea(int areaId) async {
     final db = await instance.database;
     return await db.query(

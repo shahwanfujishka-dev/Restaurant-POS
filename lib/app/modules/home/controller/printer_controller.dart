@@ -130,6 +130,7 @@ class PrinterController extends GetxController {
   // ──────────────────────────────────────────────────────────────────────
   var bluetoothPrinters = <PrinterModel>[].obs;
   var wifiPrinters = <PrinterModel>[].obs;
+  final _manualWifiPrinters = <String, PrinterModel>{};
   var windowsPrinters = <PrinterModel>[].obs;
 
   List<PrinterModel> get allPrinters {
@@ -156,6 +157,9 @@ class PrinterController extends GetxController {
   var isBluetoothPermissionGranted = true.obs;
   var tokenPrinterAssignments = <TokenPrinterAssignment>[].obs;
   final receiptPrinter = Rxn<TokenPrinterAssignment>();
+  final scanningDevices = false.obs;
+  final printingTest = false.obs;
+  final printerConnections = <(String, String), bool>{}.obs;
 
   /// orderId -> print problems (drives the red "Not printed" badge).
   final printIssues = <String, List<PrintIssue>>{}.obs;
@@ -660,7 +664,10 @@ class PrinterController extends GetxController {
   // ──────────────────────────────────────────────────────────────────────
   // Invoice / order helpers
   // ──────────────────────────────────────────────────────────────────────
-  Future<String> _resolveInvoiceLabel(OrderModel order) async {
+  Future<String> _resolveInvoiceLabel(
+    OrderModel order, {
+    bool allocateIfMissing = true,
+  }) async {
     // Prefer the real branch invoice number (host-assigned, e.g. "M-MPM0007")
     // — this is exactly what the Orders page displays, so print must match it.
     if (order.branchInv != null &&
@@ -683,6 +690,7 @@ class PrinterController extends GetxController {
         order.invNo != "OFFLINE") {
       return order.invNo.toString();
     }
+    if (!allocateIfMissing) return order.id;
     final seq = await DatabaseHelper.instance.assignOfflineSeqForOrder(
       order.id,
     );
@@ -837,7 +845,7 @@ class PrinterController extends GetxController {
     Iterable<TokenPrinterAssignment> assignments, {
     bool includeReceipt = false,
   }) async {
-    final receipt = includeReceipt ? _receiptAssignment() : null;
+    final receipt = includeReceipt ? effectiveReceiptAssignment : null;
     if (includeReceipt && receipt == null) {
       showSafeSnackbar('Printer required', 'Assign a receipt printer first.');
       return false;
@@ -945,6 +953,7 @@ class PrinterController extends GetxController {
     } finally {
       isCheckingConnection.value = false;
     }
+    printerConnections[(printer.type, printer.address)] = isConnected;
     return isConnected;
   }
 
@@ -990,25 +999,27 @@ class PrinterController extends GetxController {
       );
     }
 
-    var assignment = tokenPrinterAssignments.firstWhereOrNull(
-          (a) => a.tokenPrinterId == tokenPrinterId,
-    );
-
-    if (assignment == null) {
-      assignment = TokenPrinterAssignment(tokenPrinterId: tokenPrinterId);
-      tokenPrinterAssignments.add(assignment);
-    }
-
-    assignment.printerAddress.value = printer.address;
-    assignment.printerName.value = printer.name;
-    assignment.printerType.value = printer.type;
-
     await DatabaseHelper.instance.saveTokenPrinterAssignment(
       tokenPrinterId,
       printer.address,
       printer.name,
       printer.type,
     );
+
+    final assignment = TokenPrinterAssignment(
+      tokenPrinterId: tokenPrinterId,
+      address: printer.address,
+      name: printer.name,
+      type: printer.type,
+    );
+    final index = tokenPrinterAssignments.indexWhere(
+      (existing) => existing.tokenPrinterId == tokenPrinterId,
+    );
+    if (index == -1) {
+      tokenPrinterAssignments.add(assignment);
+    } else {
+      tokenPrinterAssignments[index] = assignment;
+    }
 
     // Keep category -> printer mapping in sync
     if (Get.isRegistered<DashboardController>()) {
@@ -1029,10 +1040,10 @@ class PrinterController extends GetxController {
   }
 
   Future<void> removeTokenPrinterAssignment(int tokenPrinterId) async {
-    tokenPrinterAssignments.removeWhere(
-          (a) => a.tokenPrinterId == tokenPrinterId,
-    );
     await DatabaseHelper.instance.deleteTokenPrinterAssignment(tokenPrinterId);
+    tokenPrinterAssignments.removeWhere(
+      (assignment) => assignment.tokenPrinterId == tokenPrinterId,
+    );
 
     if (Get.isRegistered<DashboardController>()) {
       final dashboardController = Get.find<DashboardController>();
@@ -1049,7 +1060,7 @@ class PrinterController extends GetxController {
   // ──────────────────────────────────────────────────────────────────────
   Future<void> refreshPrinters() async {
     bluetoothPrinters.clear();
-    wifiPrinters.clear();
+    wifiPrinters.assignAll(_manualWifiPrinters.values);
     windowsPrinters.clear();
 
     await _initWifi();
@@ -1057,6 +1068,23 @@ class PrinterController extends GetxController {
     await scanBluetoothPrinters();
     await scanWifiPrinters();
     await scanWindowsPrinters();
+  }
+
+  Future<void> scanDevices() async {
+    if (scanningDevices.value || scanningBluetooth.value || scanningWifi.value) {
+      return;
+    }
+    scanningDevices.value = true;
+    try {
+      await _initWifi();
+      await Future.wait([
+        if (isBluetoothPermissionGranted.value) scanBluetoothPrinters(),
+        scanWifiPrinters(),
+        scanWindowsPrinters(),
+      ]);
+    } finally {
+      scanningDevices.value = false;
+    }
   }
 
   Future<void> scanBluetoothPrinters() async {
@@ -1176,7 +1204,12 @@ class PrinterController extends GetxController {
         }
         await Future.wait(batch);
       }
-      wifiPrinters.assignAll(foundPrinters);
+      wifiPrinters.assignAll([
+        ...foundPrinters.where(
+          (printer) => !_manualWifiPrinters.containsKey(printer.address),
+        ),
+        ..._manualWifiPrinters.values,
+      ]);
       debugPrint("📍 WiFi scan complete. Found: ${foundPrinters.length}");
     } catch (e) {
       debugPrint("❌ WiFi Scan Error: $e");
@@ -1254,8 +1287,12 @@ class PrinterController extends GetxController {
       type: "wifi",
       isLikelyPrinter: true,
     );
-    if (!wifiPrinters.any((p) => p.address == newPrinter.address)) {
+    _manualWifiPrinters[ip] = newPrinter;
+    final index = wifiPrinters.indexWhere((printer) => printer.address == ip);
+    if (index == -1) {
       wifiPrinters.add(newPrinter);
+    } else {
+      wifiPrinters[index] = newPrinter;
     }
     selectedWifiPrinter.value = newPrinter;
   }
@@ -1345,7 +1382,7 @@ class PrinterController extends GetxController {
 
   /// Explicit receipt printer, else the first token printer that actually
   /// has an address.
-  TokenPrinterAssignment? _receiptAssignment() {
+  TokenPrinterAssignment? get effectiveReceiptAssignment {
     final explicit = receiptPrinter.value;
     if (explicit != null && explicit.printerAddress.value.isNotEmpty) {
       return explicit;
@@ -1465,6 +1502,30 @@ class PrinterController extends GetxController {
   // ──────────────────────────────────────────────────────────────────────
   // Transport (one path for wifi / windows / bluetooth)
   // ──────────────────────────────────────────────────────────────────────
+  Future<({bool ok, String error})> printTestPage(PrinterModel printer) async {
+    if (printingTest.value) {
+      return (ok: false, error: 'A test print is already running.');
+    }
+    printingTest.value = true;
+    try {
+      final generator = Generator(_paperSize, await _getProfile());
+      final result = await _sendBytesDetailed(
+        type: printer.type,
+        address: printer.address,
+        bytes: [
+          ...generator.text('PRINTER TEST'),
+          ...generator.text(DateTime.now().toLocal().toString().split('.').first),
+          ..._cutTight(),
+        ],
+        tag: 'TEST',
+      );
+      printerConnections[(printer.type, printer.address)] = result.ok;
+      return result;
+    } finally {
+      printingTest.value = false;
+    }
+  }
+
   Future<({bool ok, String error})> _sendBytesDetailed({
     required String type,
     required String address,
@@ -1804,7 +1865,7 @@ class PrinterController extends GetxController {
         List<double> splitShares = const [],
       }) async {
     try {
-      final assignment = _receiptAssignment();
+      final assignment = effectiveReceiptAssignment;
       final address = assignment?.printerAddress.value ?? "";
       if (assignment == null || address.isEmpty) {
         _trackJob(
@@ -2258,11 +2319,7 @@ class PrinterController extends GetxController {
     final bool isUpdate = oldItems != null && oldItems.isNotEmpty;
 
     if (!isUpdate) {
-      // Consolidate identical items & addons for clean printing
-      final merged = _mergeItemsByProduct(
-        order.items.where((item) => !item.isRemoved && item.quantity > 0),
-      );
-      itemsToPrint.addAll(merged.values);
+      itemsToPrint.addAll(_originalKitchenItems(order));
     } else {
       final oldMap = _mergeItemsByProduct(
         oldItems.where((i) => !i.isRemoved && i.quantity > 0),
@@ -2464,6 +2521,102 @@ class PrinterController extends GetxController {
     );
   }
 
+  ({Map<String, List<OrderItem>> groups,
+    Map<String, TokenPrinterAssignment> assignmentByAddress,
+    List<({OrderItem item, String label})> unrouted}) _routeKitchenItems(
+    List<OrderItem> items,
+  ) {
+    final groups = <String, List<OrderItem>>{};
+    final assignmentByAddress = <String, TokenPrinterAssignment>{};
+    final unrouted = <({OrderItem item, String label})>[];
+
+    for (final item in items) {
+      final tokenId = _resolveTokenPrinterId(item);
+      if (tokenId == null || tokenId == 0) {
+        unrouted.add((item: item, label: item.product.name));
+        continue;
+      }
+
+      final assignment = tokenPrinterAssignments.firstWhereOrNull(
+        (assignment) => assignment.tokenPrinterId == tokenId,
+      );
+      final address = assignment?.printerAddress.value ?? '';
+      if (assignment == null || address.isEmpty) {
+        unrouted.add((item: item, label: '${item.product.name} (token $tokenId)'));
+        continue;
+      }
+      groups.putIfAbsent(address, () => []).add(item);
+      assignmentByAddress[address] = assignment;
+    }
+    return (
+      groups: groups,
+      assignmentByAddress: assignmentByAddress,
+      unrouted: unrouted,
+    );
+  }
+
+  /// Builds the normal ESC/POS output without reserving invoices or sending jobs.
+  Future<List<({String? station, int width, List<int> bytes})>> buildOrderPrintPreview(
+    OrderModel order, {
+    required bool kitchen,
+  }) async {
+    final invoice = await _resolveInvoiceLabel(order, allocateIfMissing: false);
+    final profile = await _getProfile();
+    final width = _dots;
+    if (!kitchen) {
+      final isSale = order.status.value == OrderStatus.paid;
+      return [
+        (
+          station: null,
+          width: width,
+          bytes: await _buildReceiptBytes(
+            order,
+            profile,
+            invoiceLabel: invoice,
+            isBill: !isSale,
+            isSale: isSale,
+            customerName: order.customerName ?? order.tableName,
+            discount: order.discount,
+            roundOff: order.roundOff,
+            splitShares: const [],
+          ),
+        ),
+      ];
+    }
+
+    final routes = _routeKitchenItems(_originalKitchenItems(order));
+    return [
+      for (final entry in routes.groups.entries)
+        (
+          station: routes.assignmentByAddress[entry.key]!.printerName.value,
+          width: width,
+          bytes: await _buildKotBytes(
+            order,
+            entry.value,
+            profile,
+            status: 'Original',
+            invoiceLabel: invoice,
+          ),
+        ),
+      if (routes.unrouted.isNotEmpty)
+        (
+          station: '',
+          width: width,
+          bytes: await _buildKotBytes(
+            order,
+            routes.unrouted.map((entry) => entry.item).toList(),
+            profile,
+            status: 'Original',
+            invoiceLabel: invoice,
+          ),
+        ),
+    ];
+  }
+
+  List<OrderItem> _originalKitchenItems(OrderModel order) => _mergeItemsByProduct(
+    order.items.where((item) => !item.isRemoved && item.quantity > 0),
+  ).values.toList();
+
   Future<bool> _distributeToPrinters(
       OrderModel order,
       List<OrderItem> items, {
@@ -2474,31 +2627,10 @@ class PrinterController extends GetxController {
       }) async {
     debugPrint("📍 DISTRIBUTING - Status: $status, Items: ${items.length}");
 
-    final groups = <String, List<OrderItem>>{};
-    final assignmentByAddress = <String, TokenPrinterAssignment>{};
-    final unrouted = <String>{};
-
-    for (final item in items) {
-      final int? tokenId = _resolveTokenPrinterId(item);
-      if (tokenId == null || tokenId == 0) {
-        debugPrint("  ⚠️ No token printer ID for item: ${item.product.name}");
-        unrouted.add(item.product.name);
-        continue;
-      }
-
-      final assignment = tokenPrinterAssignments.firstWhereOrNull(
-            (a) => a.tokenPrinterId == tokenId,
-      );
-      final address = assignment?.printerAddress.value ?? "";
-      if (assignment == null || address.isEmpty) {
-        debugPrint("  ❌ No printer assigned for token $tokenId");
-        unrouted.add("${item.product.name} (token $tokenId)");
-        continue;
-      }
-
-      groups.putIfAbsent(address, () => []).add(item);
-      assignmentByAddress[address] = assignment;
-    }
+    final routes = _routeKitchenItems(items);
+    final groups = routes.groups;
+    final assignmentByAddress = routes.assignmentByAddress;
+    final unrouted = routes.unrouted.map((entry) => entry.label).toSet();
 
     final missingAssignment = unrouted.isEmpty
         ? null
