@@ -3,11 +3,33 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../Device_Roles/device_roles.dart';
 import '../utils/AppState.dart';
+import 'api_debug_log.dart';
 import 'api_endpoints.dart';
 
 class LocalHubClient {
   static final LocalHubClient instance = LocalHubClient._internal();
   LocalHubClient._internal();
+
+  Future<http.Response> _request(
+    String method,
+    Uri url, {
+    Map<String, String>? headers,
+    String? body,
+    required Duration timeout,
+  }) async {
+    ApiDebugLog.request(method, url, body);
+    try {
+      final pending = method == 'POST'
+          ? http.post(url, headers: headers, body: body)
+          : http.get(url, headers: headers);
+      final response = await pending.timeout(timeout);
+      ApiDebugLog.response(method, url, response.statusCode, response.body);
+      return response;
+    } catch (error) {
+      ApiDebugLog.failure(method, url, error.runtimeType.toString());
+      rethrow;
+    }
+  }
 
   Uri _url({
     required String hostIp,
@@ -27,7 +49,11 @@ class LocalHubClient {
   }) async {
     final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubStatus);
     try {
-      final response = await http.get(url).timeout(const Duration(seconds: 5));
+      final response = await _request(
+        'GET',
+        url,
+        timeout: const Duration(seconds: 5),
+      );
       if (response.statusCode != 200)
         throw Exception('Hub returned HTTP ${response.statusCode}');
       final data = jsonDecode(response.body);
@@ -58,21 +84,21 @@ class LocalHubClient {
       if (AppState.isChangingUser) {
         throw StateError('POS user session changed');
       }
-      final response = await http
-          .post(
-            url,
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'deviceId': deviceId,
-              'device_name': deviceName,
-              'role': role,
-              'user_id': registrationUserId.isEmpty ? null : registrationUserId,
-              if (registrationUserId.isNotEmpty)
-                'usr_id': int.tryParse(registrationUserId) ?? registrationUserId,
-              'user_name': userName,
-            }),
-          )
-          .timeout(const Duration(seconds: 10));
+      final response = await _request(
+        'POST',
+        url,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'deviceId': deviceId,
+          'device_name': deviceName,
+          'role': role,
+          'user_id': registrationUserId.isEmpty ? null : registrationUserId,
+          if (registrationUserId.isNotEmpty)
+            'usr_id': int.tryParse(registrationUserId) ?? registrationUserId,
+          'user_name': userName,
+        }),
+        timeout: const Duration(seconds: 10),
+      );
 
       if (response.statusCode != 200)
         throw Exception('Hub returned HTTP ${response.statusCode}');
@@ -155,9 +181,13 @@ class LocalHubClient {
     final url = Uri.http('$hostIp:$port', ApiEndpoints.hubCreateOrder);
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .post(url, headers: headers, body: _orderBody(order))
-            .timeout(const Duration(seconds: 15)),
+        (headers) => _request(
+          'POST',
+          url,
+          headers: headers,
+          body: _orderBody(order),
+          timeout: const Duration(seconds: 15),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -184,9 +214,13 @@ class LocalHubClient {
     final url = Uri.http('$hostIp:$port', ApiEndpoints.hubUpdateOrder);
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .post(url, headers: headers, body: _orderBody(order))
-            .timeout(const Duration(seconds: 15)),
+        (headers) => _request(
+          'POST',
+          url,
+          headers: headers,
+          body: _orderBody(order),
+          timeout: const Duration(seconds: 15),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -211,9 +245,12 @@ class LocalHubClient {
     final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubListOrders);
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -239,9 +276,12 @@ class LocalHubClient {
     );
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -267,9 +307,12 @@ class LocalHubClient {
     );
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -291,9 +334,12 @@ class LocalHubClient {
     final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubTables);
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -313,9 +359,12 @@ class LocalHubClient {
     final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubCategories);
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -335,9 +384,12 @@ class LocalHubClient {
     final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubCaptains);
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -357,9 +409,12 @@ class LocalHubClient {
     final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubPrinterAssignments);
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );
@@ -389,9 +444,12 @@ class LocalHubClient {
     );
     try {
       final response = await _sendAuthenticatedRequest(
-        (headers) => http
-            .get(url, headers: headers)
-            .timeout(const Duration(seconds: 10)),
+        (headers) => _request(
+          'GET',
+          url,
+          headers: headers,
+          timeout: const Duration(seconds: 10),
+        ),
         hostIp: hostIp,
         port: port,
       );

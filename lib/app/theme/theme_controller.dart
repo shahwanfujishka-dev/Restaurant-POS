@@ -8,12 +8,17 @@ class ThemeController extends GetxController {
   final _storage = GetStorage();
   static const _storageKey = 'is_dark_mode';
 
+  static ThemeMode get savedThemeMode =>
+      (GetStorage().read<bool>(_storageKey) ?? false)
+      ? ThemeMode.dark
+      : ThemeMode.light;
+
   final isDark = false.obs;
 
   @override
   void onInit() {
     super.onInit();
-    isDark.value = _storage.read<bool>(_storageKey) ?? false;
+    isDark.value = savedThemeMode == ThemeMode.dark;
   }
 
   void toggleTheme() => _applyTheme(!isDark.value);

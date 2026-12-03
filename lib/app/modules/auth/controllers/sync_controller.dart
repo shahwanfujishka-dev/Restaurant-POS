@@ -153,7 +153,7 @@ class SyncController extends GetxController {
   void retryNow() {
     if (_retryGate == null) return;
     _retryTimer?.cancel();
-    final gate = _retryGate!;
+      final gate = _retryGate!;
     _retryGate = null;
     retrySeconds.value = 0;
     gate.complete();

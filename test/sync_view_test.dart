@@ -80,6 +80,8 @@ void main() {
         ),
       );
 
+      await tester.pumpAndSettle();
+
       expect(find.text(isCaptain ? 'Captain workspace' : 'User workspace'), findsOneWidget);
       expect(find.text(isCaptain ? 'Preparing your floor' : 'Preparing your station'), findsOneWidget);
       expect(find.text('62%'), findsOneWidget);

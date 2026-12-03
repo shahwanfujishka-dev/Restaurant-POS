@@ -10,7 +10,7 @@ class AppDrawer extends StatefulWidget {
   final String? avatarUrl;
   final VoidCallback onLogout;
   final VoidCallback onSettings;
-  final VoidCallback onChangeOrderType;
+  final VoidCallback? onChangeOrderType;
   final VoidCallback onToggleLanguage;
   final bool isArabic;
 
@@ -136,20 +136,21 @@ class _AppDrawerState extends State<AppDrawer>
 
           SizedBox(height: 6.h),
 
-          _Anim(
-            fade: _fades[2],
-            slide: _slides[2],
-            child: _MenuTile(
-              icon: Icons.swap_horiz_rounded,
-              label: 'change_order_type'.tr,
-              accent: AppTheme.accentTeal,
-              dc: dc,
-              onTap: () {
-                Get.back();
-                widget.onChangeOrderType();
-              },
+          if (widget.onChangeOrderType != null)
+            _Anim(
+              fade: _fades[2],
+              slide: _slides[2],
+              child: _MenuTile(
+                icon: Icons.swap_horiz_rounded,
+                label: 'change_order_type'.tr,
+                accent: AppTheme.accentTeal,
+                dc: dc,
+                onTap: () {
+                  Get.back();
+                  widget.onChangeOrderType?.call();
+                },
+              ),
             ),
-          ),
 
           _Anim(
             fade: _fades[3],

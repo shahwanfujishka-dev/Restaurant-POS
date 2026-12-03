@@ -57,27 +57,16 @@ class PrintersPage extends GetView<PrinterController> {
                       subtitle: AppState.branchName,
                       actions: [
                         if (wide)
-                          _Action(
-                            'printer_manual_ip'.tr,
-                            icon: Icons.add,
-                            onPressed: () =>
-                                _addManualPrinter(context, controller),
-                          ),
+                          // _Action(
+                          //   'printer_manual_ip'.tr,
+                          //   icon: Icons.add,
+                          //   onPressed: () =>
+                          //       _addManualPrinter(context, controller),
+                          // ),
                         _ScanAction(controller),
                       ],
                     ),
-                    if (!controller.isBluetoothPermissionGranted.value) ...[
-                      const SizedBox(height: 16),
-                      _Notice(
-                        icon: Icons.bluetooth_disabled,
-                        title: 'permissions_required'.tr,
-                        message: 'bt_permission_desc'.tr,
-                        action: _Action(
-                          'grant_permissions'.tr,
-                          onPressed: controller.requestBluetoothPermissions,
-                        ),
-                      ),
-                    ],
+                    _BluetoothPermissionNotice(controller),
                     if (offline.isNotEmpty) ...[
                       const SizedBox(height: 16),
                       for (final (name, device) in offline)
@@ -161,33 +150,55 @@ class PrintersPage extends GetView<PrinterController> {
                     _SectionHeading('receipt_printer'.tr),
                     const SizedBox(height: 10),
                     _receiptCard(context, receipt, fallback),
-                    const SizedBox(height: 20),
-                    _SectionHeading(
-                      'printer_devices_here'.tr,
-                      detail: controller.currentWifiName.value.replaceAll(
-                        '"',
-                        '',
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final type in _transports)
-                          _Tag(
-                            '${type.tr} · ${devices.where((device) => device.type == type).length}',
-                            icon: _transportIcon(type),
-                          ),
-                        if (!wide)
-                          _Action(
-                            'printer_manual_ip'.tr,
-                            icon: Icons.add,
-                            onPressed: () =>
-                                _addManualPrinter(context, controller),
-                          ),
-                      ],
-                    ),
+                    // const SizedBox(height: 20),
+                    // _SectionHeading(
+                    //   'printer_devices_here'.tr,
+                    //   detail: controller.currentWifiName.value.replaceAll(
+                    //     '"',
+                    //     '',
+                    //   ),
+                    // ),
+                    // const SizedBox(height: 8),
+                    // Wrap(
+                    //   spacing: 8,
+                    //   runSpacing: 8,
+                    //   children: [
+                    //     for (final type in _transports)
+                    //       _Tag(
+                    //         '${type.tr} · ${devices.where((device) => device.type == type).length}',
+                    //         icon: _transportIcon(type),
+                    //       ),
+                    //     if (!wide)
+                    //       _Action(
+                    //         'printer_manual_ip'.tr,
+                    //         icon: Icons.add,
+                    //         onPressed: () =>
+                    //             _addManualPrinter(context, controller),
+                    //       ),
+                    //   ],
+                    // ),
+                    // if (Platform.isAndroid &&
+                    //     controller.isBluetoothPermissionGranted.value) ...[
+                    //   const SizedBox(height: 12),
+                    //   Align(
+                    //     alignment: AlignmentDirectional.centerStart,
+                    //     child: _Action(
+                    //       'printer_bluetooth_settings'.tr,
+                    //       icon: Icons.bluetooth,
+                    //       onPressed: controller.openBluetoothSettings,
+                    //     ),
+                    //   ),
+                    //   if (controller.bluetoothPrinters.isEmpty &&
+                    //       !controller.scanningBluetooth.value) ...[
+                    //     const SizedBox(height: 8),
+                    //     _Label('printer_bluetooth_pair_help'.tr, muted: true),
+                    //   ],
+                    // ],
+                    // for (final device in controller.bluetoothPrinters)
+                    //   Padding(
+                    //     padding: const EdgeInsets.only(top: 8),
+                    //     child: _DeviceInfo(device),
+                    //   ),
                   ],
                 ),
               ),
@@ -655,8 +666,18 @@ class _PrinterPickerState extends State<_PrinterPicker> {
                         subtitle: 'printer_device_count'.trParams({
                           'count': '${devices.length}',
                         }),
-                        actions: [_ScanAction(controller, primary: false)],
+                        actions: [
+                          _ScanAction(controller, primary: false),
+                          if (Platform.isAndroid &&
+                              controller.isBluetoothPermissionGranted.value)
+                            _Action(
+                              'printer_bluetooth_settings'.tr,
+                              icon: Icons.bluetooth,
+                              onPressed: controller.openBluetoothSettings,
+                            ),
+                        ],
                       ),
+                      _BluetoothPermissionNotice(controller),
                       const SizedBox(height: 10),
                       Wrap(
                         spacing: 6,
@@ -700,23 +721,23 @@ class _PrinterPickerState extends State<_PrinterPicker> {
                                 : () => setState(() => _selected = device),
                           ),
                         ),
-                      _Action(
-                        'printer_manual_ip'.tr,
-                        icon: Icons.add,
-                        onPressed: busy
-                            ? null
-                            : () async {
-                                final device = await _addManualPrinter(
-                                  context,
-                                  controller,
-                                );
-                                if (!mounted || device == null) return;
-                                setState(() {
-                                  _filter = 'wifi';
-                                  _selected = device;
-                                });
-                              },
-                      ),
+                      // _Action(
+                      //   'printer_manual_ip'.tr,
+                      //   icon: Icons.add,
+                      //   onPressed: busy
+                      //       ? null
+                      //       : () async {
+                      //           final device = await _addManualPrinter(
+                      //             context,
+                      //             controller,
+                      //           );
+                      //           if (!mounted || device == null) return;
+                      //           setState(() {
+                      //             _filter = 'wifi';
+                      //             _selected = device;
+                      //           });
+                      //         },
+                      // ),
                     ],
                   ),
                 ),
@@ -875,6 +896,36 @@ class _ManualAddressDialogState extends State<_ManualAddressDialog> {
       ],
     );
   }
+}
+
+class _BluetoothPermissionNotice extends StatelessWidget {
+  const _BluetoothPermissionNotice(this.controller);
+
+  final PrinterController controller;
+
+  @override
+  Widget build(BuildContext context) => Obx(() {
+    if (controller.isBluetoothPermissionGranted.value) {
+      return const SizedBox.shrink();
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: _Notice(
+        icon: Icons.bluetooth_disabled,
+        title: 'permissions_required'.tr,
+        message: 'bt_permission_desc'.tr,
+        action: _Action(
+          (controller.bluetoothPermissionBlocked.value
+                  ? 'printer_open_app_settings'
+                  : 'grant_permissions')
+              .tr,
+          onPressed: controller.requestingBluetoothPermission.value
+              ? null
+              : controller.requestBluetoothPermissions,
+        ),
+      ),
+    );
+  });
 }
 
 class _ScanAction extends StatelessWidget {

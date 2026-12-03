@@ -70,43 +70,65 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
 
       final summary = await _database.verifyRecoverySnapshot(backup);
       final modified = await backup.lastModified();
+      final pendingCurrent = await _database.inspectCurrentRecoverySales();
+      final String impact;
+      final bool canRestore;
+      if (summary.pending > 0) {
+        canRestore = false;
+        impact = 'This backup contains orders or payments that need reconciliation.';
+      } else if (pendingCurrent != null && pendingCurrent > 0) {
+        canRestore = false;
+        impact = 'The current database has $pendingCurrent unsynced orders or '
+            'payments. Open the POS and sync them before restoring.';
+      } else {
+        canRestore = true;
+        impact = pendingCurrent == null
+            ? 'The current database could not be checked for unsynced sales. '
+                'Restoring may leave offline orders or payments in the preserved '
+                'database files. Continue only if you accept that risk.'
+            : 'This replaces the active local database and preserves its files. '
+                'Orders and payments newer than the backup may be missing.';
+      }
       if (!context.mounted) return;
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text(summary.pending == 0 ? 'Restore this backup?' : 'Backup needs review'),
+          title: Text(canRestore ? 'Restore this backup?' : 'Restore blocked'),
           content: Text(
             'Saved ${_formatSavedAt(context, modified)}\n'
             'Orders: ${summary.orders}\n'
-            'Payments: ${summary.payments}\n'
-            'Records needing sync review: ${summary.pending}\n\n'
-            '${summary.pending == 0
-                ? 'Restoring replaces the active local database. The current files are kept. Orders newer than the backup may be missing.'
-                : 'This backup needs server reconciliation before it can be restored safely.'}',
+            'Payments: ${summary.payments}\n\n'
+            '$impact',
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
-              child: Text(summary.pending == 0 ? 'Cancel' : 'Close'),
+              child: Text(canRestore ? 'Cancel' : 'Close'),
             ),
-            if (summary.pending == 0)
+            if (canRestore)
               FilledButton(
                 onPressed: () => Navigator.pop(context, true),
-                child: const Text('Restore on this device'),
+                child: Text(pendingCurrent == null
+                    ? 'Restore anyway'
+                    : 'Restore on this device'),
               ),
           ],
         ),
       );
       if (confirmed != true) return;
-      await _database.restoreRecoverySnapshot(backup);
-      await _database.verifyStartupDatabase();
+      await _database.restoreRecoverySnapshot(
+        backup,
+        allowUnverifiedCurrent: pendingCurrent == null,
+      );
       restored = true;
     } catch (error, stackTrace) {
       log('Database recovery failed', error: error, stackTrace: stackTrace);
       if (mounted) {
         setState(() {
-          _status = 'Could not restore this file. Choose a full database backup '
-              'created with this installation’s encryption key.';
+          _status = error is StateError
+              ? error.message
+              : 'Could not complete the restore. Check that the file is a full '
+                  'backup from this installation and that storage is available.';
         });
       }
     } finally {
@@ -237,7 +259,7 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
     final savedAt = backup.savedAt;
     final status = switch (summary?.pending) {
       null => 'Could not verify this backup',
-      0 => 'Ready to restore',
+      0 => 'Backup verified',
       final count => '$count records need sync review before restore',
     };
     return Card.outlined(

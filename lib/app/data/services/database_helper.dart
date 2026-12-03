@@ -195,22 +195,25 @@ class DatabaseHelper {
     final key = await _loadOrCreateEncryptionKey(path);
     await _encryptExistingDatabase(path, key);
 
-    final database = await databaseFactoryFfi.openDatabase(
-      path,
-      options: OpenDatabaseOptions(
-        version: 25, // schema version is independent of the encryption format
-        onConfigure: (db) => _configureEncryptedDatabase(db, key),
-        onCreate: _createDB,
-        onUpgrade: _onUpgrade,
-        onOpen: _ensureOrderColumns,
-      ),
-    );
+    final database = await _openAppDatabase(path, key);
     if (!await _hasCipherSupport(database)) {
       await database.close();
       throw StateError('SQLCipher support is unavailable in this build.');
     }
     return database;
   }
+
+  Future<Database> _openAppDatabase(String path, String key) =>
+      databaseFactoryFfi.openDatabase(
+        path,
+        options: OpenDatabaseOptions(
+          version: 25,
+          onConfigure: (db) => _configureEncryptedDatabase(db, key),
+          onCreate: _createDB,
+          onUpgrade: _onUpgrade,
+          onOpen: _ensureOrderColumns,
+        ),
+      );
 
   Future<void> _configureEncryptedDatabase(Database db, String key) async {
     await db.execute("PRAGMA key = \"x'$key'\"");
@@ -519,23 +522,35 @@ class DatabaseHelper {
   }
 
   Future<void> verifyStartupDatabase() async {
-    // A closed cached handle can also occur in recovery tests.
+    await rollbackInterruptedRecovery();
+    await _verifyActiveDatabase();
+  }
+
+  Future<void> _verifyActiveDatabase() async {
     if (_database?.isOpen == false) {
       _database = null;
       _databaseFuture = null;
     }
     final db = await database;
     try {
-      final check = await db.rawQuery('PRAGMA quick_check');
-      if (check.length != 1 || check.single.values.single != 'ok') {
-        throw StateError('The local database failed its integrity check.');
-      }
+      await _checkStartupIntegrity(db);
     } catch (_) {
-      await db.close();
-      _database = null;
-      _databaseFuture = null;
+      await _closeRecoveryDatabase();
       rethrow;
     }
+  }
+
+  Future<void> _checkStartupIntegrity(Database db) async {
+    final check = await db.rawQuery('PRAGMA quick_check');
+    if (check.length != 1 || check.single.values.single != 'ok') {
+      throw StateError('The local database failed its integrity check.');
+    }
+  }
+
+  Future<void> _closeRecoveryDatabase() async {
+    if (_database?.isOpen == true) await _database!.close();
+    _database = null;
+    _databaseFuture = null;
   }
 
   Future<String> _recoveryLivePath() async => join(
@@ -558,12 +573,11 @@ class DatabaseHelper {
     File file,
   ) async {
     if (!await file.exists()) throw StateError('The backup file is missing.');
-    final key = await _secureStorage.read(key: _databaseKeyName);
-    if (key == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(key)) {
-      throw StateError('The original database encryption key is unavailable.');
-    }
-
-    final db = await _openBackupConnection(file.path, key, readOnly: true);
+    final db = await _openBackupConnection(
+      file.path,
+      await _recoveryKey(),
+      readOnly: true,
+    );
     try {
       await _verifySnapshotIntegrity(db);
       // An order-only archive does not have the app's catalog or settings.
@@ -572,56 +586,194 @@ class DatabaseHelper {
       await db.query('order_items', limit: 0);
       final row = (await db.rawQuery('''
         SELECT (SELECT COUNT(*) FROM orders) AS orders,
-               (SELECT COUNT(*) FROM payments) AS payments,
-               (SELECT COUNT(*) FROM orders
-                WHERE is_synced IS NOT 1 OR hub_synced IS NOT 1)
-             + (SELECT COUNT(*) FROM payments WHERE is_synced IS NOT 1)
-                 AS pending
+               (SELECT COUNT(*) FROM payments) AS payments
       ''')).single;
       return (
         orders: row['orders'] as int,
         payments: row['payments'] as int,
-        pending: row['pending'] as int,
+        pending: await _countRecoveryPendingSales(db),
       );
     } finally {
       await db.close();
     }
   }
 
-  Future<void> restoreRecoverySnapshot(File source) async {
+  Future<String> _recoveryKey() async {
+    final key = await _secureStorage.read(key: _databaseKeyName);
+    if (key == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(key)) {
+      throw StateError('The original database encryption key is unavailable.');
+    }
+    return key;
+  }
+
+  Future<int> _countRecoveryPendingSales(Database db) async {
+    final columns = await db.rawQuery('PRAGMA table_info(orders)');
+    final checksHub = columns.any((column) => column['name'] == 'hub_synced');
+    final rows = await db.rawQuery('''
+      SELECT (SELECT COUNT(*) FROM orders
+              WHERE is_synced IS NOT 1
+              ${checksHub ? 'OR hub_synced IS NOT 1' : ''})
+           + (SELECT COUNT(*) FROM payments WHERE is_synced IS NOT 1)
+    ''');
+    return rows.single.values.single as int;
+  }
+
+  /// Null means the existing files could not be checked for pending sales.
+  Future<int?> inspectCurrentRecoverySales() async {
+    final path = await _recoveryLivePath();
+    if (!await File(path).exists()) {
+      for (final suffix in _recoverySidecars) {
+        if (await File('$path$suffix').exists()) return null;
+      }
+      return 0;
+    }
+    final scratch = await Directory(dirname(path)).createTemp('.pos-inspect-');
+    try {
+      final copy = join(scratch.path, 'current.db');
+      for (final suffix in ['', '-wal', '-journal']) {
+        final source = File('$path$suffix');
+        if (await source.exists()) await source.copy('$copy$suffix');
+      }
+      final db = await _openBackupConnection(copy, await _recoveryKey());
+      try {
+        return await _countRecoveryPendingSales(db);
+      } finally {
+        await db.close();
+      }
+    } on DatabaseException catch (error) {
+      log('Could not open current POS database copy', error: error);
+      return null;
+    } finally {
+      await scratch.delete(recursive: true);
+    }
+  }
+
+  static const _recoverySidecars = ['-wal', '-shm', '-journal'];
+  static const _recoveryFiles = ['', ..._recoverySidecars];
+  bool _restoreInProgress = false;
+
+  Future<void> restoreRecoverySnapshot(
+    File source, {
+    bool allowUnverifiedCurrent = false,
+  }) async {
     if (_inspectPlaintextDatabase) {
       throw StateError('Recovery is unavailable in plaintext inspection mode.');
     }
-    if (_database?.isOpen == true || _databaseFuture != null) {
-      throw StateError('Recovery must run before the active database opens.');
+    if (_database?.isOpen == false) {
+      await _closeRecoveryDatabase();
+    }
+    if (_restoreInProgress || _databaseFuture != null) {
+      throw StateError('Recovery requires exclusive access to the local database.');
     }
 
-    final path = await _recoveryLivePath();
-    if (equals(normalize(absolute(source.path)), normalize(absolute(path)))) {
-      throw ArgumentError('Choose a backup file.');
-    }
-    final parent = Directory(dirname(path));
-    final staging = await parent.createTemp('.pos-restore-');
+    _restoreInProgress = true;
     try {
-      final candidate = await source.copy(join(staging.path, 'candidate.db'));
-      final summary = await verifyRecoverySnapshot(candidate);
-      if (summary.pending != 0) {
-        throw StateError('This backup has records that need reconciliation.');
+      await rollbackInterruptedRecovery();
+      final path = await _recoveryLivePath();
+      if (equals(normalize(absolute(source.path)), normalize(absolute(path)))) {
+        throw ArgumentError('Choose a backup file.');
       }
 
-      final preserved = await parent.createTemp('database-before-restore-');
-      const sidecars = ['-wal', '-shm', '-journal'];
-      for (final suffix in ['', ...sidecars]) {
-        final original = File('$path$suffix');
+      final parent = Directory(dirname(path));
+      final staging = await parent.createTemp('.pos-restore-');
+      try {
+        final candidate = await source.copy(join(staging.path, 'candidate.db'));
+        final summary = await verifyRecoverySnapshot(candidate);
+        if (summary.pending != 0) {
+          throw StateError('This backup has records that need reconciliation.');
+        }
+        final stagedDatabase = await _openAppDatabase(
+          candidate.path,
+          await _recoveryKey(),
+        );
+        try {
+          await _checkStartupIntegrity(stagedDatabase);
+          final mode = await stagedDatabase.rawQuery('PRAGMA journal_mode = DELETE');
+          if (mode.single.values.single != 'delete') {
+            throw StateError('The staged database could not be consolidated.');
+          }
+        } finally {
+          await stagedDatabase.close();
+        }
+        final pending = await inspectCurrentRecoverySales();
+        if (pending != null && pending > 0) {
+          throw StateError('Sync the current orders and payments before restoring.');
+        }
+        if (pending == null && !allowUnverifiedCurrent) {
+          throw StateError('Confirm the risk to unverified local sales.');
+        }
+
+        final preserved = await parent.createTemp('database-before-restore-');
+        for (final suffix in _recoveryFiles) {
+          final original = File('$path$suffix');
+          if (await original.exists()) {
+            final copy = await original.copy(join(preserved.path, 'pos_app.db$suffix'));
+            await _flushRecoveryFile(copy);
+          }
+        }
+        await _flushRecoveryFile(candidate);
+
+        // Publish the rollback record before touching any live file.
+        final marker = await File(join(staging.path, 'rollback'))
+            .writeAsString(basename(preserved.path), flush: true);
+        final activeMarker = await marker.rename('$path.restore-rollback');
+        try {
+          for (final suffix in _recoverySidecars) {
+            final original = File('$path$suffix');
+            if (await original.exists()) await original.delete();
+          }
+          await candidate.rename(path);
+          await _verifyActiveDatabase();
+          await activeMarker.delete();
+        } catch (_) {
+          await _closeRecoveryDatabase();
+          await rollbackInterruptedRecovery();
+          rethrow;
+        }
+      } finally {
+        await staging.delete(recursive: true);
+      }
+    } finally {
+      _restoreInProgress = false;
+    }
+  }
+
+  Future<void> _flushRecoveryFile(File file) async {
+    final handle = await file.open(mode: FileMode.append);
+    try {
+      await handle.flush();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /// Replays rollback until all original files are back in place.
+  Future<void> rollbackInterruptedRecovery() async {
+    final path = await _recoveryLivePath();
+    final marker = File('$path.restore-rollback');
+    if (!await marker.exists()) return;
+    final folder = await marker.readAsString();
+    if (basename(folder) != folder || !folder.startsWith('database-before-restore-')) {
+      throw StateError('The database restore record is invalid.');
+    }
+    final preserved = Directory(join(dirname(path), folder));
+    if (!await preserved.exists()) {
+      throw StateError('The original database files are missing.');
+    }
+    final staging = await Directory(dirname(path)).createTemp('.pos-rollback-');
+    try {
+      for (final suffix in _recoveryFiles) {
+        final original = File(join(preserved.path, 'pos_app.db$suffix'));
+        final target = File('$path$suffix');
         if (await original.exists()) {
-          await original.copy(join(preserved.path, 'pos_app.db$suffix'));
+          final copy = await original.copy(join(staging.path, 'pos_app.db$suffix'));
+          await _flushRecoveryFile(copy);
+          await copy.rename(target.path);
+        } else if (await target.exists()) {
+          await target.delete();
         }
       }
-      for (final suffix in sidecars) {
-        final original = File('$path$suffix');
-        if (await original.exists()) await original.delete();
-      }
-      await candidate.rename(path);
+      await marker.delete();
     } finally {
       await staging.delete(recursive: true);
     }
@@ -2711,10 +2863,12 @@ CREATE TABLE orders (
 
   Future<List<Map<String, dynamic>>> searchProducts(
     String query, {
+    String? categoryId,
     int priceGroupId = 0,
   }) async {
     final db = await instance.database;
 
+    final category = categoryId?.trim() ?? '';
     final results = await db.rawQuery(
       '''
       SELECT p.*, c.token_printer_id as cat_token_printer
@@ -2727,13 +2881,22 @@ CREATE TABLE orders (
         SELECT * FROM products p3 WHERE NOT EXISTS (SELECT 1 FROM products p4 WHERE p4.id = p3.id AND (p4.price_group_id = ? OR p4.price_group_id = 0))
       ) p
       LEFT JOIN categories c ON p.category_id = c.id
-      WHERE p.name LIKE ? 
-         OR p.id = ? 
-         OR EXISTS (SELECT 1 FROM bulk_product_units b WHERE b.produnit_prod_id = CAST(p.id AS INTEGER) AND b.produnit_ean_barcode = ?)
+      WHERE (p.name LIKE ?
+         OR p.id = ?
+         OR EXISTS (SELECT 1 FROM bulk_product_units b WHERE b.produnit_prod_id = CAST(p.id AS INTEGER) AND b.produnit_ean_barcode = ?))
+      ${category.isNotEmpty ? 'AND p.category_id = ?' : ''}
       GROUP BY p.id
       ORDER BY p.sort_order ASC
     ''',
-      [priceGroupId, priceGroupId, priceGroupId, '%$query%', query, query],
+      [
+        priceGroupId,
+        priceGroupId,
+        priceGroupId,
+        '%$query%',
+        query,
+        query,
+        if (category.isNotEmpty) category,
+      ],
     );
     log("DB_HELPER: searchProducts('$query', pgId: $priceGroupId) -> found ${results.length} items");
     return results;
@@ -2953,6 +3116,7 @@ CREATE TABLE orders (
     int favId,
     int pgId, {
     String? searchQuery,
+    String? categoryId,
   }) async {
     final db = await instance.database;
     String query = '''
@@ -2968,6 +3132,11 @@ CREATE TABLE orders (
       WHERE fp.favorite_id = ?
     ''';
     List<dynamic> args = [pgId, pgId, pgId, favId];
+    final category = categoryId?.trim() ?? '';
+    if (category.isNotEmpty) {
+      query += ' AND p.category_id = ?';
+      args.add(category);
+    }
 
     if (searchQuery != null && searchQuery.trim().isNotEmpty) {
       query += " AND (p.name LIKE ? OR p.id = ?)";
@@ -3002,7 +3171,9 @@ CREATE TABLE orders (
   // }
 
   // Add to DatabaseHelper
-  Future<List<String>> getProductIdsMissingBulkUnits() async {
+  Future<List<String>> getProductIdsMissingBulkUnits({
+    bool activeOnly = false,
+  }) async {
     final db = await instance.database;
     final result = await db.rawQuery('''
     SELECT DISTINCT p.id 
@@ -3010,6 +3181,7 @@ CREATE TABLE orders (
     WHERE NOT EXISTS (
       SELECT 1 FROM bulk_product_units b 
       WHERE b.produnit_prod_id = CAST(p.id AS INTEGER)
+      ${activeOnly ? 'AND COALESCE(b.produnit_flag, 1) != 0' : ''}
     )
   ''');
     return result.map((r) => r['id'].toString()).toList();

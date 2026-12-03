@@ -31,6 +31,8 @@ class OrdersController extends GetxController {
   final orders = <OrderModel>[].obs;
   final soldOrders = <OrderModel>[].obs;
   final isLoading = false.obs;
+  final isLoadingPaidOrders = false.obs;
+  final _detailRequests = <String, Future<void>>{};
   final loadingOrderDetailsIds = <String>{}.obs;
   final printingOrderIds = <String>{}.obs;
   final detailsFailedIds = <String>{}.obs;
@@ -105,10 +107,11 @@ class OrdersController extends GetxController {
   /// loading / loaded / failed, derived, never guessed from items.isEmpty alone.
   OrderDetailsState detailsState(OrderModel ref) {
     final o = resolveOrder(ref);
+    if (loadingOrderDetailsIds.contains(o.id) ||
+        (_isRealInvNo(o.invNo) && loadingOrderDetailsIds.contains(o.invNo))) {
+      return OrderDetailsState.loading;
+    }
     if (o.items.isNotEmpty) return OrderDetailsState.loaded;
-    final loading = loadingOrderDetailsIds.contains(o.id) ||
-        (o.invNo.isNotEmpty && loadingOrderDetailsIds.contains(o.invNo));
-    if (loading) return OrderDetailsState.loading;
     if (detailsFailedIds.contains(o.id)) return OrderDetailsState.failed;
     return OrderDetailsState.loading; // not started yet, so no flash of the error
   }
@@ -680,6 +683,7 @@ class OrdersController extends GetxController {
 
   Future<void> _fetchSoldOrders() async {
     final revision = ++_soldOrdersRevision;
+    isLoadingPaidOrders.value = true;
     final dateStr = DateFormat('yyyy-MM-dd').format(selectedSoldDate.value);
 
     Future<void> publish(List<OrderModel> remoteOrders) async {
@@ -822,6 +826,8 @@ class OrdersController extends GetxController {
       }
     } catch (e) {
       debugPrint("Error fetching sold orders: $e");
+    } finally {
+      if (revision == _soldOrdersRevision) isLoadingPaidOrders.value = false;
     }
   }
 
@@ -1573,10 +1579,20 @@ class OrdersController extends GetxController {
     await fetchOrders();
   }
 
-  Future<void> fetchOrderDetails(OrderModel order) async {
+  Future<void> fetchOrderDetails(OrderModel order) {
+    final key = _orderKey(order);
+    return _detailRequests.putIfAbsent(
+      key,
+      () => _fetchOrderDetails(order).whenComplete(() {
+        _detailRequests.remove(key);
+      }),
+    );
+  }
+
+  Future<void> _fetchOrderDetails(OrderModel order) async {
+    final loadingKeys = {order.id, if (_isRealInvNo(order.invNo)) order.invNo};
     detailsFailedIds.remove(order.id);
-    loadingOrderDetailsIds.add(order.id);
-    if (order.invNo.isNotEmpty) loadingOrderDetailsIds.add(order.invNo);
+    loadingOrderDetailsIds.addAll(loadingKeys);
 
     try {
       if (order.isUnsynced) {
@@ -1684,8 +1700,7 @@ class OrdersController extends GetxController {
       await _loadOrderDetailsFromLocal(order);
     } finally {
       if (resolveOrder(order).items.isEmpty) detailsFailedIds.add(order.id);
-      loadingOrderDetailsIds.remove(order.id);
-      if (order.invNo.isNotEmpty) loadingOrderDetailsIds.remove(order.invNo);
+      loadingOrderDetailsIds.removeAll(loadingKeys);
     }
   }
   //   } catch (e) {
@@ -2497,17 +2512,23 @@ class OrdersController extends GetxController {
   }
 
   Future<void> handlePrint(OrderModel ref, {bool isBill = false}) async {
-    if (kDebugMode || printingOrderIds.contains(ref.id)) return;
+    if (kDebugMode ||
+        isLoading.value ||
+        (ref.status.value == OrderStatus.paid && isLoadingPaidOrders.value) ||
+        printingOrderIds.contains(ref.id)) {
+      return;
+    }
 
     var order = resolveOrder(ref);
     if (order.items.isEmpty) {
       await fetchOrderDetails(order);
       order = resolveOrder(order);
-      if (order.items.isEmpty) {
-        showSafeSnackbar('error'.tr, 'load_items_error'.tr);
-        return;
-      }
     }
+    if (order.items.isEmpty) {
+      showSafeSnackbar('error'.tr, 'load_items_error'.tr);
+      return;
+    }
+    if (detailsState(order) != OrderDetailsState.loaded) return;
 
     final printKeys = {order.id, if (_isRealInvNo(order.invNo)) order.invNo};
     if (printKeys.any(printingOrderIds.contains)) return;

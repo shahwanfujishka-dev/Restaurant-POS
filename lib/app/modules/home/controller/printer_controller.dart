@@ -4,8 +4,10 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:collection/collection.dart';
+import 'package:device_info_plus/device_info_plus.dart';
 import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:get/get_core/src/get_main.dart';
 import 'package:get/get_instance/src/extension_instance.dart';
@@ -124,7 +126,7 @@ class TokenPrinterAssignment {
   }
 }
 
-class PrinterController extends GetxController {
+class PrinterController extends GetxController with WidgetsBindingObserver {
   // ──────────────────────────────────────────────────────────────────────
   // State
   // ──────────────────────────────────────────────────────────────────────
@@ -155,6 +157,10 @@ class PrinterController extends GetxController {
   var selectedWifiPrinter = Rxn<PrinterModel>();
   var isCheckingConnection = false.obs;
   var isBluetoothPermissionGranted = true.obs;
+  final bluetoothPermissionBlocked = false.obs;
+  final requestingBluetoothPermission = false.obs;
+  bool _refreshBluetoothOnResume = false;
+  static const _bluetoothSettings = MethodChannel('restaurant_pos/bluetooth');
   var tokenPrinterAssignments = <TokenPrinterAssignment>[].obs;
   final receiptPrinter = Rxn<TokenPrinterAssignment>();
   final scanningDevices = false.obs;
@@ -237,24 +243,30 @@ class PrinterController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    WidgetsBinding.instance.addObserver(this);
 
     _getProfile(); // warm up
     _initWifi();
     _loadPaperSetting();
     _loadSavedMappings();
     _loadReceiptPrinter();
-    checkPermissions().then((granted) {
-      if (granted) {
-        scanBluetoothPrinters();
-        scanWifiPrinters();
-        scanWindowsPrinters();
-      }
-    });
+    unawaited(scanBluetoothPrinters());
+    unawaited(scanWifiPrinters());
+    unawaited(scanWindowsPrinters());
   }
 
   @override
   void onClose() {
+    WidgetsBinding.instance.removeObserver(this);
     super.onClose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _refreshBluetoothOnResume) {
+      _refreshBluetoothOnResume = false;
+      unawaited(scanBluetoothPrinters());
+    }
   }
 
   Future<void> _loadPaperSetting() async {
@@ -402,45 +414,44 @@ class PrinterController extends GetxController {
   // ──────────────────────────────────────────────────────────────────────
   Future<bool> checkPermissions() async {
     if (!Platform.isAndroid) return true;
-    final scan = await Permission.bluetoothScan.isGranted;
-    final connect = await Permission.bluetoothConnect.isGranted;
-    isBluetoothPermissionGranted.value = scan && connect;
-    return isBluetoothPermissionGranted.value;
+    final sdk = (await DeviceInfoPlugin().androidInfo).version.sdkInt;
+    final status = sdk >= 31
+        ? await Permission.bluetoothConnect.status
+        : PermissionStatus.granted;
+    bluetoothPermissionBlocked.value =
+        status.isPermanentlyDenied || status.isRestricted;
+    isBluetoothPermissionGranted.value = status.isGranted;
+    if (!status.isGranted) bluetoothPrinters.clear();
+    return status.isGranted;
   }
 
   Future<void> requestBluetoothPermissions() async {
-    if (!Platform.isAndroid) return;
-
-    Map<Permission, PermissionStatus> statuses = await [
-      Permission.bluetoothScan,
-      Permission.bluetoothConnect,
-      Permission.location,
-    ].request();
-
-    bool granted =
-        (statuses[Permission.bluetoothScan]?.isGranted ?? false) &&
-            (statuses[Permission.bluetoothConnect]?.isGranted ?? false);
-
-    isBluetoothPermissionGranted.value = granted;
-
-    if (granted) {
-      scanBluetoothPrinters();
-    } else {
-      if (statuses[Permission.bluetoothScan]?.isPermanentlyDenied ?? false) {
-        Get.defaultDialog(
-          title: "Permissions Required",
-          middleText:
-          "Bluetooth permissions are required to scan for printers. Please enable them in app settings.",
-          confirm: TextButton(
-            onPressed: () => openAppSettings(),
-            child: const Text("Settings"),
-          ),
-          cancel: TextButton(
-            onPressed: () => Get.back(),
-            child: const Text("Cancel"),
-          ),
-        );
+    if (!Platform.isAndroid || requestingBluetoothPermission.value) return;
+    requestingBluetoothPermission.value = true;
+    try {
+      if (await checkPermissions()) {
+        await scanBluetoothPrinters();
+      } else if (bluetoothPermissionBlocked.value) {
+        _refreshBluetoothOnResume = true;
+        if (!await openAppSettings()) _refreshBluetoothOnResume = false;
+      } else {
+        await Permission.bluetoothConnect.request();
+        await scanBluetoothPrinters();
       }
+    } on PlatformException catch (error) {
+      debugPrint('Could not request Bluetooth permission: $error');
+    } finally {
+      requestingBluetoothPermission.value = false;
+    }
+  }
+
+  Future<void> openBluetoothSettings() async {
+    try {
+      _refreshBluetoothOnResume = true;
+      await _bluetoothSettings.invokeMethod<void>('openBluetoothSettings');
+    } on PlatformException catch (error) {
+      _refreshBluetoothOnResume = false;
+      debugPrint('Could not open Bluetooth settings: $error');
     }
   }
 
@@ -1078,7 +1089,7 @@ class PrinterController extends GetxController {
     try {
       await _initWifi();
       await Future.wait([
-        if (isBluetoothPermissionGranted.value) scanBluetoothPrinters(),
+        scanBluetoothPrinters(),
         scanWifiPrinters(),
         scanWindowsPrinters(),
       ]);
@@ -1090,29 +1101,27 @@ class PrinterController extends GetxController {
   Future<void> scanBluetoothPrinters() async {
     if (scanningBluetooth.value) return;
 
-    if (Platform.isAndroid || Platform.isIOS) {
-      if (!await checkPermissions()) {
-        await requestBluetoothPermissions();
-        return;
-      }
-    }
-
     scanningBluetooth.value = true;
     try {
-      if (Platform.isAndroid || Platform.isIOS) {
-        if (await FlutterBluePlus.adapterState.first !=
-            BluetoothAdapterState.on) {
-          showSafeSnackbar("Bluetooth Off", "Please enable Bluetooth");
-          return;
-        }
+      if (!await checkPermissions()) return;
+
+      if (Platform.isAndroid && !await PrintBluetoothThermal.bluetoothEnabled) {
+        bluetoothPrinters.clear();
+        return;
+      }
+
+      if (Platform.isIOS &&
+          await FlutterBluePlus.adapterState.first != BluetoothAdapterState.on) {
+        showSafeSnackbar("Bluetooth Off", "Please enable Bluetooth");
+        return;
       }
 
       // Only bonded devices can be printed to via RFCOMM
       final paired = await _discoverBluetoothPrinters();
       bluetoothPrinters.assignAll(
         paired.map(
-              (d) => PrinterModel(
-            name: d.name,
+          (d) => PrinterModel(
+            name: d.name.trim().isEmpty ? d.macAdress : d.name,
             address: d.macAdress,
             type: "bluetooth",
             isLikelyPrinter: _checkIfPrinter(d.name),

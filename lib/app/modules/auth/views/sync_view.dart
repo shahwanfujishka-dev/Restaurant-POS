@@ -181,13 +181,17 @@ class _WorkspaceRail extends StatelessWidget {
             header: true,
             child: _Label(
               (workspace.isCaptain ? 'sync_captain_rail' : 'sync_station_rail').tr,
-              size: roomy ? 40 : 32,
+              size: roomy ? 40 : 27,
               color: Colors.white,
               bold: true,
             ),
           ),
           const SizedBox(height: 20),
-          _Label(workspace.intro, size: 16, color: const Color(0xFFB8CEC2)),
+          _Label(
+            workspace.intro,
+            size: roomy ? 16 : 14,
+            color: const Color(0xFFB8CEC2),
+          ),
           SizedBox(height: roomy ? 54 : 28),
           _Label('sync_workspace_contents'.tr, size: 13, color: const Color(0xFFB8CEC2)),
           const SizedBox(height: 16),
@@ -326,7 +330,7 @@ class _SetupPane extends StatelessWidget {
                       header: true,
                       child: _Label(
                         workspace.title,
-                        size: wide ? 34 : 27,
+                        size: roomy ? 34 : wide ? 28 : 24,
                         bold: true,
                         align: TextAlign.center,
                       ),
@@ -394,7 +398,7 @@ class _ProgressRing extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = _SetupColors.of(context);
-    final size = roomy ? 210.0 : wide ? 158.0 : 144.0;
+    final size = roomy ? 210.0 : wide ? 140.0 : 132.0;
     final target = progress.clamp(0.0, 1.0);
 
     return Semantics(
@@ -447,7 +451,7 @@ class _ProgressRing extends StatelessWidget {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          _Label(percent, size: roomy ? 52 : 38, bold: true),
+                          _Label(percent, size: roomy ? 52 : 34, bold: true),
                           _Label('sync_progress_label'.tr,
                               size: 12, color: colors.secondaryText),
                         ],

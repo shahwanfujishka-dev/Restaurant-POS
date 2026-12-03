@@ -45,7 +45,7 @@ class DashboardController extends GetxController {
   late final FocusNode searchFocusNode;
   final filteredFoodItems = <FoodItemModel>[].obs;
   final selectedDiet = Rxn<FoodDiet>();
-  final isLoadingProducts = false.obs;
+  final isLoadingProducts = true.obs;
   final searchKeyword = ''.obs;
   final productUnits = <ProductUnit>[].obs;
   final commonAddons = <AddonModel>[].obs;
@@ -58,6 +58,15 @@ class DashboardController extends GetxController {
   RxBool get isSyncing => _syncService.isSyncing;
   bool isDisposed = false;
   int _productRequest = 0;
+  int _catalogGeneration = 0;
+  final _fallbackDetails = <
+    (String, int, int),
+    ({DateTime expiresAt, Map<String, dynamic> data})
+  >{};
+
+  static const _profileProductTaps = bool.fromEnvironment(
+    'POS_PROFILE_PRODUCT_TAPS',
+  );
   final _workers = <Worker>[];
   // Local Snackbar State
   final localErrorTitle = ''.obs;
@@ -100,6 +109,10 @@ class DashboardController extends GetxController {
       ]);
     }
 
+    _workers.add(ever(_syncService.isMasterSyncing, (_) {
+      _catalogGeneration++;
+      _fallbackDetails.clear();
+    }));
     refreshDashboardData();
   }
 
@@ -115,9 +128,21 @@ class DashboardController extends GetxController {
   }
 
   Future<void> refreshDashboardData() async {
+    _catalogGeneration++;
+    _fallbackDetails.clear();
     await fetchVatType();
     await fetchCategories();
     fetchFavorites();
+    if (_profileProductTaps && !isDisposed) {
+      try {
+        final missing = await _dbHelper.getProductIdsMissingBulkUnits(
+          activeOnly: true,
+        );
+        debugPrint('POS_PRODUCT_TAP missing_active_units=${missing.length}');
+      } catch (error) {
+        debugPrint('POS_PRODUCT_TAP catalog check failed: $error');
+      }
+    }
   }
 
   Future<void> refreshDashboard() async {
@@ -311,16 +336,12 @@ class DashboardController extends GetxController {
 
       categories.addAll(posCategories);
 
-      if (selectedCategoryId.isEmpty) {
-        selectedCategoryId.value = '';
-        fetchProducts();
-      }
-
       allCategoriesForPrinters.assignAll(fetchedCategories);
     } catch (e) {
       debugPrint("Error fetching categories: $e");
     } finally {
       isLoadingCategories.value = false;
+      if (selectedCategoryId.isEmpty) fetchProducts();
     }
   }
 
@@ -358,10 +379,12 @@ class DashboardController extends GetxController {
             favoriteId,
             pgId,
             searchQuery: keyword.isNotEmpty ? keyword : null,
+            categoryId: categoryId,
           );
         } else if (keyword.isNotEmpty) {
           localProducts = await _dbHelper.searchProducts(
             keyword,
+            categoryId: categoryId,
             priceGroupId: pgId,
           );
         } else {
@@ -516,6 +539,8 @@ class DashboardController extends GetxController {
       return;
     }
 
+    final timer = _profileProductTaps ? (Stopwatch()..start()) : null;
+    var source = 'local';
     try {
       isLoadingDetails.value = true;
 
@@ -569,45 +594,82 @@ class DashboardController extends GetxController {
         }
       }
 
-      final response = await _apiService.post(
-        ApiEndpoints.getPosProductUnitsAndAddons,
-        data: {
-          "usr_id": int.tryParse(AppState.userId) ?? 0,
-          "prd_id": productId,
-          "price_group_id": pgId,
-        },
+      final key = (AppState.userId, pgId, productId);
+      final now = DateTime.now();
+      _fallbackDetails.removeWhere((_, item) => !now.isBefore(item.expiresAt));
+      final cached = _fallbackDetails[key];
+      final generation = _catalogGeneration;
+      Map<String, dynamic> details;
+      if (cached != null) {
+        source = 'fallback-cache';
+        details = cached.data;
+      } else {
+        source = 'network';
+        final response = await _apiService.post(
+          ApiEndpoints.getPosProductUnitsAndAddons,
+          data: {
+            "usr_id": int.tryParse(key.$1) ?? 0,
+            "prd_id": productId,
+            "price_group_id": pgId,
+          },
+        );
+        if (response.statusCode != 200 ||
+            isDisposed ||
+            generation != _catalogGeneration ||
+            key.$1 != AppState.userId ||
+            pgId != cartController.selectedPriceGroupId.value) {
+          return;
+        }
+        details = Map<String, dynamic>.from(response.data as Map);
+      }
+      final data = (details['data'] as List? ?? [])
+          .where((e) => parseInt(e['produnit_flag'], defaultValue: 1) != 0)
+          .toList();
+      final common = details['commonAddon'] as List? ?? [];
+
+      final List<ProductUnit> resolvedUnits = [];
+      for (var e in data) {
+        final unit = ProductUnit.fromJson(e);
+        resolvedUnits.add(
+          await _applyStockRateOverride(unit, productId, pgId),
+        );
+      }
+      if (isDisposed ||
+          generation != _catalogGeneration ||
+          key.$1 != AppState.userId ||
+          pgId != cartController.selectedPriceGroupId.value) {
+        return;
+      }
+      productUnits.assignAll(resolvedUnits);
+
+      commonAddons.assignAll(
+        common
+            .where((e) => (e['prdaddon_flags'] as num? ?? 1).toInt() != 0)
+            .map((e) => AddonModel.fromJson({
+                ...Map<String, dynamic>.from(e as Map),
+                'commonAddon': true,
+              }))
+            .toList(),
       );
 
-      if (response.statusCode == 200) {
-        final data = (response.data['data'] as List? ?? [])
-            .where((e) => parseInt(e['produnit_flag'], defaultValue: 1) != 0)
-            .toList();
-        final common = response.data['commonAddon'] as List? ?? [];
-
-        final List<ProductUnit> resolvedUnits = [];
-        for (var e in data) {
-          final unit = ProductUnit.fromJson(e);
-          resolvedUnits.add(
-            await _applyStockRateOverride(unit, productId, pgId),
-          );
+      if (cached == null &&
+          resolvedUnits.isNotEmpty &&
+          generation == _catalogGeneration) {
+        if (_fallbackDetails.length >= 64) {
+          _fallbackDetails.remove(_fallbackDetails.keys.first);
         }
-        productUnits.assignAll(resolvedUnits);
-
-        commonAddons.assignAll(
-          common
-              .where((e) => (e['prdaddon_flags'] as num? ?? 1).toInt() != 0)
-              .map((e) {
-                e['commonAddon'] = true;
-                return AddonModel.fromJson(e);
-              })
-              .toList(),
+        _fallbackDetails[key] = (
+          expiresAt: DateTime.now().add(const Duration(minutes: 2)),
+          data: details,
         );
-
-        _showProductDetails(product, existingItem);
       }
+      _showProductDetails(product, existingItem);
     } catch (e) {
       debugPrint("Error fetching product details: $e");
     } finally {
+      if (timer != null) {
+        debugPrint('POS_PRODUCT_TAP source=$source ms=${timer.elapsedMilliseconds}');
+      }
       isLoadingDetails.value = false;
     }
   }

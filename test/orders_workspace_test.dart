@@ -28,6 +28,10 @@ class _Orders extends GetxController implements OrdersController {
   @override
   final isLoading = false.obs;
   @override
+  final isLoadingPaidOrders = false.obs;
+  @override
+  final loadingOrderDetailsIds = <String>{}.obs;
+  @override
   final printingOrderIds = <String>{}.obs;
   @override
   final selectedSoldDate = DateTime(2026, 10, 5).obs;
@@ -197,6 +201,21 @@ void main() {
         await tester.pumpAndSettle();
       }
 
+      if (size.width == 820) {
+        orders._active.addAll([
+          _Orders._order('4', 'BR-400', 0),
+          _Orders._order('5', 'BR-500', 0),
+        ]);
+        await tester.pumpAndSettle();
+        final first = tester.getTopLeft(find.byKey(const ValueKey('1')));
+        final second = tester.getTopLeft(find.byKey(const ValueKey('4')));
+        final third = tester.getTopLeft(find.byKey(const ValueKey('5')));
+        expect(second.dy, first.dy);
+        expect(third.dy, first.dy);
+        expect(second.dx, greaterThan(first.dx));
+        expect(third.dx, greaterThan(second.dx));
+      }
+
       await tester.enterText(find.byType(TextField), 'missing');
       await tester.pumpAndSettle();
       expect(find.text('BR-100'), findsNothing);
@@ -204,8 +223,23 @@ void main() {
       await tester.tap(clear);
       await tester.pumpAndSettle();
 
-      orders.detailState.value = OrderDetailsState.failed;
+      final orderActions = find.byTooltip('Order actions');
+      orders.isLoading.value = true;
+      await tester.pump();
+      expect(orderActions, findsNothing);
+      expect(find.text('PAY'), findsNothing);
+      orders.isLoading.value = false;
+      await tester.pump();
+      expect(orderActions, findsWidgets);
+
+      orders.detailState.value = OrderDetailsState.loading;
       await tester.tap(find.text('BR-100'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byIcon(Icons.edit_outlined), findsNothing);
+      expect(find.text('Bill preview'), findsNothing);
+      expect(find.text('SETTLE ORDER'), findsNothing);
+      orders.detailState.value = OrderDetailsState.failed;
       await tester.pumpAndSettle();
       expect(find.byType(Dialog), size.width > 680 ? findsOneWidget : findsNothing);
       expect(find.text('Order Details'), findsOneWidget);
@@ -261,6 +295,11 @@ void main() {
         await tester.tap(find.text('BR-300'));
         await tester.pumpAndSettle();
         expect(find.byTooltip('Print Receipt'), findsNothing);
+        orders.detailState.value = OrderDetailsState.loading;
+        await tester.pump();
+        expect(find.text('Receipt preview'), findsNothing);
+        orders.detailState.value = OrderDetailsState.loaded;
+        await tester.pumpAndSettle();
         await tester.tap(find.text('Receipt preview'));
         await tester.pumpAndSettle();
         expect(

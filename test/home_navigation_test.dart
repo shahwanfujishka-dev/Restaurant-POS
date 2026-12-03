@@ -9,6 +9,7 @@ import 'package:restaurant_pos/app/data/Device_Roles/device_roles.dart';
 import 'package:restaurant_pos/app/data/models/order_type.dart';
 import 'package:restaurant_pos/app/data/translations/app_translations.dart';
 import 'package:restaurant_pos/app/modules/cart/controller/cart_controller.dart';
+import 'package:restaurant_pos/app/modules/home/controller/dashboard_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/home_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/settings_controller.dart';
 import 'package:restaurant_pos/app/modules/home/home_view.dart';
@@ -18,13 +19,31 @@ import 'package:restaurant_pos/app/theme/theme_controller.dart';
 import 'package:restaurant_pos/app/widgets/navigation_rail.dart';
 
 class _Home extends HomeController {
+  _Home({required this.scrollableDashboard});
+
+  final bool scrollableDashboard;
+
   @override
-  List<Widget> get pages => const [
-    _DashboardContent(),
-    Center(child: Text('Table content')),
-    Center(child: Text('Order content')),
-    Center(child: Text('Printer content')),
-    Center(child: Text('Settings content')),
+  List<Widget> get pages => [
+    if (scrollableDashboard)
+      Column(
+        children: [
+          const SizedBox(key: ValueKey('dashboard-top'), height: 44),
+          Expanded(
+            child: ListView.builder(
+              itemExtent: 64,
+              itemCount: 50,
+              itemBuilder: (_, index) => Text('Product $index'),
+            ),
+          ),
+        ],
+      )
+    else
+      const _DashboardContent(),
+    const Center(child: Text('Table content')),
+    const Center(child: Text('Order content')),
+    const Center(child: Text('Printer content')),
+    const Center(child: Text('Settings content')),
   ];
 }
 
@@ -66,6 +85,31 @@ class _Cart extends GetxController implements CartController {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _Catalog extends GetxController implements DashboardController {
+  @override
+  final searchController = TextEditingController();
+  @override
+  final searchFocusNode = FocusNode();
+  @override
+  final selectedDiet = Rxn<FoodDiet>();
+  @override
+  final selectedFavoriteId = Rxn<int>();
+  @override
+  final isLoadingFavorites = false.obs;
+  @override
+  final favorites = <Never>[].obs;
+
+  @override
+  void onClose() {
+    searchController.dispose();
+    searchFocusNode.dispose();
+    super.onClose();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _Settings extends GetxController implements SettingsController {
   @override
   final operationMode = OperationMode.online.obs;
@@ -101,18 +145,21 @@ void main() {
     required Size size,
     double textScale = 1,
     bool rtl = false,
+    bool scrollableDashboard = false,
+    bool disableAnimations = true,
   }) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = size;
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(Get.reset);
-    final home = _Home();
+    final home = _Home(scrollableDashboard: scrollableDashboard);
     final mode = _OrderMode();
     final settings = _Settings();
     Get.put<HomeController>(home);
     Get.put<OrderTypeController>(mode);
     Get.put<CartController>(_Cart());
+    Get.put<DashboardController>(_Catalog());
     Get.put<SettingsController>(settings);
     Get.put(ThemeController());
     mode.selectedType.value = OrderType.dineIn;
@@ -126,7 +173,7 @@ void main() {
         builder: (context, child) => MediaQuery(
           data: MediaQuery.of(context).copyWith(
             textScaler: TextScaler.linear(textScale),
-            disableAnimations: true,
+            disableAnimations: disableAnimations,
           ),
           child: Directionality(
             textDirection: rtl ? TextDirection.rtl : TextDirection.ltr,
@@ -138,6 +185,33 @@ void main() {
     );
     return (home, mode, settings);
   }
+
+  testWidgets('dashboard toolbar stays fixed during scroll gestures', (
+    tester,
+  ) async {
+    await mountHome(
+      tester,
+      size: const Size(1024, 720),
+      scrollableDashboard: true,
+      disableAnimations: false,
+    );
+    final grid = find.byType(ListView);
+    final toolbar = find.byType(AppBar);
+    final toolbarBounds = tester.getRect(toolbar);
+    final search = find.descendant(of: toolbar, matching: find.byType(TextField));
+    final searchBounds = tester.getRect(search);
+    expect(find.byTooltip('Sync catalog'), findsOneWidget);
+
+    await tester.drag(grid, const Offset(0, -220));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(toolbar), toolbarBounds);
+    expect(tester.getRect(search), searchBounds);
+    expect(tester.getTopLeft(grid).dy, greaterThan(toolbarBounds.bottom));
+
+    await tester.drag(grid, const Offset(0, 160));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(toolbar), toolbarBounds);
+  });
 
   testWidgets('desktop rail collapses and resizing preserves the active page', (tester) async {
     final (home, _, settings) = await mountHome(tester, size: const Size(1440, 900));

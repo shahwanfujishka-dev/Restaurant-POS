@@ -1840,8 +1840,8 @@ class CartController extends GetxController {
     final requiresPrinting = DeviceConfig.requireOrderPrinting;
     final operationMode = DeviceConfig.operationMode;
     try {
-      if (AppState.orderType == OrderType.dineIn &&
-          selectedTableId.value.isEmpty) {
+      final orderTypeId = originalOrderType.value;
+      if (orderTypeId == OrderType.dineIn.id && selectedTableId.value.isEmpty) {
         showSafeSnackbar("Error", "Please select a table and chair first.");
         return null;
       }
@@ -1879,13 +1879,6 @@ class CartController extends GetxController {
           "║ Metadata changed: Table ${originalTableId.value} -> ${selectedTableId.value}, Seats ${originalChairCount.value} -> ${selectedChairCount.value}",
         );
       }
-      if (AppState.orderType.id != originalOrderType.value) {
-        hasAnyChange = true;
-        log(
-          "║ Order type changed: ${originalOrderType.value} -> ${AppState.orderType.id}",
-        );
-      }
-
       log("╔══════════════════════════════════════════");
       log("║ updateOrder() START");
       log("║ isVatDisabled: $isVatDisabled");
@@ -2562,7 +2555,7 @@ class CartController extends GetxController {
         if (AppState.cmpTaxType != 1)
           "sq_sgst_tax": isVatDisabled ? 0 : (totalTax / 2),
         "inv_type": 2,
-        "pos_odr_type": AppState.orderType.id,
+        "pos_odr_type": orderTypeId,
         "address": customerAddress,
         "phone_no": customerMobile,
         "vat_no": customerVat,
@@ -3069,7 +3062,7 @@ class CartController extends GetxController {
         "sales_odr_table_id": resTable["rt_id"],
         "sales_odr_table_name": body["table_name"],
         "sales_odr_no_seats": body["no_seats"],
-        "sales_odr_order_type": AppState.orderType.id,
+        "sales_odr_order_type": body["pos_odr_type"],
         "local_uuid": editingOrderId.value,
         "sales_order_sub": orderSub,
         "is_split": isSplit,

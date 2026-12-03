@@ -5,22 +5,30 @@ import '../../../../../../theme/app_theme.dart';
 import '../../../../../../widgets/navigation_rail.dart';
 import '../../../../controller/dashboard_controller.dart';
 import '../cart_panel.dart';
+import 'category_shimmer.dart';
 import 'food_items_grid.dart';
 
 class MainContent extends GetView<DashboardController> {
-  const MainContent({super.key, this.showOrderContext = true});
+  const MainContent({
+    super.key,
+    this.hideOrderContextWhenCartHasItems = false,
+    this.toolbarLayoutWidth,
+  });
 
-  final bool showOrderContext;
+  final bool hideOrderContextWhenCartHasItems;
+  final double? toolbarLayoutWidth;
 
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     return LayoutBuilder(
       builder: (context, viewport) {
-        final showRail = viewport.maxWidth >= 620 && viewport.maxHeight >= 340;
-        final toolbar = _CatalogToolbar(
-          controller: controller,
-          showOrderContext: showOrderContext,
+        // Keep the same scroll view and search field while the cart resizes.
+        final layoutWidth = toolbarLayoutWidth ?? viewport.maxWidth;
+        final showRail = layoutWidth >= 812 && viewport.maxHeight >= 340;
+        final orderContext = DashboardOrderContext(
+          compact: true,
+          hideWhenCartHasItems: hideOrderContextWhenCartHasItems,
         );
         return Stack(
           fit: StackFit.expand,
@@ -29,7 +37,7 @@ class MainContent extends GetView<DashboardController> {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  toolbar,
+                  orderContext,
                   Expanded(
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -46,7 +54,7 @@ class MainContent extends GetView<DashboardController> {
                 header: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    toolbar,
+                    orderContext,
                     _Categories(controller: controller, vertical: false),
                   ],
                 ),
@@ -56,10 +64,16 @@ class MainContent extends GetView<DashboardController> {
                 return const SizedBox.shrink();
               }
               return const Stack(
-                alignment: Alignment.center,
+                fit: StackFit.expand,
                 children: [
-                  ModalBarrier(dismissible: false, color: Colors.black26),
-                  Center(child: CircularProgressIndicator()),
+                  ModalBarrier(dismissible: false),
+                  Align(
+                    alignment: Alignment.topCenter,
+                    child: LinearProgressIndicator(
+                      minHeight: 2,
+                      backgroundColor: Colors.transparent,
+                    ),
+                  ),
                 ],
               );
             }),
@@ -135,14 +149,15 @@ class MainContent extends GetView<DashboardController> {
   }
 }
 
-class _CatalogToolbar extends StatelessWidget {
-  const _CatalogToolbar({
-    required this.controller,
-    required this.showOrderContext,
-  });
+class CatalogAppBar extends GetView<DashboardController> {
+  const CatalogAppBar({super.key});
 
-  final DashboardController controller;
-  final bool showOrderContext;
+  static const double height = 64;
+
+  static const _diets = [
+    (FoodDiet.veg, 'dashboard_veg', Icons.eco_outlined),
+    (FoodDiet.nonVeg, 'dashboard_non_veg', Icons.restaurant_outlined),
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -152,48 +167,42 @@ class _CatalogToolbar extends StatelessWidget {
       borderRadius: BorderRadius.circular(10),
       borderSide: BorderSide(color: colors.border),
     );
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: colors.card,
-        border: Border(bottom: BorderSide(color: colors.border)),
-      ),
+    return SizedBox(
+      height: height,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 14, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (showOrderContext) const DashboardOrderContext(compact: true),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: LayoutBuilder(
+          builder: (context, viewport) => Row(
+            children: [
+              Expanded(
+                child: ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: controller.searchController,
+                  builder: (context, value, _) => TextField(
                     controller: controller.searchController,
                     focusNode: controller.searchFocusNode,
                     textInputAction: TextInputAction.search,
                     onChanged: controller.updateSearch,
-                    style: TextStyle(color: colors.text),
+                    style: TextStyle(color: colors.text, fontSize: 14),
                     decoration: InputDecoration(
                       hintText: 'search_products'.tr,
                       hintMaxLines: 1,
                       hintStyle: TextStyle(color: colors.subtext),
                       filled: true,
                       fillColor: colors.textField,
-                      contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 10),
                       prefixIcon: Icon(Icons.search, color: accent, size: 20),
-                      suffixIcon: Obx(() {
-                        if (controller.searchKeyword.value.isEmpty) {
-                          return const SizedBox.shrink();
-                        }
-                        return IconButton(
-                          tooltip: 'checkout_clear'.tr,
-                          color: colors.subtext,
-                          icon: const Icon(Icons.close, size: 19),
-                          onPressed: () {
-                            controller.searchController.clear();
-                            controller.updateSearch('');
-                          },
-                        );
-                      }),
+                      prefixIconConstraints: const BoxConstraints(minWidth: 40),
+                      suffixIcon: value.text.isEmpty
+                          ? null
+                          : IconButton(
+                              tooltip: 'checkout_clear'.tr,
+                              icon: const Icon(Icons.close, size: 19),
+                              onPressed: () {
+                                controller.searchController.clear();
+                                controller.updateSearch('');
+                              },
+                            ),
                       border: outline,
                       enabledBorder: outline,
                       focusedBorder: outline.copyWith(
@@ -202,49 +211,65 @@ class _CatalogToolbar extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                _FavoritesFilter(controller),
-                IconButton(
-                  tooltip: 'dashboard_sync_catalog'.tr,
-                  color: accent,
-                  icon: const Icon(Icons.sync_rounded),
-                  onPressed: controller.refreshDashboard,
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Obx(() {
-              final active = controller.selectedDiet.value;
-              return Wrap(
-                spacing: 6,
-                children: [
-                  for (final (diet, label, icon) in [
-                    (FoodDiet.veg, 'dashboard_veg', Icons.eco_outlined),
-                    (
-                      FoodDiet.nonVeg,
-                      'dashboard_non_veg',
-                      Icons.restaurant_outlined,
+              ),
+              const SizedBox(width: 8),
+              Obx(() {
+                final active = controller.selectedDiet.value;
+                if (viewport.maxWidth >= 600 &&
+                    MediaQuery.textScalerOf(context).scale(14) <= 18) {
+                  return Wrap(
+                    spacing: 6,
+                    children: [
+                      for (final (diet, label, icon) in _diets)
+                        FilterChip(
+                          avatar: Icon(icon, size: 16),
+                          label: Text(label.tr),
+                          selected: active == diet,
+                          selectedColor: accent.withValues(alpha: .14),
+                          checkmarkColor: accent,
+                          onSelected: (selected) => controller.selectedDiet
+                              .value = selected ? diet : null,
+                        ),
+                    ],
+                  );
+                }
+
+                return PopupMenuButton<({FoodDiet? diet})>(
+                  tooltip: _diets.map((option) => option.$2.tr).join(' / '),
+                  position: PopupMenuPosition.under,
+                  color: colors.card,
+                  icon: Icon(
+                    _diets.firstWhereOrNull((option) => option.$1 == active)
+                            ?.$3 ??
+                        Icons.tune_rounded,
+                    color: active == null ? colors.subtext : accent,
+                  ),
+                  onSelected: (value) =>
+                      controller.selectedDiet.value = value.diet,
+                  itemBuilder: (context) => [
+                    CheckedPopupMenuItem(
+                      value: (diet: null),
+                      checked: active == null,
+                      child: Text('all'.tr),
                     ),
-                  ])
-                    FilterChip(
-                      avatar: Icon(
-                        icon,
-                        size: 16,
-                        color: active == diet ? accent : colors.subtext,
+                    for (final (diet, label, _) in _diets)
+                      CheckedPopupMenuItem(
+                        value: (diet: diet),
+                        checked: active == diet,
+                        child: Text(label.tr),
                       ),
-                      label: Text(label.tr),
-                      selected: active == diet,
-                      selectedColor: accent.withValues(alpha: .14),
-                      labelStyle: TextStyle(
-                        color: active == diet ? accent : colors.text,
-                      ),
-                      onSelected: (selected) => controller.selectedDiet.value =
-                          selected ? diet : null,
-                    ),
-                ],
-              );
-            }),
-          ],
+                  ],
+                );
+              }),
+              _FavoritesFilter(controller),
+              IconButton(
+                tooltip: 'dashboard_sync_catalog'.tr,
+                color: accent,
+                icon: const Icon(Icons.sync_rounded),
+                onPressed: controller.refreshDashboard,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -272,7 +297,13 @@ class _FavoritesFilter extends StatelessWidget {
           ),
         );
       }
-      if (favorites.isEmpty && selected == null) return const SizedBox.shrink();
+      if (favorites.isEmpty && selected == null) {
+        return IconButton(
+          tooltip: 'dashboard_favorites'.tr,
+          onPressed: null,
+          icon: const Icon(Icons.favorite_border),
+        );
+      }
       final activeName = favorites
           .firstWhereOrNull((favorite) => favorite.id == selected)
           ?.name;
@@ -281,6 +312,7 @@ class _FavoritesFilter extends StatelessWidget {
             ? 'dashboard_favorites'.tr
             : '${'dashboard_favorites'.tr} · $activeName',
         color: colors.card,
+        position: PopupMenuPosition.under,
         initialValue: (id: selected),
         onSelected: (value) => controller.setFavorite(value.id),
         icon: Icon(
@@ -325,18 +357,25 @@ class _Categories extends StatelessWidget {
       final loadingMore = controller.isMoreLoadingCategories.value;
       final loading = controller.isLoadingCategories.value;
 
+      if (categories.isEmpty && loading) {
+        return SizedBox(
+          width: vertical ? 156 : double.infinity,
+          height: vertical ? null : height,
+          child: CategoryShimmer(
+            direction: vertical ? Axis.vertical : Axis.horizontal,
+          ),
+        );
+      }
       if (categories.isEmpty) {
         return SizedBox(
           width: vertical ? 156 : double.infinity,
           height: vertical ? null : height,
           child: Center(
-            child: loading
-                ? const CircularProgressIndicator(strokeWidth: 2)
-                : Text(
-                    'no_categories'.tr,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: colors.subtext),
-                  ),
+            child: Text(
+              'no_categories'.tr,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: colors.subtext),
+            ),
           ),
         );
       }
@@ -373,40 +412,60 @@ class _Categories extends StatelessWidget {
             }
             final category = categories[index];
             final active = category.id == selected;
-            return Semantics(
-              selected: active,
-              child: Material(
-                color: active ? accent.withValues(alpha: .14) : colors.card,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(9),
-                  side: BorderSide(
-                    color: active
-                        ? accent.withValues(alpha: .45)
-                        : colors.border,
+            return Builder(
+              builder: (chipContext) => Semantics(
+                selected: active,
+                child: Material(
+                  color: active ? accent.withValues(alpha: .14) : colors.card,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9),
+                    side: BorderSide(
+                      color: active
+                          ? accent.withValues(alpha: .45)
+                          : colors.border,
+                    ),
                   ),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  onTap: () => controller.selectCategory(category.id),
-                  child: Container(
-                    constraints: const BoxConstraints(
-                      minHeight: 44,
-                      maxWidth: 220,
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    alignment: vertical
-                        ? AlignmentDirectional.centerStart
-                        : Alignment.center,
-                    child: Text(
-                      category.name.tr,
-                      maxLines: vertical ? null : 1,
-                      overflow: vertical ? null : TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: active ? accent : colors.text,
-                        fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () {
+                      if (!vertical) {
+                        final strip = Scrollable.of(chipContext).position;
+                        final chip = chipContext.findRenderObject()!;
+                        strip.ensureVisible(
+                          chip,
+                          alignment: .5,
+                          duration: MediaQuery.disableAnimationsOf(chipContext)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 200),
+                          curve: Curves.easeOutCubic,
+                        );
+                      }
+                      controller.selectCategory(category.id);
+                    },
+                    child: Container(
+                      constraints: const BoxConstraints(
+                        minHeight: 44,
+                        maxWidth: 220,
+                      ),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Align(
+                        widthFactor: vertical ? null : 1,
+                        alignment: vertical
+                            ? AlignmentDirectional.centerStart
+                            : Alignment.center,
+                        child: Text(
+                          category.name.tr,
+                          maxLines: vertical ? null : 1,
+                          overflow: vertical ? null : TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: active ? accent : colors.text,
+                            fontSize: vertical ? null : 13,
+                            fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                          ),
+                        ),
                       ),
                     ),
                   ),

@@ -9,9 +9,10 @@ import '../../../../../cart/views/widgets/quantity_dialog.dart';
 import '../../../../controller/dashboard_controller.dart';
 
 class CartItemList extends StatelessWidget {
-  const CartItemList({super.key, required this.controller});
+  const CartItemList({super.key, required this.controller, this.dense = false});
 
   final CartController controller;
+  final bool dense;
 
   @override
   Widget build(BuildContext context) {
@@ -21,13 +22,14 @@ class CartItemList extends StatelessWidget {
           .toList();
       return ListView.separated(
         primary: false,
-        padding: const EdgeInsets.all(12),
+        padding: EdgeInsets.all(dense ? 6 : 12),
         itemCount: items.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 8),
+        separatorBuilder: (_, _) => SizedBox(height: dense ? 4 : 8),
         itemBuilder: (context, index) => _CartLine(
           key: ObjectKey(items[index]),
           item: items[index],
           controller: controller,
+          dense: dense,
         ),
       );
     });
@@ -35,10 +37,16 @@ class CartItemList extends StatelessWidget {
 }
 
 class _CartLine extends StatelessWidget {
-  const _CartLine({super.key, required this.item, required this.controller});
+  const _CartLine({
+    super.key,
+    required this.item,
+    required this.controller,
+    required this.dense,
+  });
 
   final CartItem item;
   final CartController controller;
+  final bool dense;
 
   @override
   Widget build(BuildContext context) {
@@ -52,6 +60,14 @@ class _CartLine extends StatelessWidget {
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 180);
+
+    final compactIconStyle = dense
+        ? IconButton.styleFrom(
+            minimumSize: const Size(32, 28),
+            padding: EdgeInsets.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          )
+        : null;
 
     return Dismissible(
       key: ObjectKey(item),
@@ -102,15 +118,18 @@ class _CartLine extends StatelessWidget {
                                   existingItem: item,
                                 ),
                       child: Padding(
-                        padding: const EdgeInsetsDirectional.fromSTEB(
-                          10,
-                          10,
+                        padding: EdgeInsetsDirectional.fromSTEB(
+                          8,
+                          dense ? 3 : 10,
                           0,
-                          6,
+                          dense ? 0 : 6,
                         ),
                         child: Row(
                           children: [
-                            _LineImage(url: item.product.image),
+                            _LineImage(
+                              url: item.product.image,
+                              size: dense ? 32 : 52,
+                            ),
                             const SizedBox(width: 8),
                             Expanded(
                               child: Column(
@@ -118,17 +137,24 @@ class _CartLine extends StatelessWidget {
                                 children: [
                                   Text(
                                     item.product.name,
+                                    maxLines: dense ? 1 : null,
+                                    overflow: dense ? TextOverflow.ellipsis : null,
                                     style: TextStyle(
                                       color: colors.text,
+                                      fontSize: dense ? 14 : 15,
+                                      height: dense ? 1.1 : null,
                                       fontWeight: FontWeight.w700,
                                     ),
                                   ),
                                   if (detail.isNotEmpty)
                                     Text(
                                       detail,
+                                      maxLines: dense ? 1 : null,
+                                      overflow: dense ? TextOverflow.ellipsis : null,
                                       style: TextStyle(
                                         color: colors.subtext,
-                                        fontSize: 12,
+                                        fontSize: dense ? 12 : 13,
+                                        height: dense ? 1.1 : null,
                                       ),
                                     ),
                                 ],
@@ -140,7 +166,8 @@ class _CartLine extends StatelessWidget {
                     ),
                   ),
                   IconButton(
-                    tooltip: 'dashboard_remove_item'.tr,
+                    style: compactIconStyle,
+                  tooltip: 'dashboard_remove_item'.tr,
                     color: scheme.error,
                     onPressed: processing
                         ? null
@@ -150,7 +177,9 @@ class _CartLine extends StatelessWidget {
                 ],
               ),
               Padding(
-                padding: const EdgeInsetsDirectional.fromSTEB(5, 0, 12, 4),
+                padding: EdgeInsetsDirectional.fromSTEB(
+                  5, 0, 12, dense ? 0 : 4,
+                ),
                 child: Wrap(
                   alignment: WrapAlignment.spaceBetween,
                   crossAxisAlignment: WrapCrossAlignment.center,
@@ -160,6 +189,7 @@ class _CartLine extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         IconButton(
+                          style: compactIconStyle,
                           tooltip: 'dashboard_decrease'.tr,
                           onPressed: processing
                               ? null
@@ -169,6 +199,9 @@ class _CartLine extends StatelessWidget {
                         TextButton(
                           style: TextButton.styleFrom(
                             foregroundColor: colors.text,
+                            minimumSize: dense ? const Size(32, 28) : null,
+                            padding: dense ? EdgeInsets.zero : null,
+                            tapTargetSize: dense ? MaterialTapTargetSize.shrinkWrap : null,
                           ),
                           onPressed: processing
                               ? null
@@ -179,6 +212,7 @@ class _CartLine extends StatelessWidget {
                           ),
                         ),
                         IconButton(
+                          style: compactIconStyle,
                           tooltip: 'dashboard_increase'.tr,
                           color: accent,
                           onPressed: processing
@@ -210,9 +244,10 @@ class _CartLine extends StatelessWidget {
 }
 
 class _LineImage extends StatelessWidget {
-  const _LineImage({required this.url});
+  const _LineImage({required this.url, required this.size});
 
   final String url;
+  final double size;
 
   @override
   Widget build(BuildContext context) {
@@ -224,16 +259,15 @@ class _LineImage extends StatelessWidget {
     return ClipRRect(
       borderRadius: BorderRadius.circular(7),
       child: SizedBox.square(
-        dimension: 40,
+        dimension: size,
         child: url.isEmpty
             ? placeholder
             : CachedNetworkImage(
                 imageUrl: url,
                 fit: BoxFit.cover,
                 memCacheWidth: 120,
-                fadeInDuration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : const Duration(milliseconds: 150),
+                fadeInDuration: Duration.zero,
+                fadeOutDuration: Duration.zero,
                 placeholder: (_, _) => placeholder,
                 errorWidget: (_, _, _) => placeholder,
               ),

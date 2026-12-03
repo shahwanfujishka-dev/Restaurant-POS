@@ -1,4 +1,5 @@
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
@@ -16,153 +17,141 @@ class SettingsView extends GetView<SettingsController> {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     final isCaptain = AppState.isCaptain;
+    final isMobile = ScreenType.isMobile();
     return Scaffold(
       backgroundColor: colors.bg,
-      appBar: ScreenType.isMobile()
+      appBar: isMobile
           ? AppBar(
               title: Text('settings'.tr),
-              backgroundColor: colors.isDark ? Colors.black : Colors.white,
+              backgroundColor: colors.bg,
+              foregroundColor: colors.text,
             )
           : null,
-      body: Padding(
-        padding: const EdgeInsets.all(8.0),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-          children: [
-            Text(
-              'operation_mode'.tr,
-              style: AppTypography.cardTitle.copyWith(
-                fontWeight: FontWeight.bold,
-                color: colors.text,
-              ),
-            ),
-            SizedBox(height: 12.h),
-            _buildOperationModeCard(context),
-            Obx(() {
-              if (!controller.isLocalMode) {
-                return const SizedBox.shrink();
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(height: 24.h),
-                  Text(
-                    (isCaptain ? 'main_cashier_connection' : 'local_hub').tr,
-                    style: AppTypography.cardTitle.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: colors.text,
-                    ),
-                  ),
-                  SizedBox(height: 12.h),
-                  _buildLocalHubCard(context),
-                ],
-              );
-            }),
-            Obx(() {
-              if (!controller.isLocalMode) {
-                return const SizedBox.shrink();
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(height: 24.h),
-                  Text(
-                    'order_visibility'.tr,
-                    style: AppTypography.cardTitle.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: colors.text,
-                    ),
-                  ),
-                  SizedBox(height: 12.h),
-                  _buildOrderVisibilityCard(context),
-                ],
-              );
-            }),
-            if (!isCaptain)
+      body: SafeArea(
+        top: !isMobile,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+            children: [
+              _section(context, 'operation_mode'.tr, _buildOperationModeCard(context)),
               Obx(() {
                 if (!controller.isLocalMode) return const SizedBox.shrink();
                 return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SizedBox(height: 24.h),
-                    Text(
-                      'token_reset'.tr,
-                      style: AppTypography.cardTitle.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: colors.text,
-                      ),
+                    _section(
+                      context,
+                      (isCaptain ? 'main_cashier_connection' : 'local_hub').tr,
+                      _buildLocalHubCard(context),
                     ),
-                    SizedBox(height: 12.h),
-                    _buildOpeningTimeCard(context),
+                    _section(context, 'order_visibility'.tr, _buildOrderVisibilityCard(context)),
+                    if (!isCaptain)
+                      _section(context, 'token_reset'.tr, _buildOpeningTimeCard(context)),
                   ],
                 );
               }),
-            if (!isCaptain)
-              Obx(() {
-                if (controller.isLocalMode && controller.isClient ||
-                    controller.isOnlineMode) {
-                  return const SizedBox.shrink();
-                }
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(height: 24.h),
-                    Text(
-                      'sync_preferences'.tr,
-                      style: AppTypography.cardTitle.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: colors.text,
-                      ),
-                    ),
-                    SizedBox(height: 12.h),
+              if (!isCaptain)
+                Obx(() {
+                  if (controller.isLocalMode && controller.isClient ||
+                      controller.isOnlineMode) {
+                    return const SizedBox.shrink();
+                  }
+                  return _section(
+                    context,
+                    'sync_preferences'.tr,
                     _buildSyncPreferencesCard(context),
+                  );
+                }),
+              if (!isCaptain)
+                _section(context, 'Backup and recovery', _buildBackupCard(context)),
+              _section(
+                context,
+                'about_app'.tr,
+                _settingsCard(
+                  context,
+                  [
+                    _buildInfoTile(context, Icons.info_outline, 'version'.tr, '1.0.5'),
+                    Divider(height: 1, color: colors.border),
+                    _buildInfoTile(
+                      context,
+                      Icons.storefront_outlined,
+                      'branch'.tr,
+                      AppState.branchDisName.toUpperCase(),
+                    ),
                   ],
-                );
-              }),
-            SizedBox(height: 24.h),
-            Text(
-              'about_app'.tr,
-              style: AppTypography.cardTitle.copyWith(
-                fontWeight: FontWeight.bold,
-                color: colors.text,
+                ),
               ),
-            ),
-            SizedBox(height: 12.h),
-            _buildInfoTile(context, Icons.info_outline, 'version'.tr, "1.0.1"),
-            _buildInfoTile(
-              context,
-              Icons.business_outlined,
-              'branch'.tr,
-              AppState.branchDisName.toUpperCase(),
-            ),
-            if (!isCaptain)
-              Obx(() => ListTile(
-                leading: const Icon(Icons.fact_check_outlined),
-                title: const Text('Check latest order backup'),
-                onTap: controller.isCheckingOrderBackup.value
-                    ? null
-                    : controller.checkOrderBackup,
-              )),
-            if (!isCaptain)
-              ListTile(
-                leading: const Icon(Icons.restore),
-                title: const Text('Restore from backup'),
-                onTap: () => _requestDatabaseRecovery(context),
-              ),
-            SizedBox(height: 24.h),
-            Text(
-              'account'.tr,
-              style: AppTypography.cardTitle.copyWith(
-                fontWeight: FontWeight.bold,
-                color: colors.text,
-              ),
-            ),
-            SizedBox(height: 12.h),
-            _buildAccountCard(context),
-          ],
+              _section(context, 'account'.tr, _buildAccountCard(context)),
+            ],
+          ),
         ),
       ),
     );
+  }
+
+  Widget _section(BuildContext context, String title, Widget content) {
+    final colors = AppColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            title,
+            style: AppTypography.cardTitle.copyWith(
+              color: colors.text,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 10),
+          content,
+        ],
+      ),
+    );
+  }
+
+  Widget _settingsCard(BuildContext context, List<Widget> children) {
+    final colors = AppColors.of(context);
+    return Material(
+      color: colors.card,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: colors.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(children: children),
+    );
+  }
+
+  Widget _buildBackupCard(BuildContext context) {
+    final colors = AppColors.of(context);
+    return _settingsCard(context, [
+      Obx(() {
+        final checking = controller.isCheckingOrderBackup.value;
+        return ListTile(
+          leading: checking
+              ? const SizedBox.square(
+                  dimension: 24,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(Icons.verified_outlined, color: colors.subtext),
+          title: const Text('Check latest order backup'),
+          subtitle: Text(checking ? 'Checking backup…' : 'View the latest saved order archive'),
+          trailing: checking ? null : const Icon(Icons.chevron_right),
+          onTap: checking ? null : controller.checkOrderBackup,
+        );
+      }),
+      if (!kDebugMode) ...[
+        Divider(height: 1, color: colors.border),
+        ListTile(
+          leading: Icon(Icons.settings_backup_restore, color: colors.subtext),
+          title: const Text('Restore from backup'),
+          subtitle: const Text('Choose a backup after restarting the app'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _requestDatabaseRecovery(context),
+        ),
+      ],
+    ]);
   }
 
   Future<void> _requestDatabaseRecovery(BuildContext context) async {
@@ -917,45 +906,24 @@ class SettingsView extends GetView<SettingsController> {
     String value,
   ) {
     final colors = AppColors.of(context);
-    return Container(
-      margin: EdgeInsets.only(bottom: 8.h),
-      decoration: BoxDecoration(
-        color: colors.card,
-        borderRadius: BorderRadius.circular(12.r),
-      ),
-      child: ListTile(
-        leading: Icon(icon, color: colors.subtext),
-        title: Text(title, style: TextStyle(color: colors.text)),
-        trailing: Text(
-          value,
-          style: TextStyle(fontWeight: FontWeight.bold, color: colors.subtext),
-        ),
-      ),
+    return ListTile(
+      leading: Icon(icon, color: colors.subtext),
+      title: Text(title, style: TextStyle(color: colors.text)),
+      subtitle: Text(value, style: TextStyle(color: colors.subtext)),
     );
   }
 
-  Widget _buildAccountCard(BuildContext context) {
-    final colors = AppColors.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.card,
-        borderRadius: BorderRadius.circular(12.r),
+  Widget _buildAccountCard(BuildContext context) => _settingsCard(context, [
+    _logoutTile('logout', Icons.logout, AppState.logout),
+    if (!AppState.isCaptain && AppState.branchToken.isNotEmpty) ...[
+      Divider(height: 1, color: AppColors.of(context).border),
+      _logoutTile(
+        'branch_logout',
+        Icons.storefront_outlined,
+        AppState.logoutBranch,
       ),
-      child: Column(
-        children: [
-          _logoutTile('logout', Icons.logout, AppState.logout),
-          if (!AppState.isCaptain && AppState.branchToken.isNotEmpty)...[
-            SizedBox(height: AppTypography.smallText,),
-            _logoutTile(
-              'branch_logout',
-              Icons.storefront_outlined,
-              AppState.logoutBranch,
-            ),
-          ],
-        ],
-      ),
-    );
-  }
+    ],
+  ]);
 
   Widget _logoutTile(
     String label,

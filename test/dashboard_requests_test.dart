@@ -7,17 +7,19 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' hide Response;
 import 'package:get_storage/get_storage.dart';
+import 'package:restaurant_pos/app/data/services/api_endpoints.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/database_helper.dart';
 import 'package:restaurant_pos/app/data/services/sync_service.dart';
 import 'package:restaurant_pos/app/modules/cart/controller/cart_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/dashboard_controller.dart';
+import 'package:restaurant_pos/app/modules/home/views/dashoard/models/dashboard_models.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('an older product response cannot replace the current search', () async {
+  setUpAll(() async {
     final directory = await Directory.systemTemp.createTemp('pos_dashboard_');
     const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
     final messenger =
@@ -37,7 +39,11 @@ void main() {
       await db.close();
       await directory.delete(recursive: true);
     });
+  });
 
+  tearDown(Get.reset);
+
+  test('an older product response cannot replace the current search', () async {
     final api = _PendingProductApi();
     Get.put<ApiService>(api);
     Get.put<CartController>(_CartWithoutCaptainLoad());
@@ -77,6 +83,76 @@ void main() {
     expect(dashboard.filteredFoodItems.single.name, 'Pasta');
     expect(dashboard.isLoadingProducts.value, isFalse);
   });
+
+  test('missing synced details reuse the server response per price group', () async {
+    final api = _ProductDetailsApi();
+    Get.put<ApiService>(api);
+    final cart = Get.put<CartController>(_CartWithoutCaptainLoad());
+    cart.selectedTableId.value = '1';
+    Get.put<SyncService>(_SyncWithoutPolling());
+    final dashboard = DashboardController();
+    final product = FoodItemModel(
+      id: '321',
+      name: 'Rice',
+      categoryId: '',
+      price: 10,
+      prd_tax: 0,
+      image: '',
+      unitDisplay: 'Each',
+    );
+
+    Future<void> tapProduct() async {
+      final finished = Completer<void>();
+      final worker = ever(dashboard.isLoadingDetails, (bool loading) {
+        if (!loading && !finished.isCompleted) finished.complete();
+      });
+      try {
+        dashboard.onProductTapped(product);
+        await finished.future.timeout(const Duration(seconds: 5));
+      } finally {
+        worker.dispose();
+      }
+    }
+
+    await tapProduct();
+    await tapProduct();
+    expect(api.requests, 1);
+    expect(cart.totalItemsCount, 2);
+
+    cart.selectedPriceGroupId.value++;
+    await tapProduct();
+    expect(api.requests, 2);
+    expect(cart.totalItemsCount, 3);
+  });
+}
+
+class _ProductDetailsApi extends ApiService {
+  int requests = 0;
+
+  @override
+  Future<Response> post(
+    String path, {
+    dynamic data,
+    Options? options,
+    CancelToken? cancelToken,
+  }) async {
+    expect(path, ApiEndpoints.getPosProductUnitsAndAddons);
+    requests++;
+    return Response(
+      requestOptions: RequestOptions(),
+      statusCode: 200,
+      data: {
+        'data': [
+          {
+            'unit_id': 1,
+            'unit_name': 'Each',
+            'sale_rate': 10,
+            'unit_base_qty': 1,
+          },
+        ],
+      },
+    );
+  }
 }
 
 class _PendingProductApi extends ApiService {

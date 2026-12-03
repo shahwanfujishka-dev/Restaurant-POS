@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
+import 'package:restaurant_pos/app/theme/app_typography.dart';
 
 import '../../../../../data/models/order_type.dart';
 import '../../../../../data/utils/AppState.dart';
@@ -12,11 +13,18 @@ import 'cart/cart_items_list.dart';
 import 'cart/cart_summary.dart';
 
 class CartPanel extends GetView<CartController> {
-  const CartPanel({super.key, this.leading, this.onChooseTable, this.summary});
+  const CartPanel({
+    super.key,
+    this.leading,
+    this.onChooseTable,
+    this.summary,
+    this.showEmptyState = true,
+  });
 
   final Widget? leading;
   final VoidCallback? onChooseTable;
   final Widget? summary;
+  final bool showEmptyState;
 
   @override
   Widget build(BuildContext context) {
@@ -26,6 +34,7 @@ class CartPanel extends GetView<CartController> {
       color: colors.card,
       child: LayoutBuilder(
         builder: (context, viewport) {
+          final dense = summary == null && viewport.maxHeight < 700;
           final duration = MediaQuery.disableAnimationsOf(context)
               ? Duration.zero
               : const Duration(milliseconds: 160);
@@ -33,7 +42,7 @@ class CartPanel extends GetView<CartController> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 10, 10),
+                padding: EdgeInsets.symmetric(horizontal: AppTypography.smallText),
                 child: Obx(() {
                   final count = controller.totalItemsCount;
                   return Row(
@@ -50,11 +59,16 @@ class CartPanel extends GetView<CartController> {
                           header: true,
                           child: Text(
                             'my_cart'.tr,
-                            style: TextStyle(
+                            style: AppTypography.deskCardSubtitle.copyWith(
                               color: colors.text,
-                              fontSize: 19,
                               fontWeight: FontWeight.w700,
                             ),
+
+                            // TextStyle(
+                            //   color: colors.text,
+                            //   fontSize: AppTypography.sizeText,
+                            //   fontWeight: FontWeight.w700,
+                            // ),
                           ),
                         ),
                       ),
@@ -67,6 +81,12 @@ class CartPanel extends GetView<CartController> {
                           backgroundColor: accent.withValues(alpha: .10),
                           side: BorderSide.none,
                         ),
+                      IconButton(
+                        tooltip: 'order_details'.tr,
+                        color: accent,
+                        onPressed: () => _showOrderDetails(context),
+                        icon: const Icon(Icons.tune_rounded, size: 20),
+                      ),
                       if (count > 0)
                         IconButton(
                           tooltip: 'clear_cart'.tr,
@@ -80,43 +100,75 @@ class CartPanel extends GetView<CartController> {
                   );
                 }),
               ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: DashboardOrderContext(onChooseTable: onChooseTable),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-                child: _CaptainPicker(controller),
-              ),
               Divider(height: 1, color: colors.border),
               Expanded(
                 child: Obx(() {
                   final hasItems = controller.totalItemsCount > 0;
+                  final items = hasItems
+                      ? CartItemList(
+                          key: const ValueKey('items'),
+                          controller: controller,
+                          dense: dense,
+                        )
+                      : const SizedBox.shrink();
+                  // The docked panel already slides as items enter or leave.
+                  if (!showEmptyState) return items;
+
                   return AnimatedSwitcher(
                     duration: duration,
                     child: hasItems
-                        ? CartItemList(
-                            key: const ValueKey('items'),
-                            controller: controller,
-                          )
+                        ? items
                         : const _EmptyOrder(key: ValueKey('empty')),
                   );
                 }),
               ),
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: viewport.maxHeight * .50,
-                ),
-                child: SingleChildScrollView(
-                  primary: false,
-                  child: summary ?? CartSummary(controller: controller),
-                ),
-              ),
+              if (summary case final customSummary?)
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: viewport.maxHeight * .50),
+                  child: SingleChildScrollView(primary: false, child: customSummary),
+                )
+              else
+                CartSummary(controller: controller, dense: dense),
             ],
           );
         },
       ),
     );
+  }
+
+  Future<void> _showOrderDetails(BuildContext context) async {
+    final chooseTable = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('order_details'.tr),
+        scrollable: true,
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DashboardOrderContext(
+                onChooseTable: () => Navigator.of(dialogContext).pop(true),
+              ),
+              _CaptainPicker(controller),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(MaterialLocalizations.of(dialogContext).closeButtonLabel),
+          ),
+        ],
+      ),
+    );
+    if (chooseTable != true || !context.mounted) return;
+    final callback = onChooseTable;
+    if (callback != null) {
+      callback();
+    } else {
+      Get.find<HomeController>().changeIndex(1);
+    }
   }
 
   Future<void> _clearCart(BuildContext context) async {
@@ -150,10 +202,12 @@ class DashboardOrderContext extends StatelessWidget {
     super.key,
     this.compact = false,
     this.onChooseTable,
+    this.hideWhenCartHasItems = false,
   });
 
   final bool compact;
   final VoidCallback? onChooseTable;
+  final bool hideWhenCartHasItems;
 
   @override
   Widget build(BuildContext context) {
@@ -165,11 +219,15 @@ class DashboardOrderContext extends StatelessWidget {
     return Obx(() {
       final type = order.selectedType.value ?? AppState.orderType;
       final editing = cart.isEditing;
-      final processing = cart.isProcessing.value;
       final dineIn = type == OrderType.dineIn;
+      if (!dineIn && !editing && compact) return const SizedBox.shrink();
+      if (hideWhenCartHasItems && cart.totalItemsCount > 0) {
+        return const SizedBox.shrink();
+      }
+
+      final processing = cart.isProcessing.value;
       final tableId = cart.selectedTableId.value;
       final hasTable = tableId.isNotEmpty && tableId != '0';
-      if (!dineIn && !editing && compact) return const SizedBox.shrink();
 
       final area = cart.selectedAreaName.value.trim();
       final table = cart.selectedTableName.value.trim();

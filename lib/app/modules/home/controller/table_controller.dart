@@ -388,17 +388,7 @@ class TablesController extends GetxController with WidgetsBindingObserver {
     return occupied;
   }
 
-  List<TableModel> get visibleTables {
-    final cartController = Get.find<CartController>();
-    final originalTableId = cartController.isEditing
-        ? cartController.originalTableId.value
-        : '';
-    return (selectedArea.value?.tables ?? <TableModel>[])
-        .where((table) =>
-            table.availableSeatCount > 0 ||
-            table.id.toString() == originalTableId)
-        .toList();
-  }
+  List<TableModel> get visibleTables => selectedArea.value?.tables ?? [];
 
   void selectTable(TableModel table) {
     final cartController = Get.find<CartController>();

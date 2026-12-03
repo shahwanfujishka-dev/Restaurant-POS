@@ -18,10 +18,6 @@ class FoodItemCard extends StatelessWidget {
     final colors = AppColors.of(context);
     final accent = posNavigationAccent(context);
     final radius = BorderRadius.circular(12);
-    final duration = MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 150);
-
     final placeholder = ColoredBox(
       color: colors.textField,
       child: Center(
@@ -51,8 +47,8 @@ class FoodItemCard extends StatelessWidget {
                       imageUrl: item.image,
                       fit: BoxFit.cover,
                       memCacheWidth: 480,
-                      fadeInDuration: duration,
-                      fadeOutDuration: duration,
+                      fadeInDuration: Duration.zero,
+                      fadeOutDuration: Duration.zero,
                       placeholder: (_, _) => placeholder,
                       errorWidget: (_, _, _) => placeholder,
                     ),

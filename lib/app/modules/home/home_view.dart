@@ -15,6 +15,7 @@ import '../cart/controller/cart_controller.dart';
 import '../order_type/controller/order_type_controller.dart';
 import 'controller/home_controller.dart';
 import 'controller/settings_controller.dart';
+import 'views/dashoard/widgets/dashboard_widgets/main_content.dart';
 
 class HomeView extends StatefulWidget {
   const HomeView({super.key});
@@ -27,7 +28,6 @@ class _HomeViewState extends State<HomeView> {
   final controller = Get.find<HomeController>();
   bool _railCollapsed = false;
   bool? _mobileOrientation;
-
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -85,8 +85,12 @@ class _HomeViewState extends State<HomeView> {
         final canExpandRail = viewport.maxWidth >= 1120;
         final expandedRail = canExpandRail && !_railCollapsed;
         final textScaler = MediaQuery.textScalerOf(context);
-        final titleSize = compact ? 20.0 : 24.0;
-        final toolbarHeight = math.max(64.0, textScaler.scale(titleSize) + 24);
+        final tablet = !compact && viewport.maxWidth < 1120;
+        final titleSize = compact || tablet ? 20.0 : 24.0;
+        final toolbarHeight = math.max(
+          tablet ? 56.0 : 64.0,
+          textScaler.scale(titleSize) + 24,
+        );
         final statusHeight = math.max(52.0, textScaler.scale(13) + 22);
         final showStatusLabel =
             viewport.maxWidth >= 950 && textScaler.scale(14) <= 19;
@@ -108,124 +112,136 @@ class _HomeViewState extends State<HomeView> {
             orElse: () => PosDestination.dashboard,
           );
           final title = activeDestination.label;
+          final showCatalog = activeDestination == PosDestination.dashboard;
+          final isEditing = Get.find<CartController>().isEditing;
           final mode = _OrderModeControl(
             type: currentType,
             available: AppState.availableOrderTypes,
-            onSelected: (type) =>
-                orderTypeController.selectOrderType(type, navigate: false),
+            onSelected: isEditing
+                ? null
+                : (type) =>
+                    orderTypeController.selectOrderType(type, navigate: false),
+          );
+
+          final appBar = AppBar(
+            toolbarHeight: toolbarHeight,
+            backgroundColor: colors.card,
+            foregroundColor: colors.text,
+            surfaceTintColor: Colors.transparent,
+            elevation: 0,
+            scrolledUnderElevation: 0,
+            centerTitle: false,
+            titleSpacing: compact ? 4 : 22,
+            title: Row(
+              children: [
+                Flexible(
+                  child: Semantics(
+                    header: true,
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        color: colors.text,
+                        fontSize: titleSize,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+                if (!compact) ...[
+                  const SizedBox(width: 14),
+                  Flexible(
+                    child: _OperationStatus(showLabel: showStatusLabel),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              if (compact && activeDestination == PosDestination.dashboard)
+                const Padding(
+                  padding: EdgeInsetsDirectional.only(end: 8),
+                  child: _CartAction(),
+                ),
+              if (!compact) ...[
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(end: 8),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 172),
+                      child: mode,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: (colors.isDark ? 'light_mode' : 'dark_mode').tr,
+                  icon: Icon(
+                    colors.isDark
+                        ? Icons.light_mode_outlined
+                        : Icons.dark_mode_outlined,
+                  ),
+                  onPressed: ThemeController.to.toggleTheme,
+                ),
+                if (AppState.cmpTaxType == 1)
+                  IconButton(
+                    tooltip: Get.locale?.languageCode == 'ar'
+                        ? 'English'
+                        : 'العربية',
+                    onPressed: _toggleLanguage,
+                    icon: const Icon(Icons.translate_rounded),
+                  ),
+                const SizedBox(width: 10),
+              ],
+            ],
+            bottom: PreferredSize(
+              preferredSize: Size.fromHeight(
+                (compact ? statusHeight : 0) +
+                    (showCatalog ? CatalogAppBar.height : 0) + 1,
+              ),
+              child: Column(
+                children: [
+                  if (compact)
+                    SizedBox(
+                      height: statusHeight,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Row(
+                          children: [
+                            const Expanded(
+                              child: Align(
+                                alignment: AlignmentDirectional.centerStart,
+                                child: _OperationStatus(showLabel: true),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Flexible(
+                              child: Align(
+                                alignment: AlignmentDirectional.centerEnd,
+                                child: mode,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  if (showCatalog) const CatalogAppBar(),
+                  Divider(height: 1, color: colors.border),
+                ],
+              ),
+            ),
           );
 
           final scaffold = Scaffold(
             backgroundColor: colors.bg,
-            appBar: AppBar(
-              toolbarHeight: toolbarHeight,
-              backgroundColor: colors.card,
-              foregroundColor: colors.text,
-              surfaceTintColor: Colors.transparent,
-              elevation: 0,
-              scrolledUnderElevation: 0,
-              centerTitle: false,
-              titleSpacing: compact ? 4 : 22,
-              title: Row(
-                children: [
-                  Flexible(
-                    child: Semantics(
-                      header: true,
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                          color: colors.text,
-                          fontSize: titleSize,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (!compact) ...[
-                    const SizedBox(width: 14),
-                    Flexible(
-                      child: _OperationStatus(showLabel: showStatusLabel),
-                    ),
-                  ],
-                ],
-              ),
-              actions: [
-                if (compact && activeDestination == PosDestination.dashboard)
-                  const Padding(
-                    padding: EdgeInsetsDirectional.only(end: 8),
-                    child: _CartAction(),
-                  ),
-                if (!compact) ...[
-                  Padding(
-                    padding: const EdgeInsetsDirectional.only(end: 8),
-                    child: Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 172),
-                        child: mode,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: (colors.isDark ? 'light_mode' : 'dark_mode').tr,
-                    icon: Icon(
-                      colors.isDark
-                          ? Icons.light_mode_outlined
-                          : Icons.dark_mode_outlined,
-                    ),
-                    onPressed: ThemeController.to.toggleTheme,
-                  ),
-                  if (AppState.cmpTaxType == 1)
-                    IconButton(
-                      tooltip: Get.locale?.languageCode == 'ar'
-                          ? 'English'
-                          : 'العربية',
-                      onPressed: _toggleLanguage,
-                      icon: const Icon(Icons.translate_rounded),
-                    ),
-                  const SizedBox(width: 10),
-                ],
-              ],
-              bottom: PreferredSize(
-                preferredSize: Size.fromHeight(compact ? statusHeight + 1 : 1),
-                child: Column(
-                  children: [
-                    if (compact)
-                      SizedBox(
-                        height: statusHeight,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: Row(
-                            children: [
-                              const Expanded(
-                                child: Align(
-                                  alignment: AlignmentDirectional.centerStart,
-                                  child: _OperationStatus(showLabel: true),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Flexible(
-                                child: Align(
-                                  alignment: AlignmentDirectional.centerEnd,
-                                  child: mode,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    Divider(height: 1, color: colors.border),
-                  ],
-                ),
-              ),
-            ),
+            appBar: appBar,
             drawer: compact
                 ? AppDrawer(
                     userName: username,
                     onLogout: controller.logout,
                     onSettings: () => Get.toNamed(Routes.SETTINGS),
-                    onChangeOrderType: () => Get.toNamed(Routes.ORDER_TYPE),
+                    onChangeOrderType: isEditing
+                        ? null
+                        : () => Get.toNamed(Routes.ORDER_TYPE),
                     onToggleLanguage: _toggleLanguage,
                     isArabic: Get.locale?.languageCode == 'ar',
                   )
@@ -357,12 +373,12 @@ class _OrderModeControl extends StatelessWidget {
 
   final OrderType type;
   final List<OrderType> available;
-  final ValueChanged<OrderType> onSelected;
+  final ValueChanged<OrderType>? onSelected;
 
   @override
   Widget build(BuildContext context) {
     final accent = posNavigationAccent(context);
-    final canChange = available.length > 1;
+    final canChange = onSelected != null && available.length > 1;
     final pill = _ToolbarPill(
       label: type.displayName,
       icon: _orderIcon(type),
@@ -376,7 +392,7 @@ class _OrderModeControl extends StatelessWidget {
       initialValue: type,
       position: PopupMenuPosition.under,
       onSelected: (value) {
-        if (value != type) onSelected(value);
+        if (value != type) onSelected?.call(value);
       },
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       itemBuilder: (context) => [

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
@@ -438,6 +439,7 @@ void main() {
   for (final (viewport, themeMode) in [
     (const Size(1920, 1080), ThemeMode.light),
     (const Size(1920, 1080), ThemeMode.dark),
+    (const Size(960, 600), ThemeMode.light),
     (const Size(760, 1024), ThemeMode.light),
     (const Size(390, 844), ThemeMode.light),
     (const Size(390, 844), ThemeMode.dark),
@@ -453,6 +455,10 @@ void main() {
           theme: AppTheme.lightTheme,
           darkTheme: AppTheme.darkTheme,
           themeMode: themeMode,
+          builder: (context, child) {
+            ScreenUtil.init(context, designSize: viewport);
+            return child!;
+          },
           home: const SizedBox.shrink(),
           getPages: [
             GetPage(
@@ -512,6 +518,78 @@ void main() {
         expect(find.text('checkout_payment_method').hitTestable(), findsOneWidget);
       } else {
         expect(find.text('bill_summary').hitTestable(), findsOneWidget);
+        final tile = find.descendant(
+          of: find.byType(ExpansionTile),
+          matching: find.byType(ListTile),
+        );
+        final controller = Get.find<CashierController>();
+        if (viewport.width >= 900) {
+          for (final (label, editingController) in [
+            ('discount', controller.discountController),
+            ('round_off', controller.roundOffController),
+          ]) {
+            final labelFinder = find.text(label).hitTestable();
+            expect(labelFinder, findsOneWidget);
+            expect(tester.widget<Text>(labelFinder).style?.fontSize, greaterThanOrEqualTo(14));
+            final field = find.byWidgetPredicate(
+              (widget) => widget is TextField && widget.controller == editingController,
+            ).hitTestable();
+            expect(field, findsOneWidget);
+            expect(tester.widget<TextField>(field).style?.fontSize, greaterThanOrEqualTo(16));
+          }
+          final roundOffSign = find.byTooltip('checkout_make_negative');
+          expect(roundOffSign.hitTestable(), findsOneWidget);
+          await tester.tap(roundOffSign);
+          await tester.pumpAndSettle();
+          expect(controller.roundOffIsNegative.value, isTrue);
+        }
+        final customerField = find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.controller == controller.customerNameController,
+        );
+
+        expect(customerField, findsNothing);
+        await tester.tap(find.widgetWithText(OutlinedButton, 'customer_info'));
+        await tester.pumpAndSettle();
+        expect(find.byType(Dialog), findsOneWidget);
+        expect(customerField, findsOneWidget);
+
+        await tester.enterText(customerField, 'Tablet customer');
+        final closeDialog = find.descendant(
+          of: find.byType(Dialog),
+          matching: find.byType(FilledButton),
+        );
+        await tester.ensureVisible(closeDialog);
+        await tester.tap(closeDialog);
+        await tester.pumpAndSettle();
+        expect(find.byType(Dialog), findsNothing);
+        expect(customerField, findsNothing);
+        expect(controller.customerNameController.text, 'Tablet customer');
+
+        final cashField = find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.controller == controller.amountController,
+        );
+
+        expect(cashField, findsNothing);
+        await tester.ensureVisible(tile);
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(cashField, findsOneWidget);
+
+        await tester.enterText(cashField, '120.00');
+        await tester.ensureVisible(tile);
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(cashField, findsNothing);
+
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(cashField, findsOneWidget);
+        expect(controller.amountController.text, '120.00');
       }
       expect(tester.takeException(), isNull);
     });
