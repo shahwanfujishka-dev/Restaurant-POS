@@ -248,11 +248,45 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     _getProfile(); // warm up
     _initWifi();
     _loadPaperSetting();
-    _loadSavedMappings();
-    _loadReceiptPrinter();
+    unawaited(_initializeSavedPrinters());
     unawaited(scanBluetoothPrinters());
     unawaited(scanWifiPrinters());
-    unawaited(scanWindowsPrinters());
+  }
+
+  Future<void> _initializeSavedPrinters() async {
+    try {
+      await Future.wait([
+        _loadSavedMappings(),
+        _loadReceiptPrinter(),
+        scanWindowsPrinters(),
+      ]);
+      if (!Platform.isMacOS && !Platform.isWindows && !Platform.isLinux) {
+        return;
+      }
+
+      final assignments = [
+        ...tokenPrinterAssignments,
+        ?receiptPrinter.value,
+      ];
+      final checked = <(String, String)>{};
+      for (final assignment in assignments) {
+        if (isClosed) return;
+        final address = assignment.printerAddress.value;
+        final savedType = assignment.printerType.value;
+        final type = savedType.isEmpty ? 'bluetooth' : savedType;
+        if (address.isEmpty || !checked.add((type, address))) continue;
+        await checkPrinterConnection(
+          PrinterModel(
+            name: assignment.printerName.value,
+            address: address,
+            type: type,
+          ),
+          forOrder: true,
+        );
+      }
+    } catch (error) {
+      debugPrint('Could not initialize saved printers: $error');
+    }
   }
 
   @override
@@ -415,14 +449,19 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   Future<bool> checkPermissions() async {
     if (!Platform.isAndroid) return true;
     final sdk = (await DeviceInfoPlugin().androidInfo).version.sdkInt;
-    final status = sdk >= 31
-        ? await Permission.bluetoothConnect.status
-        : PermissionStatus.granted;
-    bluetoothPermissionBlocked.value =
-        status.isPermanentlyDenied || status.isRestricted;
-    isBluetoothPermissionGranted.value = status.isGranted;
-    if (!status.isGranted) bluetoothPrinters.clear();
-    return status.isGranted;
+    final statuses = sdk >= 31
+        ? [
+            await Permission.bluetoothConnect.status,
+            await Permission.bluetoothScan.status,
+          ]
+        : [PermissionStatus.granted];
+    final granted = statuses.every((status) => status.isGranted);
+    bluetoothPermissionBlocked.value = statuses.any(
+      (status) => status.isPermanentlyDenied || status.isRestricted,
+    );
+    isBluetoothPermissionGranted.value = granted;
+    if (!granted) bluetoothPrinters.clear();
+    return granted;
   }
 
   Future<void> requestBluetoothPermissions() async {
@@ -435,7 +474,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         _refreshBluetoothOnResume = true;
         if (!await openAppSettings()) _refreshBluetoothOnResume = false;
       } else {
-        await Permission.bluetoothConnect.request();
+        await [Permission.bluetoothConnect, Permission.bluetoothScan].request();
         await scanBluetoothPrinters();
       }
     } on PlatformException catch (error) {
@@ -525,6 +564,10 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     address = _resolveBluetoothAddress(address);
     final name = _nameForAddress(address);
     try {
+      if (!await checkPermissions()) {
+        _btError = "Allow Nearby devices access in Printers to connect.";
+        return false;
+      }
       final connected = await PrintBluetoothThermal.connectionStatus;
       if (connected &&
           _btConnectedAddress == _bluetoothAddressKey(address) &&
@@ -1528,7 +1571,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         ],
         tag: 'TEST',
       );
-      printerConnections[(printer.type, printer.address)] = result.ok;
       return result;
     } finally {
       printingTest.value = false;
@@ -1546,6 +1588,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
       if (type == 'wifi') {
         final res = await _sendWifi(address, bytes);
+        printerConnections[(type, address)] = res.ok;
         if (res.ok) {
           debugPrint("✅ [PRINT SUCCESS] [$tag] WiFi print successful");
         } else {
@@ -1559,13 +1602,17 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           printerName: address,
           data: Uint8List.fromList(bytes),
         );
+        printerConnections[(type, address)] = true;
         debugPrint("✅ [PRINT SUCCESS] [$tag] Windows print successful");
         return (ok: true, error: '');
       }
 
       // Bluetooth (default)
-      return await _btSend(address, bytes);
+      final result = await _btSend(address, bytes);
+      printerConnections[(type, address)] = result.ok;
+      return result;
     } catch (e, s) {
+      printerConnections[(type, address)] = false;
       debugPrint("❌ [PRINT EXCEPTION] [$tag] send error: $e\n$s");
       return (ok: false, error: "$e");
     }
