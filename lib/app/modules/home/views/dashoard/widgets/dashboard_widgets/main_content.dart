@@ -155,8 +155,8 @@ class CatalogAppBar extends GetView<DashboardController> {
   static const double height = 64;
 
   static const _diets = [
-    (FoodDiet.veg, 'dashboard_veg', Icons.eco_outlined),
-    (FoodDiet.nonVeg, 'dashboard_non_veg', Icons.restaurant_outlined),
+    (FoodDiet.veg, 'dashboard_veg'),
+    (FoodDiet.nonVeg, 'dashboard_non_veg'),
   ];
 
   @override
@@ -220,9 +220,9 @@ class CatalogAppBar extends GetView<DashboardController> {
                   return Wrap(
                     spacing: 6,
                     children: [
-                      for (final (diet, label, icon) in _diets)
+                      for (final (diet, label) in _diets)
                         FilterChip(
-                          avatar: Icon(icon, size: 16),
+                          // avatar: Icon(icon, size: 16),
                           label: Text(label.tr),
                           selected: active == diet,
                           selectedColor: accent.withValues(alpha: .14),
@@ -238,12 +238,12 @@ class CatalogAppBar extends GetView<DashboardController> {
                   tooltip: _diets.map((option) => option.$2.tr).join(' / '),
                   position: PopupMenuPosition.under,
                   color: colors.card,
-                  icon: Icon(
-                    _diets.firstWhereOrNull((option) => option.$1 == active)
-                            ?.$3 ??
-                        Icons.tune_rounded,
-                    color: active == null ? colors.subtext : accent,
-                  ),
+                  // icon: Icon(
+                  //   _diets.firstWhereOrNull((option) => option.$1 == active)
+                  //           ?.$3 ??
+                  //       Icons.tune_rounded,
+                  //   color: active == null ? colors.subtext : accent,
+                  // ),
                   onSelected: (value) =>
                       controller.selectedDiet.value = value.diet,
                   itemBuilder: (context) => [
@@ -252,7 +252,7 @@ class CatalogAppBar extends GetView<DashboardController> {
                       checked: active == null,
                       child: Text('all'.tr),
                     ),
-                    for (final (diet, label, _) in _diets)
+                    for (final (diet, label) in _diets)
                       CheckedPopupMenuItem(
                         value: (diet: diet),
                         checked: active == diet,

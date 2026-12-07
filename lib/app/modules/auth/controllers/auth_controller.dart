@@ -14,6 +14,7 @@ import '../../../../helper/snackbar_helper.dart';
 import '../../../data/services/api_endpoints.dart';
 import '../../../data/services/api_services.dart';
 import '../../../data/utils/AppState.dart';
+import '../../../routes/app_pages.dart';
 
 class AuthController extends GetxController {
   final isPasswordVisible = false.obs;
@@ -30,6 +31,7 @@ class AuthController extends GetxController {
   final branchVat = ''.obs;
   final branchPhNo = ''.obs;
   final isVerified = false.obs;
+  final isEditingBranchCode = false.obs;
   final isLoading = false.obs;
 
   final TextEditingController usernameController = TextEditingController();
@@ -100,11 +102,19 @@ class AuthController extends GetxController {
 
   String getBranchInfo() {
     if (companyCode.value.isEmpty) return "No branch selected";
-    return "${companyCode.value} - ${storage.read('branch_name')}";
+    return "${companyCode.value} - ${branchName.value}";
   }
 
   void togglePasswordVisibility() {
     isPasswordVisible.value = !isPasswordVisible.value;
+  }
+
+  Future<void> scanBranch() async {
+    if (isLoading.value) return;
+    final config = await Get.toNamed<dynamic>(Routes.QrScann);
+    if (config is Map<String, dynamic> && !isClosed) {
+      await updateBranchConfig(config);
+    }
   }
 
   Future<void> processQrValue(String rawValue) async {
@@ -149,16 +159,20 @@ class AuthController extends GetxController {
     }
   }
 
-  String AppstateServerUrl = AppState.serverUrl;
-
   Future<void> updateBranchConfig(Map<String, dynamic> config) async {
     final String url = (config['server_url'] ?? config['servel_url'] ?? '')
         .toString()
         .trim();
     final String code = (config['company_code'] ?? '').toString().trim();
-    final String bId = config['branch_id']?.toString() ?? '';
+    final String bId = config['branch_id']?.toString().trim() ?? '';
+    final branchNumber = int.tryParse(bId);
+    final server = Uri.tryParse(url);
 
-    if (url.isEmpty || code.isEmpty || bId.isEmpty) {
+    if (server == null ||
+        (server.scheme != 'http' && server.scheme != 'https') ||
+        server.host.isEmpty ||
+        code.isEmpty ||
+        branchNumber == null) {
       showSafeSnackbar("Error", "Invalid Branch Configuration");
       return;
     }
@@ -172,9 +186,6 @@ class AuthController extends GetxController {
 
     isLoading.value = true;
 
-    // Snapshot current values so we can roll back if verification fails
-    final String? previousUrl = storage.read('base_url');
-    final String previousAppStateUrl = AppState.serverUrl;
     bool verified = false;
 
     try {
@@ -218,16 +229,10 @@ class AuthController extends GetxController {
         deviceToken = windowsInfo.deviceId;
       }
 
-      // Temporarily point the API at the new URL (needed for the verification call).
-      // Rolled back in `finally` if verification fails.
-      await storage.write('base_url', url);
-      AppstateServerUrl =
-          url; // remove this line if AppState.serverUrl is just a getter over storage
-
-      final response = await _apiService.post(
-        ApiEndpoints.branchToken,
+      final response = await _apiService.verifyBranch(
+        url,
         data: {
-          "branch_id": int.parse(bId),
+          "branch_id": branchNumber,
           "company_code": code,
           "device_details": jsonEncode([deviceData]),
           "device_token": deviceToken,
@@ -259,6 +264,7 @@ class AuthController extends GetxController {
           final String bName = branchData['branch_name'] ?? '';
           final String bDisName = branchData['branch_display_name'] ?? '';
           final String bAddress = branchData['branch_address'] ?? '';
+          final String? bPhoto = branchData['photo']?.toString().trim();
           final String bMob = branchData['branch_mob'] ?? '';
           final String bPh = branchData['branch_phone'] ?? '';
           final String bTin = branchData['branch_tin'] ?? '';
@@ -272,6 +278,7 @@ class AuthController extends GetxController {
           await storage.write('branch_name', bName);
           await storage.write('branch_display_name', bDisName);
           await storage.write('branch_address', bAddress);
+          await storage.write('branch_photo', bPhoto);
           await storage.write('branch_mob', bMob);
           await storage.write('branch_phone', bPh);
           await storage.write('branch_tin', bTin);
@@ -290,6 +297,7 @@ class AuthController extends GetxController {
 
           verified = true;
           isVerified.value = true;
+          isEditingBranchCode.value = false;
           showSafeSnackbar("✓ Verified", "Branch verified: $code");
           qrCodeController.clear();
         }
@@ -302,18 +310,6 @@ class AuthController extends GetxController {
       debugPrint("❌ Verification Error: $e");
       showSafeSnackbar("Error", "Verification failed");
     } finally {
-      if (!verified) {
-        // Roll back so a bad/failed config never overwrites the working server URL
-        if (previousUrl == null) {
-          await storage.remove('base_url');
-        } else {
-          await storage.write('base_url', previousUrl);
-        }
-        AppstateServerUrl =
-            previousAppStateUrl; // remove if it's a getter over storage
-        qrCodeController
-            .clear(); // stops a failed value from being re-triggered
-      }
       isLoading.value = false;
     }
   }
@@ -383,7 +379,38 @@ class AuthController extends GetxController {
           if (profile is! Map<String, dynamic>) {
             throw StateError('Login response is missing the user profile');
           }
-          await AppState.updateSession(profile: profile);
+          try {
+            await AppState.updateSession(profile: profile);
+          } on PendingSalesSignInError catch (pending) {
+            final discard = await Get.dialog<bool>(
+              AlertDialog(
+                title: const Text('Unsynced sales on this device'),
+                content: Text(
+                  '${pending.message}\n\n'
+                  'Discarding deletes these orders and payments from the '
+                  'active database without syncing them.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Get.back(result: false),
+                    child: const Text('Keep sales'),
+                  ),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.red,
+                    ),
+                    onPressed: () => Get.back(result: true),
+                    child: const Text('Discard sales and sign in'),
+                  ),
+                ],
+              ),
+            );
+            if (discard != true || isClosed) return;
+            await AppState.updateSession(
+              profile: profile,
+              confirmedDiscardCount: pending.count,
+            );
+          }
           passwordController.clear();
           debugPrint("Branch Disp: ${AppState.branchDisName}");
           Get.offAllNamed('/sync');

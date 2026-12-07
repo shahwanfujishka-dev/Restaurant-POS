@@ -132,7 +132,7 @@ class DashboardController extends GetxController {
     _fallbackDetails.clear();
     await fetchVatType();
     await fetchCategories();
-    fetchFavorites();
+    await fetchFavorites();
     if (_profileProductTaps && !isDisposed) {
       try {
         final missing = await _dbHelper.getProductIdsMissingBulkUnits(
@@ -179,11 +179,7 @@ class DashboardController extends GetxController {
       isLoadingFavorites.value = true;
 
       final localFavs = await _dbHelper.getFavorites();
-      if (localFavs.isNotEmpty) {
-        favorites.assignAll(
-          localFavs.map((f) => FavoriteModel.fromJson(f)).toList(),
-        );
-      }
+      favorites.assignAll(localFavs.map(FavoriteModel.fromJson));
 
       if (DeviceConfig.operationMode != OperationMode.local ||
           DeviceConfig.role == DeviceRole.server) {
@@ -341,7 +337,7 @@ class DashboardController extends GetxController {
       debugPrint("Error fetching categories: $e");
     } finally {
       isLoadingCategories.value = false;
-      if (selectedCategoryId.isEmpty) fetchProducts();
+      await fetchProducts();
     }
   }
 

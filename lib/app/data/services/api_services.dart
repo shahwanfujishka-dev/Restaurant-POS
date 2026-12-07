@@ -8,6 +8,7 @@ import 'api_endpoints.dart';
 
 class ApiService extends GetxService {
   static const _sessionVersionKey = 'posSessionVersion';
+  static const _branchVerificationUrlKey = 'branchVerificationUrl';
   late Dio _dio;
   final storage = GetStorage();
 
@@ -46,8 +47,12 @@ class ApiService extends GetxService {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
-          options.baseUrl = baseUrl;
-          options.headers['mobileapptoken'] = AppState.token;
+          final currentUrl = baseUrl;
+          final verificationUrl =
+              options.extra[_branchVerificationUrlKey] as String?;
+          options.baseUrl = verificationUrl ?? currentUrl;
+          options.headers['mobileapptoken'] =
+              options.baseUrl == currentUrl ? AppState.token : '';
           if (AppState.isChangingUser) {
             return handler.reject(_sessionChanged(options));
           }
@@ -119,6 +124,22 @@ class ApiService extends GetxService {
     CancelToken? cancelToken,
   }) {
     return _dio.post(path, data: data, options: options, cancelToken: cancelToken);
+  }
+
+  Future<Response> verifyBranch(
+    String serverUrl, {
+    required Map<String, dynamic> data,
+  }) {
+    return post(
+      ApiEndpoints.branchToken,
+      data: data,
+      options: Options(
+        extra: {
+          _branchVerificationUrlKey:
+              serverUrl.endsWith('/') ? serverUrl : '$serverUrl/',
+        },
+      ),
+    );
   }
 
   Future<Response> postForMasterSync(

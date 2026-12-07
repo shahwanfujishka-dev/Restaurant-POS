@@ -47,13 +47,11 @@ class _QrScannerViewState extends State<QrScannerView>
       }
 
       final parsed = jsonDecode(decodedString);
-      if (parsed['branch_id'] != null &&
+      if (parsed is Map<String, dynamic> &&
+          parsed['branch_id'] != null &&
           parsed['company_code'] != null &&
-          parsed['servel_url'] != null) {
+          (parsed['server_url'] ?? parsed['servel_url']) != null) {
         isScanned = true;
-        debugPrint("✅ Valid QR");
-        debugPrint("✅ $parsed['branch_id']");
-        debugPrint("✅ $rawValue");
         Get.back(result: parsed);
       }
     } catch (e) {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'package:collection/collection.dart';
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -232,16 +233,10 @@ class OrdersController extends GetxController {
   Future<void> _fetchActiveOrders() async {
     final revision = ++_activeOrdersRevision;
     try {
-      final bool isLocalHost =
-          DeviceConfig.operationMode == OperationMode.local &&
-              DeviceConfig.role == DeviceRole.server;
-
-      final bool readLocalAll =
-          isLocalHost || DeviceConfig.operationMode == OperationMode.online ||
-              DeviceConfig.operationMode == OperationMode.local;
-      final ordersData = readLocalAll
-          ? await _dbHelper.getActiveLocalOrders()
-          : await _dbHelper.getUnsyncedOrders();
+      final isHubClient = DeviceConfig.isLocal && DeviceConfig.isClient;
+      final ordersData = isHubClient
+          ? await _dbHelper.getOrdersPendingHubSync()
+          : await _dbHelper.getActiveLocalOrders();
 
       final List<OrderModel> finalOrders = ordersData
           .map((json) => _mapJsonToOrderModel(json))
@@ -289,6 +284,8 @@ class OrdersController extends GetxController {
                       processing['sales_branch_inv'],
                     ]),
                     tableName: _resolveName(processing, orderType, table.name),
+                    captainName: _captainName(processing),
+                    captainId: _captainId(processing),
                     customerName:
                     (processing['sq_cust_name'] ??
                         processing['customer_name'] ??
@@ -453,11 +450,8 @@ class OrdersController extends GetxController {
                     processingOrder?.chairNumber ??
                     0)
                     .toInt(),
-                captainName:
-                (json['usr_name'] ??
-                    json['captain_name'] ??
-                    json['ledger_name'])
-                    ?.toString(),
+                captainName: _captainName(json) ?? processingOrder?.captainName,
+                captainId: _captainId(json) ?? processingOrder?.captainId,
                 sales_odr_pos_status: posStatus,
                 items: [],
                 status: status,
@@ -577,7 +571,12 @@ class OrdersController extends GetxController {
           localOrder.totalCgst = serverOrder.totalCgst;
           localOrder.totalSgst = serverOrder.totalSgst;
           localOrder.status.value = serverOrder.status.value;
+          finalOrders[existingIndex] = localOrder.copyWith(
+            captainName: serverOrder.captainName,
+            captainId: serverOrder.captainId,
+          );
 
+          if (DeviceConfig.isLocal) return;
           _dbHelper.updateOrderStatusByUuid(
             localOrder.id,
             localOrder.status.value.name,
@@ -598,8 +597,14 @@ class OrdersController extends GetxController {
         reconcileOrder(fOrder);
       }
 
-      for (var pOrder in allProcessingOrders) {
-        reconcileOrder(pOrder);
+      if (!isHubClient) {
+        for (final order in allProcessingOrders) {
+          if (DeviceConfig.isLocal &&
+              finalOrders.any((local) => _sameOrder(local, order))) {
+            continue;
+          }
+          reconcileOrder(order);
+        }
       }
 
       finalOrders.sort((a, b) => b.createdAt.compareTo(a.createdAt));
@@ -620,6 +625,112 @@ class OrdersController extends GetxController {
     } catch (e) {
       debugPrint("Error fetching active orders: $e");
     }
+  }
+
+  Future<int> cacheActiveOrdersForHost({
+    required CancelToken cancelToken,
+    required void Function(int checked, int total) onProgress,
+  }) async {
+    final response = await _apiService.post(
+      ApiEndpoints.listOrders,
+      data: {'usr_id': int.tryParse(AppState.userId) ?? 0},
+      cancelToken: cancelToken,
+    );
+    if (cancelToken.isCancelled) return 0;
+    final body = response.data;
+    final data = body is Map ? body['data'] : null;
+    if (response.statusCode != 200 || data is! List) {
+      throw StateError('Could not fetch active online orders');
+    }
+
+    final serverOrders = data
+        .whereType<Map<String, dynamic>>()
+        .where(_isVisibleServerOrder)
+        .toList();
+    final listedIds = serverOrders
+        .map((order) => order['sales_odr_id']?.toString())
+        .toSet();
+    final listedInvoices = serverOrders
+        .map((order) => order['sales_odr_inv_no']?.toString() ?? '')
+        .where(_isRealInvNo)
+        .toSet();
+    var tableOrdersAvailable = true;
+    try {
+      final cloudAreas = await Get.find<TablesController>().fetchCloudAreas(
+        cancelToken: cancelToken,
+      );
+      if (cancelToken.isCancelled) return 0;
+      await _dbHelper.insertAreas(cloudAreas);
+      for (final area in cloudAreas.map(AreaModel.fromJson)) {
+        for (final table in area.tables) {
+          final processing = table.processingTable.whereType<Map<String, dynamic>>();
+          for (final row in processing) {
+            final id = row['sales_odr_id']?.toString();
+            final invoice =
+                (row['sales_odr_inv_no'] ?? row['sq_inv_no'])?.toString() ?? '';
+            if (id == null ||
+                id.isEmpty ||
+                listedIds.contains(id) ||
+                listedInvoices.contains(invoice) ||
+                !_isVisibleServerOrder(row)) {
+              continue;
+            }
+            listedIds.add(id);
+            if (_isRealInvNo(invoice)) listedInvoices.add(invoice);
+            serverOrders.add({
+              ...row,
+              'sales_odr_inv_no': invoice,
+              'sales_odr_order_type':
+                  row['sales_odr_order_type'] ?? OrderType.dineIn.id,
+              'sales_odr_table_id': row['sales_odr_table_id'] ?? table.id,
+              'sales_odr_table_name': row['sales_odr_table_name'] ?? table.name,
+              'sales_odr_pos_status':
+                  row['sales_odr_pos_status'] ?? row['res_status'] ?? 0,
+            });
+          }
+        }
+      }
+    } catch (error) {
+      if (cancelToken.isCancelled) return 0;
+      tableOrdersAvailable = false;
+      debugPrint('Could not download active table orders: $error');
+    }
+
+    await _dbHelper.cacheServerOrders(serverOrders);
+    final rows = await _dbHelper.getActiveLocalOrders();
+    final missingDetails = rows
+        .map(_mapJsonToOrderModel)
+        .where((order) => !order.isUnsynced && order.items.isEmpty)
+        .toList();
+    final downloadable = missingDetails
+        .where((order) => _isRealInvNo(order.invNo))
+        .toList();
+
+    onProgress(0, downloadable.length);
+    for (var index = 0; index < downloadable.length; index++) {
+      if (cancelToken.isCancelled) return 0;
+      await _fetchOrderDetails(
+        downloadable[index],
+        cancelToken: cancelToken,
+        downloadFromCloud: true,
+      );
+      onProgress(index + 1, downloadable.length);
+    }
+    if (cancelToken.isCancelled) return 0;
+    if (!tableOrdersAvailable) {
+      throw StateError('Could not check all active table orders');
+    }
+    if (missingDetails.isEmpty) return 0;
+
+    final cachedRows = await _dbHelper.getActiveLocalOrders();
+    final cachedKeys = cachedRows
+        .map(_mapJsonToOrderModel)
+        .where((order) => order.items.isNotEmpty)
+        .map(_orderKey)
+        .toSet();
+    return missingDetails
+        .where((order) => !cachedKeys.contains(_orderKey(order)))
+        .length;
   }
 
   Future<void> downloadAllOrders({int soldDays = 1}) async {
@@ -895,6 +1006,7 @@ class OrdersController extends GetxController {
     double totalSgst = (json['tot_sgst_tax'] as num? ?? 0.0).toDouble();
     String? qrLink;
     String? captainName;
+    int? captainId;
     int? offlineSeq = json['offline_seq'] != null
         ? (json['offline_seq'] as num).toInt()
         : null;
@@ -954,11 +1066,8 @@ class OrdersController extends GetxController {
                   payload['cust_name'] ??
                   '')
                   ?.toString();
-          captainName =
-              (payload['agent_name'] ??
-                  payload['sale_agent_name'] ??
-                  payload['captain_name'])
-                  ?.toString();
+          captainName = _captainName(payload);
+          captainId = _captainId(payload);
           tokenNo =
               (payload['sales_odr_token_no'] ??
                   payload['sales_odr_token'] ??
@@ -1298,6 +1407,7 @@ class OrdersController extends GetxController {
       totalSgst: totalSgst,
       discount: discount,
       captainName: captainName,
+      captainId: captainId,
       roundOff: roundOff,
       isUnsynced: (json['is_synced'] == 0),
       qrLink: qrLink ?? json['qr_link'] ?? json['zatca_qr'],
@@ -1320,6 +1430,10 @@ class OrdersController extends GetxController {
 
   Future<void> _printBill(OrderModel order, VoidCallback onRetry) async {
     try {
+      if (await _dbHelper.isRecoveredOrderHeld(order.id)) {
+        showSafeSnackbar('Recovered sale needs review', 'Review this sale in Settings first.');
+        return;
+      }
       final printerController = Get.find<PrinterController>();
       final printSuccess = await printerController.printReceipt(
         order,
@@ -1413,6 +1527,37 @@ class OrdersController extends GetxController {
     }
   }
 
+  String? _captainName(Map data) {
+    final name = _firstNonEmptyValue([
+      data['agent_name'],
+      data['sale_agent_name'],
+      data['captain_name'],
+    ]);
+    if (name.isNotEmpty) return name;
+
+    final id = _captainId(data);
+    if (id != null && Get.isRegistered<CartController>()) {
+      final captain = Get.find<CartController>().captainsList.firstWhereOrNull(
+        (entry) => entry['ledger_id'] == id,
+      );
+      final savedName = _firstNonEmptyValue([
+        captain?['ledg_name_only'],
+        captain?['ledger_name'],
+      ]);
+      if (savedName.isNotEmpty) return savedName;
+    }
+
+    final userName = _firstNonEmptyValue([data['usr_name']]);
+    return userName.isEmpty ? null : userName;
+  }
+
+  int? _captainId(Map data) {
+    final id = int.tryParse(
+      (data['sale_agent'] ?? data['sales_odr_sale_agent'] ?? '').toString(),
+    );
+    return id != null && id > 0 ? id : null;
+  }
+
   String _resolveName(Map<String, dynamic> data, int type, String fallback) {
     final table = data['sales_odr_table_name']?.toString();
     final ledger = data['ledger_name']?.toString();
@@ -1439,6 +1584,11 @@ class OrdersController extends GetxController {
       if (ledger != null && ledger.isNotEmpty) return ledger;
       if (customer != null && customer.isNotEmpty) return customer;
     } else {
+      for (final name in [table, tableNameField]) {
+        if (name != null && name.isNotEmpty && !dummyNames.contains(name)) {
+          return name;
+        }
+      }
       if (ledger != null && ledger.isNotEmpty && !dummyNames.contains(ledger)) {
         return ledger;
       }
@@ -1494,6 +1644,8 @@ class OrdersController extends GetxController {
       orders[activeIndex] = existingOrder.copyWith(
         tableName: updatedOrder.tableName,
         customerName: updatedOrder.customerName,
+        captainName: updatedOrder.captainName,
+        captainId: updatedOrder.captainId,
         tokenNo: updatedOrder.tokenNo,
         subTotal: updatedOrder.subTotal,
         totalAmount: updatedOrder.totalAmount,
@@ -1545,6 +1697,8 @@ class OrdersController extends GetxController {
       list[index] = existingOrder.copyWith(
         tableName: updatedOrder.tableName,
         customerName: updatedOrder.customerName,
+        captainName: updatedOrder.captainName,
+        captainId: updatedOrder.captainId,
         tokenNo: updatedOrder.tokenNo,
         subTotal: updatedOrder.subTotal,
         totalAmount: updatedOrder.totalAmount,
@@ -1589,22 +1743,27 @@ class OrdersController extends GetxController {
     );
   }
 
-  Future<void> _fetchOrderDetails(OrderModel order) async {
+  Future<void> _fetchOrderDetails(
+    OrderModel order, {
+    CancelToken? cancelToken,
+    bool downloadFromCloud = false,
+  }) async {
     final loadingKeys = {order.id, if (_isRealInvNo(order.invNo)) order.invNo};
     detailsFailedIds.remove(order.id);
     loadingOrderDetailsIds.addAll(loadingKeys);
 
     try {
-      if (order.isUnsynced) {
+      final isHubClient =
+          !downloadFromCloud && DeviceConfig.isLocal && DeviceConfig.isClient;
+      if (order.isUnsynced && !isHubClient) {
         await _loadOrderDetailsFromLocal(order);
         return;
       }
 
-      bool loadedRemotely = false;
+      Map<String, dynamic>? hostRow;
 
       // 1. Try Local Hub Client if in local hub mode (client)
-      if (DeviceConfig.operationMode == OperationMode.local &&
-          DeviceConfig.role == DeviceRole.client) {
+      if (isHubClient) {
         final hostIp = DeviceConfig.hostIp;
         if (hostIp != null && hostIp.isNotEmpty && DeviceConfig.hasAuthToken) {
           try {
@@ -1613,12 +1772,14 @@ class OrdersController extends GetxController {
               port: DeviceConfig.hostPort,
               orderId: order.id,
             );
-            if (hubResult['success'] == true) {
-              final data = hubResult['data'];
-              updateExistingOrder(
-                _mapJsonToOrderModel(Map<String, dynamic>.from(data)),
-              );
-              loadedRemotely = true;
+            final data = hubResult['data'];
+            if (hubResult['success'] == true && data is Map) {
+              hostRow = Map<String, dynamic>.from(data);
+              final hostOrder = _mapJsonToOrderModel(hostRow);
+              if (hostOrder.items.isNotEmpty) {
+                updateExistingOrder(hostOrder);
+                return;
+              }
             }
           } catch (e) {
             debugPrint("fetchOrderDetails: Local Hub fetch failed (client): $e");
@@ -1626,8 +1787,17 @@ class OrdersController extends GetxController {
         }
       }
 
-      // 2. Fallback: Try Online API (even in local mode for online orders)
-      if (!loadedRemotely) {
+      if (DeviceConfig.isLocal &&
+          !isHubClient &&
+          !downloadFromCloud &&
+          await _loadOrderDetailsFromLocal(order)) {
+        return;
+      }
+
+      // Try the cloud when the requested details were not available locally.
+      if (!order.isUnsynced &&
+          _isRealInvNo(order.invNo) &&
+          (!isHubClient || hostRow != null)) {
         try {
           final bool isPaid = order.status.value == OrderStatus.paid;
           final String endpoint = isPaid
@@ -1644,13 +1814,39 @@ class OrdersController extends GetxController {
             requestData["is_reprint"] = 1;
           }
 
-          final response = await _apiService.post(endpoint, data: requestData);
+          final response = await _apiService.post(
+            endpoint,
+            data: requestData,
+            cancelToken: cancelToken,
+          );
+          if (cancelToken?.isCancelled == true) return;
 
           if (response.statusCode == 200) {
             final data = response.data['data'];
             if (data != null) {
-              final preview = isPaid ? data['preview'] : data;
-              if (preview != null) {
+              final preview = data is Map && data['preview'] is Map
+                  ? data['preview']
+                  : data;
+              if (preview is Map) {
+                final detail = {
+                  ...preview,
+                  if (preview['no_seats'] == null &&
+                      preview['sales_odr_no_seats'] == null &&
+                      order.chairNumber > 0)
+                    'no_seats': order.chairNumber,
+                  if (_captainName(preview) == null) 'agent_name': order.captainName,
+                  if (_captainId(preview) == null) 'sale_agent': order.captainId,
+                };
+                if (hostRow != null) {
+                  final detailedOrder = _mapJsonToOrderModel({
+                    ...hostRow,
+                    'payload': jsonEncode(detail),
+                  });
+                  if (detailedOrder.items.isNotEmpty) {
+                    updateExistingOrder(detailedOrder);
+                    return;
+                  }
+                }
                 final double authoritativeTotal =
                     (preview['tot_amount'] ??
                             preview['sales_odr_total'] ??
@@ -1667,7 +1863,7 @@ class OrdersController extends GetxController {
                 final updated = await _dbHelper.updateOrderStatusByUuid(
                   order.id,
                   order.status.value.name,
-                  payload: jsonEncode(preview),
+                  payload: jsonEncode(detail),
                   isSynced: 1,
                   refreshingCache: true,
                   invNo: order.invNo,
@@ -1682,13 +1878,14 @@ class OrdersController extends GetxController {
                 );
 
                 if (updated == 0 && !isPaid) {
-                  await _dbHelper.cacheServerOrders([preview]);
+                  await _dbHelper.cacheServerOrders([detail]);
                 }
-                loadedRemotely = true;
+
               }
             }
           }
         } catch (e) {
+          if (cancelToken?.isCancelled == true) return;
           debugPrint("fetchOrderDetails: Online API fetch fallback failed: $e");
         }
       }
@@ -1699,7 +1896,10 @@ class OrdersController extends GetxController {
       debugPrint("Error in fetchOrderDetails: $e");
       await _loadOrderDetailsFromLocal(order);
     } finally {
-      if (resolveOrder(order).items.isEmpty) detailsFailedIds.add(order.id);
+      if (cancelToken?.isCancelled != true &&
+          resolveOrder(order).items.isEmpty) {
+        detailsFailedIds.add(order.id);
+      }
       loadingOrderDetailsIds.removeAll(loadingKeys);
     }
   }
@@ -1712,7 +1912,7 @@ class OrdersController extends GetxController {
   //   }
   // }
 
-  Future<void> _loadOrderDetailsFromLocal(OrderModel order) async {
+  Future<bool> _loadOrderDetailsFromLocal(OrderModel order) async {
     try {
       final db = await _dbHelper.database;
       final rows = await db.query(
@@ -1721,11 +1921,11 @@ class OrdersController extends GetxController {
         whereArgs: [order.id, order.id],
         limit: 1,
       );
-      if (rows.isEmpty) return;
+      if (rows.isEmpty) return false;
 
       final Map<String, dynamic> row = rows.first;
       final payloadStr = row['payload'] as String?;
-      if (payloadStr == null || payloadStr.isEmpty) return;
+      if (payloadStr == null || payloadStr.isEmpty) return false;
 
       final mappedOrder = _mapJsonToOrderModel(row);
 
@@ -1742,10 +1942,12 @@ class OrdersController extends GetxController {
             soldOrders.refresh();
           }
         }
+        return true;
       }
     } catch (e) {
       debugPrint("_loadOrderDetailsFromLocal error: $e");
     }
+    return false;
   }
 
   OrderModel parseOrderResponse(
@@ -2028,8 +2230,7 @@ class OrdersController extends GetxController {
         preview['cust_name'] ??
         '')
         ?.toString();
-    final String? captainName = (preview['agent_name'] ?? preview['usr_name'])
-        ?.toString();
+    final String? captainName = _captainName(preview);
     final String? tokenNo =
     (preview['sales_odr_token_no'] ?? preview['sales_odr_token'])
         ?.toString();
@@ -2144,6 +2345,7 @@ class OrdersController extends GetxController {
           : 0.0)
           .toDouble(),
       captainName: captainName,
+      captainId: _captainId(preview),
       orderTime: settlementTimestamp ??
           _parseOrderTime(preview.isNotEmpty ? preview : responseJson),
       areaId: resolvedAreaId,
@@ -2164,14 +2366,15 @@ class OrdersController extends GetxController {
         'orders',
         columns: [
           'orders.*',
-          'EXISTS (SELECT 1 FROM payments WHERE order_uuid = orders.uuid) AS has_payment',
+          'EXISTS (SELECT 1 FROM payments '
+              'WHERE order_uuid IN (orders.uuid, orders.server_id)) AS has_payment',
         ],
         where: 'uuid = ? AND is_synced = 0',
         whereArgs: [issue.uuid],
         limit: 1,
       );
       if (rows.isEmpty) {
-        showSafeSnackbar('Order #${issue.reference}', 'This order is no longer pending.');
+        showSafeSnackbar('settings_order_reference'.trParams({'ref': issue.reference}), 'settings_order_no_longer_pending'.tr);
         return;
       }
 
@@ -2197,32 +2400,38 @@ class OrdersController extends GetxController {
         if (cart?.editingOrderId.value == order.id &&
             issue.reason.toLowerCase().contains('seat')) {
           showSafeSnackbar(
-            'Order #${issue.reference}',
-            'Tap the table name to change the table or seat count, then save and sync again.',
+            'settings_order_reference'.trParams({'ref': issue.reference}),
+            'settings_order_edit_seats'.tr,
             duration: const Duration(seconds: 6),
           );
         }
         return;
       }
 
-      await Get.dialog<void>(
+      final canChangeTable = hasPayment && issue.canChangeTable &&
+          Get.isRegistered<TablesController>();
+      final action = await Get.dialog<String>(
         AlertDialog(
-          title: Text('Order #${issue.reference}'),
+          title: Text('settings_order_reference'.trParams({'ref': issue.reference})),
           content: SingleChildScrollView(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (issue.table.isNotEmpty) Text('Table ${issue.table}'),
-                if (issue.seats > 0) Text('Requested seats: ${issue.seats}'),
-                Text('Status: ${order.status.value.name}'),
-                Text('Total: ${order.totalAmount.toStringAsFixed(2)}'),
+                if (issue.table.isNotEmpty) Text('settings_order_table'.trParams({'table': issue.table})),
+                if (issue.seats > 0) Text('settings_order_requested_seats'.trParams({'count': '${issue.seats}'})),
+                Text('settings_order_status'.trParams({'status': order.status.value.name.tr})),
+                Text('settings_order_total'.trParams({'total': order.totalAmount.toStringAsFixed(2)})),
                 const SizedBox(height: 8),
-                Text(issue.reason),
-                if (hasPayment)
-                  const Text('A payment is already recorded. This order is read-only.')
-                else if (canEdit && cartInUse)
-                  const Text('Finish or save the current cart, then open this order again to edit it.'),
+                Text(issue.localizedReason),
+                if (hasPayment) ...[
+                   Text('settings_order_paid_read_only'.tr),
+                  if (canChangeTable)
+                     Text('settings_pick_available_sync_table'.tr)
+                  else if (RegExp(r'\bseats?\b', caseSensitive: false).hasMatch(issue.reason))
+                     Text('settings_check_sync_reservation'.tr),
+                ] else if (canEdit && cartInUse)
+                   Text('settings_finish_cart_to_edit'.tr),
                 const SizedBox(height: 8),
                 for (final item in order.items)
                   Text('${item.quantity} × ${item.product.name}'),
@@ -2232,14 +2441,167 @@ class OrdersController extends GetxController {
           actions: [
             TextButton(
               onPressed: () => Get.back(),
-              child: const Text('Close'),
+              child: Text('close'.tr),
             ),
+            if (hasPayment)
+              TextButton(
+                onPressed: () => Get.back(result: 'retry'),
+                child:  Text('settings_retry_order_sync'.tr),
+              ),
+            if (canChangeTable)
+              FilledButton(
+                onPressed: () => Get.back(result: 'table'),
+                child: Text('dashboard_choose_table'.tr),
+              ),
           ],
         ),
       );
+      if (action != null) await _recoverPaidOrder(issue, row, changeTable: action == 'table');
     } catch (error, stackTrace) {
       log('Failed to open sync issue for ${issue.uuid}', error: error, stackTrace: stackTrace);
-      showSafeSnackbar('Order #${issue.reference}', 'Unable to open the saved order.');
+      showSafeSnackbar('settings_order_reference'.trParams({'ref': issue.reference}), 'settings_open_order_failed'.tr);
+    }
+  }
+
+  Future<void> _recoverPaidOrder(
+    OrderSyncIssue issue,
+    Map<String, dynamic> row, {
+    required bool changeTable,
+  }) async {
+    final sync = Get.find<SyncService>();
+    final title = 'settings_order_reference'.trParams({'ref': issue.reference});
+    if (sync.isSyncing.value) {
+      showSafeSnackbar(title, 'settings_order_sync_busy'.tr);
+      return;
+    }
+    try {
+      if (changeTable) {
+        final tables = Get.find<TablesController>();
+        final payload = jsonDecode(row['payload'] as String) as Map;
+        final original = payload['res_table'] as Map;
+        final tableId = int.tryParse(original['rt_id'].toString());
+        final priceGroupId = int.tryParse(original['prcgrp_id'].toString()) ?? 0;
+        Future<List<({AreaModel area, TableModel table, int seats})>>
+            loadChoices() async {
+          await tables.fetchTables(silent: true, requireFresh: true);
+          final choices = <({AreaModel area, TableModel table, int seats})>[];
+          for (final area in tables.areas) {
+            if (area.priceGroupID != priceGroupId) continue;
+            for (final table in area.tables) {
+              final seats = table.availableSeatCount -
+                  (tables.localOrdersOccupancy[table.id] ?? 0);
+              if (table.id != tableId && seats >= issue.seats) {
+                choices.add((area: area, table: table, seats: seats));
+              }
+            }
+          }
+          return choices;
+        }
+
+        Future<List<({AreaModel area, TableModel table, int seats})>>? choicesFuture;
+        ({AreaModel area, TableModel table, int seats})? selected;
+        final choice = await Get.dialog<
+            ({AreaModel area, TableModel table, int seats})>(
+          StatefulBuilder(
+            builder: (context, setDialogState) => FutureBuilder(
+              future: choicesFuture ??= loadChoices(),
+              builder: (context, snapshot) {
+                final choices = snapshot.data ?? [];
+                final loading = snapshot.connectionState != ConnectionState.done;
+                return AlertDialog(
+                  scrollable: true,
+                  title: Text('dashboard_choose_table'.tr),
+                  content: SizedBox(
+                    width: 440,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'settings_order_needs_seats'.trParams({'ref': issue.reference, 'count': '${issue.seats}'}),
+                        ),
+                        const SizedBox(height: 12),
+                        if (loading) ...[
+                          const LinearProgressIndicator(),
+                          const SizedBox(height: 8),
+                           Text('settings_checking_tables'.tr),
+                        ] else if (snapshot.hasError)
+                           Text('settings_checking_tables_failed'.tr)
+                        else if (choices.isEmpty)
+                          Text('settings_no_alternate_tables'.tr)
+                        else
+                          for (final option in choices)
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              selected: selected == option,
+                              leading: Icon(
+                                selected == option
+                                    ? Icons.radio_button_checked
+                                    : Icons.radio_button_unchecked,
+                              ),
+                              title: Text(option.table.name),
+                              subtitle: Text(
+                                'settings_order_table_available_seats'.trParams({'area': option.area.name, 'count': '${option.seats}'}),
+                              ),
+                              onTap: () => setDialogState(() => selected = option),
+                            ),
+                      ],
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: Text('cancel'.tr),
+                    ),
+                    if (!loading && choices.isEmpty)
+                      TextButton(
+                        onPressed: () => setDialogState(() {
+                          choicesFuture = loadChoices();
+                        }),
+                        child:  Text('settings_refresh_tables'.tr),
+                      ),
+                    FilledButton(
+                      onPressed: loading || selected == null
+                          ? null
+                          : () => Navigator.of(context).pop(selected),
+                      child:  Text('settings_use_table_sync'.tr),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        );
+        if (choice == null) return;
+        await sync.changePaidOrderSyncTable(issue, row, choice.area, choice.table);
+      } else {
+        await sync.syncPendingOrders();
+      }
+
+      final db = await _dbHelper.database;
+      final rows = await db.rawQuery(
+        'SELECT o.is_synced, EXISTS (SELECT 1 FROM payments p '
+        'WHERE p.is_synced = 0 AND p.order_uuid IN (o.uuid, o.server_id)) '
+        'AS payment_pending FROM orders o WHERE o.uuid = ?',
+        [issue.uuid],
+      );
+      final synced = rows.isNotEmpty && rows.single['is_synced'] == 1 &&
+          rows.single['payment_pending'] == 0;
+      showSafeSnackbar(
+        title,
+        synced
+            ? 'settings_order_payment_synced'.tr
+            : sync.orderSyncIssues[issue.uuid]?.localizedReason ??
+                'settings_order_upload_pending'.tr,
+      );
+    } catch (error, stackTrace) {
+      log('Paid order recovery failed for ${issue.uuid}', error: error, stackTrace: stackTrace);
+      showSafeSnackbar(
+        title,
+        Get.locale?.languageCode != 'ar' && error is StateError
+            ? error.message
+            : 'settings_order_retry_failed'.tr,
+      );
     }
   }
 
@@ -2290,14 +2652,11 @@ class OrdersController extends GetxController {
 
     try {
       isLoading.value = true;
-      if (!order.isUnsynced && order.items.isEmpty) {
+      if (resolveOrder(order).items.isEmpty) {
         await fetchOrderDetails(order);
       }
 
-      final updatedOrder = (orders + soldOrders).firstWhere(
-        (o) => o.id == order.id,
-        orElse: () => order,
-      );
+      final updatedOrder = resolveOrder(order);
 
       if (updatedOrder.items.isNotEmpty) {
         final orderType = OrderType.values.firstWhere(
@@ -2367,6 +2726,10 @@ class OrdersController extends GetxController {
     final key = _orderKey(order);
     if (!_isVisibleOrder(order) || !_cancellingOrders.add(key)) return;
     try {
+      if (await _dbHelper.isRecoveredOrderHeld(order.id)) {
+        showSafeSnackbar('Recovered sale needs review', 'Review this sale in Settings first.');
+        return;
+      }
       bool? confirm = await Get.dialog<bool>(
         AlertDialog(
           title: Text('cancel_confirm_title'.tr),

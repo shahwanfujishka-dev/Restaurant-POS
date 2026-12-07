@@ -3,6 +3,7 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:get/get_core/src/get_main.dart';
 import 'package:get/get_instance/src/extension_instance.dart';
 import 'package:get/get_navigation/src/extension_navigation.dart';
+import 'package:get/get_utils/src/extensions/internacionalization.dart';
 import 'package:get_storage/get_storage.dart';
 import '../../modules/cart/controller/cart_controller.dart';
 import '../../modules/home/controller/dashboard_controller.dart';
@@ -19,6 +20,19 @@ import '../Device_Roles/device_roles.dart';
 import '../services/database_helper.dart';
 import '../services/local_hub_server.dart';
 import '../services/sync_service.dart';
+
+class PendingSalesSignInError extends StateError {
+  PendingSalesSignInError(this.count, {required bool previousUserKnown})
+    : super(
+        'This device has $count unsynced '
+        '${count == 1 ? 'order or payment' : 'orders or payments'}. '
+        '${previousUserKnown ? 'To sync them, sign in with the previous account on its original branch.' : 'The previous sign-in details are missing from this device.'}',
+      );
+
+  final int count;
+}
+
+enum _PendingLogoutAction { sync, discard }
 
 class AppState {
   static final GetStorage _storage = GetStorage();
@@ -40,6 +54,7 @@ class AppState {
   static String get branchToken => token;
   static String get branchName => _storage.read('branch_name') ?? '';
   static String get branchDisName => _storage.read('branch_display_name') ?? '';
+  static String? get branchPhotoUrl => _storage.read<String>('branch_photo');
   static String get branchAddress => _storage.read('branch_address') ?? '';
   static String get branchMob => _storage.read('branch_mob') ?? '';
   static String get branchPhNo => _storage.read('branch_phone') ?? '';
@@ -144,6 +159,7 @@ class AppState {
     'branch_name',
     'branch_display_name',
     'branch_address',
+    'branch_photo',
     'branch_mob',
     'branch_phone',
     'branch_tin',
@@ -157,22 +173,28 @@ class AppState {
 
   static Future<void> updateSession({
     required Map<String, dynamic> profile,
+    int? confirmedDiscardCount,
   }) async {
     final id = int.tryParse(profile['usr_id']?.toString() ?? '');
     if (id == null || id <= 0) {
       throw StateError('Login response is missing a valid user ID');
     }
 
-    final isPreviousUser = id.toString() == userId;
+    final previousUserId = userId;
+    final isPreviousUser = id.toString() == previousUserId;
     isChangingUser = true;
     _sessionVersion++;
     try {
       final pending = await DatabaseHelper.instance.clearUserData(
         usesHub: _usesHub,
         keepPendingSales: isPreviousUser,
+        confirmedDiscardCount: confirmedDiscardCount,
       );
       if (pending > 0 && !isPreviousUser) {
-        throw StateError('Sign in as the previous user to sync pending sales.');
+        throw PendingSalesSignInError(
+          pending,
+          previousUserKnown: previousUserId.isNotEmpty,
+        );
       }
       await _clearUserStorage();
       await DeviceConfig.setOperationMode(OperationMode.online);
@@ -242,11 +264,53 @@ class AppState {
     }
   }
 
-  static Future<void> logout() => _logout(clearBranch: false);
+  static bool _logoutInProgress = false;
 
-  static Future<void> logoutBranch() => _logout(clearBranch: true);
+  static Future<void> logout() => _confirmLogout(clearBranch: false);
 
-  static Future<void> _logout({required bool clearBranch}) async {
+  static Future<void> logoutBranch() => _confirmLogout(clearBranch: true);
+
+  static Future<void> _confirmLogout({required bool clearBranch}) async {
+    if (_logoutInProgress || isChangingUser || !isLoggedIn) return;
+    _logoutInProgress = true;
+    try {
+      final pending = await DatabaseHelper.instance.getPendingSyncTotal(
+        usesHub: _usesHub,
+      );
+      if (pending > 0 && !clearBranch) {
+        await _resolvePendingLogout(pending, clearBranch: false);
+        return;
+      }
+      final confirmed = await Get.dialog<bool>(
+        AlertDialog(
+          icon: Icon(clearBranch ? Icons.storefront_outlined : Icons.logout),
+          title: Text((clearBranch ? 'branch_logout' : 'confirm_logout').tr),
+          content: Text((clearBranch ? 'branch_logout_msg' : 'logout_msg').tr),
+          actions: [
+            TextButton(
+              onPressed: () => Get.back(result: false),
+              child: Text('cancel'.tr),
+            ),
+            FilledButton(
+              onPressed: () => Get.back(result: true),
+              child: Text('sign_out'.tr),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true) await _logout(clearBranch: clearBranch);
+    } catch (error) {
+      debugPrint('Unable to check pending sales for logout: $error');
+      Get.snackbar('logout_failed'.tr, 'logout_check_failed'.tr);
+    } finally {
+      _logoutInProgress = false;
+    }
+  }
+
+  static Future<void> _logout({
+    required bool clearBranch,
+    int? confirmedDiscardCount,
+  }) async {
     if (isChangingUser || !isLoggedIn) return;
     final sync = Get.find<SyncService>();
     if (sync.isMasterSyncing.value ||
@@ -254,8 +318,8 @@ class AppState {
         sync.isHubSyncing.value ||
         LocalHubServer.instance.hasActiveDataRequests) {
       Get.snackbar(
-        'Sync in progress',
-        'Wait for sync to finish before signing out.',
+        'sync_in_progress'.tr,
+        'settings_logout_sync_wait'.tr,
       );
       return;
     }
@@ -267,6 +331,7 @@ class AppState {
       pending = await DatabaseHelper.instance.clearUserData(
         usesHub: _usesHub,
         clearBranch: clearBranch,
+        confirmedDiscardCount: confirmedDiscardCount,
       );
       if (pending == 0) {
         await _clearUserStorage();
@@ -295,10 +360,10 @@ class AppState {
     } catch (error) {
       debugPrint('Unable to complete logout: $error');
       Get.snackbar(
-        'Logout failed',
+        'logout_failed'.tr,
         clearBranch
-            ? 'Could not clear the local branch registration.'
-            : 'Could not clear the local user session.',
+            ? 'settings_branch_logout_failed'.tr
+            : 'settings_user_logout_failed'.tr,
       );
       return;
     } finally {
@@ -306,40 +371,91 @@ class AppState {
     }
 
     if (pending == 0) return;
-    await Get.dialog(
+    if (confirmedDiscardCount != null) {
+      Get.snackbar('pending_logout_title'.tr, 'logout_sales_changed'.tr);
+      return;
+    }
+    await _resolvePendingLogout(pending, clearBranch: clearBranch);
+  }
+
+  static Future<void> _resolvePendingLogout(
+    int pending, {
+    required bool clearBranch,
+  }) async {
+    final count = {'count': '$pending'};
+    final action = await Get.dialog<_PendingLogoutAction>(
       AlertDialog(
-        title: const Text('Cannot log out'),
-        content: Text('$pending order/payment(s) still need to sync.'),
+        icon: const Icon(Icons.sync_problem),
+        title: Text('pending_logout_title'.tr),
+        content: Text(
+          (clearBranch ? 'pending_logout_msg' : 'pending_logout_user_msg')
+              .trParams(count),
+        ),
         actions: [
-          TextButton(onPressed: () => Get.back(), child: const Text('OK')),
           TextButton(
-            onPressed: () async {
-              Get.back();
-              try {
-                if (_usesHub) {
-                  await sync.syncPendingHubOrders();
-                } else {
-                  await sync.syncPendingOrders();
-                }
-                final left = await DatabaseHelper.instance.getPendingSyncTotal(
-                  usesHub: _usesHub,
-                );
-                if (left == 0) {
-                  await _logout(clearBranch: clearBranch);
-                } else {
-                  Get.snackbar('Sync incomplete', '$left item(s) still pending.');
-                }
-              } catch (error) {
-                Get.snackbar(
-                  'Sync incomplete',
-                  'Check the connection and try again.',
-                );
-              }
-            },
-            child: const Text('Sync now'),
+            onPressed: () => Get.back(),
+            child: Text('stay_signed_in'.tr),
+          ),
+          if (!clearBranch)
+            TextButton(
+              onPressed: () => Get.back(result: _PendingLogoutAction.discard),
+              child: Text('discard_and_sign_out'.tr),
+            ),
+          FilledButton(
+            onPressed: () => Get.back(result: _PendingLogoutAction.sync),
+            child: Text('sync_and_sign_out'.tr),
           ),
         ],
       ),
     );
+    if (action == _PendingLogoutAction.discard) {
+      final confirmed = await Get.dialog<bool>(
+        AlertDialog(
+          title: Text('confirm_discard_sales'.tr),
+          content: Text('confirm_discard_sales_msg'.trParams(count)),
+          actions: [
+            TextButton(
+              onPressed: () => Get.back(result: false),
+              child: Text('cancel'.tr),
+            ),
+            Builder(
+              builder: (context) => FilledButton(
+                style: FilledButton.styleFrom(
+                  backgroundColor: Theme.of(context).colorScheme.error,
+                  foregroundColor: Theme.of(context).colorScheme.onError,
+                ),
+                onPressed: () => Get.back(result: true),
+                child: Text('discard_and_sign_out'.tr),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true) {
+        await _logout(clearBranch: false, confirmedDiscardCount: pending);
+      }
+    } else if (action == _PendingLogoutAction.sync) {
+      final sync = Get.find<SyncService>();
+      try {
+        if (_usesHub) {
+          await sync.syncPendingHubOrders();
+        } else {
+          await sync.syncPendingOrders();
+        }
+        final left = await DatabaseHelper.instance.getPendingSyncTotal(
+          usesHub: _usesHub,
+        );
+        if (left == 0) {
+          await _logout(clearBranch: clearBranch);
+        } else {
+          Get.snackbar(
+            'logout_sync_incomplete'.tr,
+            'logout_pending_remaining'.trParams({'count': '$left'}),
+          );
+        }
+      } catch (error) {
+        Get.snackbar('logout_sync_incomplete'.tr, 'logout_sync_retry'.tr);
+      }
+    }
   }
 }

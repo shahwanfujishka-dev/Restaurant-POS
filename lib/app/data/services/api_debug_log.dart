@@ -75,10 +75,10 @@ abstract final class ApiDebugLog {
     final query = uri.hasQuery
         ? '\nQuery: ${jsonEncode(_redact(uri.queryParametersAll))}'
         : '';
-    developer.log(
-      '$event $method $endpoint$query\nBody: ${jsonEncode(_redact(_decode(body)))}',
-      name: 'API',
-    );
+    final message =
+        '[API] $event $method $endpoint$query\nBody: ${jsonEncode(_redact(_decode(body)))}';
+    developer.log(message, name: 'API');
+    debugPrint(message);
   }
 
   static Object? _decode(Object? body) {

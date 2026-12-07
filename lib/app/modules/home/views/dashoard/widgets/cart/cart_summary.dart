@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:restaurant_pos/app/widgets/order_follow_up.dart';
-import 'package:get/get.dart' hide ScreenType;
+import 'package:get/get.dart';
 import '../../../../../../../helper/network_helper.dart';
 import '../../../../../../../helper/snackbar_helper.dart';
 import '../../../../../../data/Device_Roles/device_roles.dart';
@@ -11,7 +11,6 @@ import '../../../../../../widgets/navigation_rail.dart';
 import '../../../../../cart/controller/cart_controller.dart';
 import '../../../../controller/dashboard_controller.dart';
 import '../../../../../../data/utils/AppState.dart';
-import '../../../../../../../helper/screen_type.dart';
 
 class CartSummary extends StatelessWidget {
   final CartController controller;
@@ -108,9 +107,6 @@ class CartSummary extends StatelessWidget {
           .toStringAsFixed(2);
       final processing = controller.isProcessing.value;
       final editing = controller.isEditing;
-      final destination = ScreenType.isMobile()
-          ? Routes.ORDER_TYPE
-          : Routes.HOME;
       final totals = [
         ('subtotal'.tr, controller.totalAmount),
         if (showTax)
@@ -130,7 +126,7 @@ class CartSummary extends StatelessWidget {
             ? null
             : () => submitCartOrder(
                 controller: controller,
-                destination: destination,
+                destination: Routes.HOME,
                 requireCaptain: true,
                 isDraft: true,
               ),
@@ -143,7 +139,7 @@ class CartSummary extends StatelessWidget {
             ? null
             : () => submitCartOrder(
                 controller: controller,
-                destination: destination,
+                destination: Routes.HOME,
                 requireCaptain: true,
                 shouldPrintReceipt: true,
               ),
@@ -182,7 +178,7 @@ class CartSummary extends StatelessWidget {
             ? null
             : () => submitCartOrder(
                 controller: controller,
-                destination: destination,
+                destination: Routes.HOME,
                 requireCaptain: true,
                 validateClient: true,
               ),

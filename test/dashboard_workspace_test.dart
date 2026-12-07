@@ -307,7 +307,9 @@ void main() {
           ),
         );
       } else {
-        await tester.tap(find.text('Veg'));
+        await tester.tap(
+          find.ancestor(of: find.text('Veg'), matching: find.byType(FilterChip)),
+        );
       }
       await tester.pumpAndSettle();
       expect(find.text('Spiced chicken'), findsNothing);

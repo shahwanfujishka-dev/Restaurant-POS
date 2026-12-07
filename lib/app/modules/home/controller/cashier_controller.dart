@@ -659,9 +659,7 @@ class CashierController extends GetxController {
         final ordersController = Get.find<OrdersController>();
         ordersController.markOrderAsPaidLocally(order.id);
         unawaited(ordersController.fetchOrdersSafely());
-        Get.offAllNamed(
-          ScreenType.isMobile() ? Routes.ORDER_TYPE : Routes.HOME,
-        );
+        Get.offAllNamed(Routes.HOME);
 
         final String? branchInv =
             preview['sales_odr_sales_branch_inv']?.toString() ??
@@ -780,7 +778,7 @@ class CashierController extends GetxController {
         ordersController.markOrderAsPaidLocally(orderIdForDb);
         ordersController.fetchOrdersSafely();
       }
-      Get.offAllNamed(ScreenType.isMobile() ? Routes.ORDER_TYPE : Routes.HOME);
+      Get.offAllNamed(Routes.HOME);
       showSafeSnackbar(
         isComp ? 'compliment'.tr : 'paid'.tr,
         isComp ? 'compliment_offline_msg'.tr : 'payment_completed'.tr,

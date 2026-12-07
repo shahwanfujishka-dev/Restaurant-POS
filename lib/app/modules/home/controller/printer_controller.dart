@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:developer';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:collection/collection.dart';
@@ -9,6 +11,7 @@ import 'package:esc_pos_utils_plus/esc_pos_utils_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:get/get_core/src/get_main.dart';
 import 'package:get/get_instance/src/extension_instance.dart';
 import 'package:get/get_navigation/src/extension_navigation.dart';
@@ -216,9 +219,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   // Printable width in dots. 80mm = 576 (use 512 if your model is narrower).
   int get _dots => _paperSize == PaperSize.mm58 ? 384 : 576;
 
-  /// Lines to feed before the cut. Raise to 4-5 if the last line is clipped,
-  /// lower to 2 if there is too much blank paper.
-  static const int _cutFeedLines = 3;
+  // Leave clearance between the printed footer and the cutter.
+  static const int _cutFeedLines = 5;
 
   // ──────────────────────────────────────────────────────────────────────
   // Arabic support
@@ -227,9 +229,10 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     r'[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]',
   );
   bool _hasArabic(String s) => _arabicRe.hasMatch(s);
-  /// Anything the ESC/POS code page can't encode safely.
-  bool _needsRaster(String s) => s.runes.any((r) => r > 0x7F);
-  /// Rendered Arabic strips, so the same product name is drawn only once.
+  /// Use Flutter text shaping for characters outside printable ASCII.
+  bool _needsRaster(String s) => s.runes.any((r) => r < 0x20 || r > 0x7E);
+
+  /// Rendered strips, so the same product name is drawn only once.
   final Map<String, List<int>> _stripCache = {};
 
   /// CapabilityProfile.load() parses a JSON asset: do it once.
@@ -1642,7 +1645,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   }
 
   // ──────────────────────────────────────────────────────────────────────
-  // Raster strips (Arabic lines only)
+  // Raster strips
   // ──────────────────────────────────────────────────────────────────────
 
   /// Draws [lines] with Flutter's text engine (proper Arabic shaping + RTL)
@@ -1728,10 +1731,24 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           ..strokeWidth = 2,
       );
     }
-    final u = await rec.endRecording().toImage(w.toInt(), h);
-    final bd = await u.toByteData(format: ui.ImageByteFormat.rawRgba);
-    final px = bd!.buffer.asUint8List();
-    final iw = u.width, ih = u.height;
+    return _rasterBytes(rec.endRecording(), w.toInt(), h);
+  }
+
+  Future<List<int>> _rasterBytes(ui.Picture picture, int iw, int ih) async {
+    final ui.Image image;
+    try {
+      image = await picture.toImage(iw, ih);
+    } finally {
+      picture.dispose();
+    }
+    final ByteData? rgba;
+    try {
+      rgba = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    } finally {
+      image.dispose();
+    }
+    if (rgba == null) return const [];
+    final px = rgba.buffer.asUint8List(rgba.offsetInBytes, rgba.lengthInBytes);
     final wb = (iw + 7) >> 3;
 
     // last row that has any dark pixel (trims trailing blank rows)
@@ -1762,6 +1779,12 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     ];
   }
 
+  /// Print full-width images from the left edge, even after centered text.
+  Future<List<int>> _printStrip(Generator g, _L line) async => [
+    ...g.setStyles(const PosStyles(align: PosAlign.left)),
+    ...await _strip(line),
+  ];
+
   /// Cached single-line strip.
   Future<List<int>> _strip(_L l) async {
     final key = '${l.cacheKey}|$_dots';
@@ -1780,10 +1803,10 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   ];
 
   // ──────────────────────────────────────────────────────────────────────
-  // Byte-builder helpers (native text, Arabic lines become image strips)
+  // Byte-builder helpers
   // ──────────────────────────────────────────────────────────────────────
 
-  /// Two-column row. Native when Latin, small image strip when Arabic.
+  /// Two-column row with a bitmap fallback for non-ASCII text.
   /// [leftW] is the left column width out of 12.
   Future<List<int>> _line(
       Generator g,
@@ -1793,8 +1816,9 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         bool bold = false,
         double size = 24,
       }) async {
-    if (_hasArabic(left) || _hasArabic(right)) {
-      return _strip(
+    if (_needsRaster(left) || _needsRaster(right)) {
+      return _printStrip(
+        g,
         _L(left, right: right, bold: bold, size: size, leftFrac: leftW / 12),
       );
     }
@@ -1827,8 +1851,11 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         bool big = false,
         bool bold = false,
       }) async {
-    if (_hasArabic(text)) {
-      return _strip(_L(text, center: true, bold: bold, size: big ? 34 : 24));
+    if (_needsRaster(text)) {
+      return _printStrip(
+        g,
+        _L(text, center: true, bold: bold, size: big ? 34 : 24),
+      );
     }
     return g.text(
       text,
@@ -1840,32 +1867,90 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     );
   }
 
-  /// Receipt row: item name column + other columns. If the name is Arabic the
-  /// name goes on its own image strip and the numbers print below it.
+  /// Item name and values share a row in both text and bitmap output.
   Future<List<int>> _nameRow(
-      Generator g,
-      String name,
-      int nameW,
-      List<PosColumn> rest,
-      ) async {
-    if (_hasArabic(name)) {
+    Generator g,
+    String name,
+    int nameW,
+    List<PosColumn> rest, {
+    bool bold = false,
+    bool forceRaster = false,
+  }) async {
+    if (forceRaster || _needsRaster(name) || rest.any((c) => _needsRaster(c.text))) {
       TextAlign al(PosColumn c) => c.styles.align == PosAlign.right
           ? TextAlign.right
           : c.styles.align == PosAlign.center
           ? TextAlign.center
           : TextAlign.left;
-      return _strip(
-        _L('', cells: [
-          _Cell(name, nameW, TextAlign.left), // Arabic, left aligned in the Item column
+      return _printStrip(
+        g,
+        _L('', bold: bold, cells: [
+          _Cell(name, nameW, TextAlign.left),
           ...rest.map((c) => _Cell(c.text, c.width, al(c))),
         ]),
       );
     }
-    return g.row([PosColumn(text: name, width: nameW), ...rest]);
+    return g.row([
+      PosColumn(text: name, width: nameW, styles: PosStyles(bold: bold)),
+      ...rest,
+    ]);
+  }
+
+  Future<List<int>> _branchLogoBytes(Generator g) async {
+    final uri = Uri.tryParse(AppState.branchPhotoUrl ?? '');
+    if (uri == null ||
+        (uri.scheme != 'https' && uri.scheme != 'http') ||
+        uri.host.isEmpty) {
+      return const [];
+    }
+
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    ui.Image? logo;
+    try {
+      final file = await DefaultCacheManager()
+          .getSingleFile(uri.toString())
+          .timeout(const Duration(seconds: 3));
+      buffer = await ui.ImmutableBuffer.fromUint8List(await file.readAsBytes());
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      final dots = _dots;
+      final scale = math.min(
+        1.0,
+        math.min(dots / 2 / descriptor.width, 160 / descriptor.height),
+      );
+      final width = math.max(1, (descriptor.width * scale).round());
+      final height = math.max(1, (descriptor.height * scale).round());
+      codec = await descriptor.instantiateCodec(
+        targetWidth: width,
+        targetHeight: height,
+      );
+      logo = (await codec.getNextFrame()).image;
+
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.drawColor(Colors.white, BlendMode.src);
+      canvas.drawImage(logo, Offset((dots - width) / 2, 0), Paint());
+      final bytes = await _rasterBytes(recorder.endRecording(), dots, height);
+      if (bytes.isEmpty) return const [];
+      return [
+        ...g.setStyles(const PosStyles(align: PosAlign.left)),
+        ...bytes,
+        ...g.emptyLines(1),
+      ];
+    } catch (error) {
+      log('Receipt logo unavailable (${error.runtimeType})');
+      return const [];
+    } finally {
+      logo?.dispose();
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
   }
 
   Future<List<int>> _headerBytes(Generator g) async {
-    List<int> b = [];
+    List<int> b = [...await _branchLogoBytes(g)];
     b += await _textLine(g, AppState.branchName, big: true);
     b += await _textLine(g, AppState.branchAddress);
     b += await _textLine(g, "Ph:${AppState.branchPhNo}");
@@ -2083,6 +2168,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     final receiptItems = _mergeItemsByProduct(
       order.items.where((i) => !i.isRemoved && i.quantity > 0),
       preserveAddonPrices: true,
+      preserveNotes: false,
     );
 
     for (final item in receiptItems.values) {
@@ -2137,9 +2223,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         }
       }
 
-      if (item.notes.isNotEmpty) {
-        b += await _line(g, "   NOTE: ${item.notes}", "");
-      }
     }
 
     final double finalSubTotal = (order.subTotal > 0)
@@ -2223,13 +2306,14 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       b += _upiQrBytes(g, amount: netTotal, note: invoiceLabel);
     }
 
-    b += g.text("Thank You!", styles: const PosStyles(align: PosAlign.center));
-    b += g.text(
-      "We truly appreciate your visit.",
-      styles: const PosStyles(
-        align: PosAlign.center,
-      ),
-    );
+    const footerStyle = PosStyles(align: PosAlign.center);
+    b += g.text('Thank You!', styles: footerStyle);
+    if (_paperSize == PaperSize.mm58) {
+      b += g.text('We truly appreciate', styles: footerStyle);
+      b += g.text('your visit.', styles: footerStyle);
+    } else {
+      b += g.text('We truly appreciate your visit.', styles: footerStyle);
+    }
     b += _cutTight();
     return b;
   }
@@ -2328,14 +2412,14 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     return map.values.toList();
   }
 
-  /// Groups items by product.id + unit.
-  Map<String, OrderItem> _mergeItemsByProduct(
+  Map<(String, int, String), OrderItem> _mergeItemsByProduct(
     Iterable<OrderItem> items, {
     bool preserveAddonPrices = false,
+    bool preserveNotes = true,
   }) {
-    final map = <String, OrderItem>{};
+    final map = <(String, int, String), OrderItem>{};
     for (final i in items) {
-      final k = '${i.product.id}_${i.unitId ?? i.unit.unitId}';
+      final k = (i.product.id, i.unitId ?? i.unit.unitId, preserveNotes ? i.notes : '');
       final existing = map[k];
       if (existing == null) {
         map[k] = _copyItem(
@@ -2354,7 +2438,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           existing,
           quantity: existing.quantity + i.quantity,
           selectedAddons: combinedAddons,
-          notes: existing.notes.isNotEmpty ? existing.notes : i.notes,
         );
       }
     }
@@ -2483,7 +2566,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
             );
             debugPrint("⬇️ ${-diff} removed ${oldItem.product.name}");
           } else {
-            // Same main item quantity, but addons or note changed
+            // Same main item quantity, but addons changed
             if (addedAddons.isNotEmpty) {
               itemsToPrint.add(
                 _copyItem(
@@ -2505,16 +2588,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
               );
               debugPrint("➖ Addons removed from ${oldItem.product.name}: ${removedAddons.map((a) => a.name).join(', ')}");
             }
-            if (newItem.notes != oldItem.notes && addedAddons.isEmpty && removedAddons.isEmpty) {
-              itemsToPrint.add(
-                _copyItem(
-                  newItem,
-                  quantity: newItem.quantity,
-                  selectedAddons: [],
-                ),
-              );
-              debugPrint("📝 NOTE CHANGED: ${newItem.product.name}");
-            }
           }
         }
       }
@@ -2527,6 +2600,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         status: isUpdate ? 'Modified' : 'Original',
         checkConnections: true,
         includeReceipt: includeReceipt,
+        allowPartialRouting: true,
         onMissingAssignment: onMissingAssignment,
       );
     }
@@ -2541,13 +2615,24 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     _lastKotPrint.removeWhere(
           (_, t) => now.difference(t) > const Duration(minutes: 1),
     );
-    final sig =
-        '${order.id}|${order.invNo}|'
-        '${itemsToPrint.map((i) => '${i.product.id}:${i.quantity}:${i.isRemoved}').join(',')}';
+    final sig = jsonEncode([
+      order.id,
+      order.invNo,
+      for (final item in itemsToPrint)
+        [
+          item.product.id,
+          item.unitId ?? item.unit.unitId,
+          item.quantity,
+          item.isRemoved,
+          item.notes,
+          for (final addon in item.selectedAddons)
+            [addon.prdId, addon.unitId, addon.quantity.value],
+        ],
+    ]);
     final last = _lastKotPrint[sig];
     if (suppressDuplicates && last != null &&
         now.difference(last) < const Duration(seconds: 3)) {
-      debugPrint("⚠️ Duplicate KOT call suppressed: $sig");
+      debugPrint("⚠️ Duplicate KOT call suppressed for order ${order.id}");
       return true;
     }
     debugPrint("📋 Total items to print: ${itemsToPrint.length}");
@@ -2555,6 +2640,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       order,
       itemsToPrint,
       status: isUpdate ? "Modified" : "Original",
+      allowPartialRouting: true,
       onMissingAssignment: onMissingAssignment,
     );
     if (printed && suppressDuplicates) _lastKotPrint[sig] = now;
@@ -2679,6 +2765,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         required String status,
         bool checkConnections = false,
         bool includeReceipt = false,
+        bool allowPartialRouting = false,
         void Function(String message)? onMissingAssignment,
       }) async {
     debugPrint("📍 DISTRIBUTING - Status: $status, Items: ${items.length}");
@@ -2696,8 +2783,9 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       onMissingAssignment?.call(missingAssignment);
     }
 
+    final canPrintPartial = allowPartialRouting && groups.isNotEmpty;
     if (checkConnections) {
-      if (missingAssignment != null) {
+      if (missingAssignment != null && !canPrintPartial) {
         showSafeSnackbar(
           'Kitchen printer required',
           missingAssignment,
@@ -2783,12 +2871,13 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         if (missingAssignment != null) missingAssignment,
         ...failedPrinters,
       ].join('\n');
+      final anyPrinted = groups.length > failedPrinters.length;
       showSafeSnackbar(
-        'Kitchen ticket not printed',
+        anyPrinted ? 'Kitchen tickets partially printed' : 'Kitchen ticket not printed',
         msg,
         duration: const Duration(seconds: 6),
       );
-      return false;
+      return canPrintPartial && failedPrinters.isEmpty;
     }
 
     return true;
@@ -2842,6 +2931,24 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       );
     }
 
+    // Use native rows on mobile to keep ASCII items out of the raster stream.
+    Future<List<int>> itemRow(String name, String quantity, {bool bold = false}) {
+      return _nameRow(
+        g,
+        name,
+        8,
+        [
+          PosColumn(
+            text: quantity,
+            width: 4,
+            styles: PosStyles(align: PosAlign.right, bold: bold),
+          ),
+        ],
+        bold: bold,
+        forceRaster: !Platform.isAndroid && !Platform.isIOS,
+      );
+    }
+
     Future<void> section(List<OrderItem> list, {required bool removed}) async {
       if (list.isEmpty) return;
 
@@ -2864,24 +2971,12 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         ),
       );
       b += g.text(_dbl, styles: const PosStyles(bold: true));
-      b += g.row([
-        PosColumn(
-          text: "Item",
-          width: 8,
-          styles: PosStyles(bold: removed),
-        ),
-        PosColumn(
-          text: qtyTitle,
-          width: 4,
-          styles: PosStyles(align: PosAlign.right, bold: removed),
-        ),
-      ]);
+      b += await itemRow("Item", qtyTitle, bold: removed);
       b += g.text(_hr);
 
       for (final item in list) {
         if (item.quantity > 0) {
-          b += await _line(
-            g,
+          b += await itemRow(
             item.product.name,
             "${item.quantity} ${item.unit.unitDisplay}",
             bold: removed,
@@ -2900,8 +2995,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         }
         for (final addon in item.selectedAddons) {
           if (addon.quantity.value <= 0) continue;
-          b += await _line(
-            g,
+          b += await itemRow(
             "  ${removed ? '-' : '+'} ${addon.name}",
             "${addon.quantity.value} ${addon.unitDisplay}",
           );
@@ -2916,6 +3010,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     if (status == "Modified") {
       final activeMerged = _mergeItemsByProduct(
         order.items.where((i) => !i.isRemoved && i.quantity > 0),
+        preserveNotes: false,
       );
       if (activeMerged.isNotEmpty) {
         b += g.text(_hr);
@@ -2926,16 +3021,15 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
             bold: true,
           ),
         );
+        b += g.setStyles(const PosStyles(align: PosAlign.left));
         for (final item in activeMerged.values) {
-          b += await _line(
-            g,
+          b += await itemRow(
             item.product.name,
             "${item.quantity} ${item.unit.unitDisplay}",
           );
           for (final addon in item.selectedAddons) {
             if (addon.quantity.value <= 0) continue;
-            b += await _line(
-              g,
+            b += await itemRow(
               "  * ${addon.name}",
               "${addon.quantity.value} ${addon.unitDisplay}",
             );

@@ -8,7 +8,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.restaurant_pos"
+    namespace = "com.restaurant.pos"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 

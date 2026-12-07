@@ -14,6 +14,8 @@ class LoginTabletView extends GetView<AuthController> {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final supportsManualCode =
+        Platform.isWindows || Platform.isMacOS || Platform.isLinux;
     return Scaffold(
       backgroundColor: colors.bg,
       body: Row(
@@ -69,16 +71,7 @@ class LoginTabletView extends GetView<AuthController> {
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
                                   GestureDetector(
-                                    onTap: () async {
-                                      final result = await Get.toNamed(
-                                        '/qr-scanner',
-                                      );
-
-                                      if (result != null &&
-                                          result is Map<String, dynamic>) {
-                                        controller.updateBranchConfig(result);
-                                      }
-                                    },
+                                    onTap: controller.scanBranch,
                                     child: Container(
                                       padding: const EdgeInsets.all(12),
                                       decoration: BoxDecoration(
@@ -93,10 +86,9 @@ class LoginTabletView extends GetView<AuthController> {
                                       ),
                                     ),
                                   ),
-                                  if (!controller.isVerified.value &&
-                                      (Platform.isWindows ||
-                                          Platform.isMacOS ||
-                                          Platform.isLinux)) ...[
+                                  if (supportsManualCode &&
+                                      (!controller.isVerified.value ||
+                                          controller.isEditingBranchCode.value)) ...[
                                     SizedBox(width: 5.w),
                                     SizedBox(
                                       width: 50.w,
@@ -160,8 +152,11 @@ class LoginTabletView extends GetView<AuthController> {
                                           size: 16,
                                           color: Colors.green,
                                         ),
-                                        onPressed: () =>
-                                            controller.isVerified.value = false,
+                                        onPressed: supportsManualCode
+                                            ? () {
+                                                controller.isEditingBranchCode.toggle();
+                                              }
+                                            : controller.scanBranch,
                                       ),
                                     ],
                                   ),

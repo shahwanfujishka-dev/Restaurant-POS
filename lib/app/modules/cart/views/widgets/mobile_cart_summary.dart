@@ -219,7 +219,7 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
                     ? null
                     : () => submitCartOrder(
                         controller: controller,
-                        destination: Routes.ORDER_TYPE,
+                        destination: Routes.HOME,
                         validateClient: true,
                       ),
               ),
@@ -236,7 +236,7 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
                         ? null
                         : () => submitCartOrder(
                             controller: controller,
-                            destination: Routes.ORDER_TYPE,
+                            destination: Routes.HOME,
                             isDraft: true,
                             validateClient: true,
                           ),
@@ -249,7 +249,7 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
                         ? null
                         : () => submitCartOrder(
                             controller: controller,
-                            destination: Routes.ORDER_TYPE,
+                            destination: Routes.HOME,
                             shouldPrintReceipt: true,
                             validateClient: true,
                           ),

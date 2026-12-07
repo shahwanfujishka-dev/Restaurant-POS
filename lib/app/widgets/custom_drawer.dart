@@ -10,7 +10,6 @@ class AppDrawer extends StatefulWidget {
   final String? avatarUrl;
   final VoidCallback onLogout;
   final VoidCallback onSettings;
-  final VoidCallback? onChangeOrderType;
   final VoidCallback onToggleLanguage;
   final bool isArabic;
 
@@ -20,7 +19,6 @@ class AppDrawer extends StatefulWidget {
     this.avatarUrl,
     required this.onLogout,
     required this.onSettings,
-    required this.onChangeOrderType,
     required this.onToggleLanguage,
     required this.isArabic,
   });
@@ -33,7 +31,7 @@ class _AppDrawerState extends State<AppDrawer>
     with SingleTickerProviderStateMixin {
   late AnimationController _ctrl;
 
-  static const _itemCount = 7; // header + divider + 4 tiles + logout
+  static const _itemCount = 6; // header + divider + 3 tiles + logout
   final List<Animation<double>> _fades = [];
   final List<Animation<Offset>> _slides = [];
 
@@ -136,25 +134,9 @@ class _AppDrawerState extends State<AppDrawer>
 
           SizedBox(height: 6.h),
 
-          if (widget.onChangeOrderType != null)
-            _Anim(
-              fade: _fades[2],
-              slide: _slides[2],
-              child: _MenuTile(
-                icon: Icons.swap_horiz_rounded,
-                label: 'change_order_type'.tr,
-                accent: AppTheme.accentTeal,
-                dc: dc,
-                onTap: () {
-                  Get.back();
-                  widget.onChangeOrderType?.call();
-                },
-              ),
-            ),
-
           _Anim(
-            fade: _fades[3],
-            slide: _slides[3],
+            fade: _fades[2],
+            slide: _slides[2],
             child: _MenuTile(
               icon: Icons.tune_rounded,
               label: 'settings'.tr,
@@ -169,8 +151,8 @@ class _AppDrawerState extends State<AppDrawer>
 
           if (AppState.cmpTaxType == 1)
             _Anim(
-              fade: _fades[4],
-              slide: _slides[4],
+              fade: _fades[3],
+              slide: _slides[3],
               child: _LangTile(
                 label: 'language'.tr,
                 isArabic: widget.isArabic,
@@ -180,16 +162,16 @@ class _AppDrawerState extends State<AppDrawer>
             ),
 
           _Anim(
-            fade: _fades[5],
-            slide: _slides[5],
+            fade: _fades[4],
+            slide: _slides[4],
             child: _ThemeTile(dc: dc),
           ),
 
           const Spacer(),
 
           _Anim(
-            fade: _fades[6],
-            slide: _slides[6],
+            fade: _fades[5],
+            slide: _slides[5],
             child: _LogoutTile(dc: dc, onTap: widget.onLogout),
           ),
 

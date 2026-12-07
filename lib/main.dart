@@ -5,10 +5,12 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
+import 'package:path/path.dart' show join;
 import 'package:sqflite/sqflite.dart' as mobile_sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'app/data/services/api_debug_log.dart';
@@ -73,14 +75,20 @@ void main() async {
 
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
+  final databasesPath =
+      legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath();
+  const inspectPlaintext = kDebugMode &&
+      bool.fromEnvironment('POS_INSPECT_PLAINTEXT_DB', defaultValue: true);
   DatabaseHelper.configureDatabasesDirectory(
-    legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath(),
-    inspectPlaintextInDebug: true,
+    kDebugMode && !inspectPlaintext
+        ? join(databasesPath, 'debug-encrypted')
+        : databasesPath,
+    inspectPlaintextInDebug: inspectPlaintext,
   );
 
   try {
     await DatabaseHelper.instance.rollbackInterruptedRecovery();
-    if (!kDebugMode && AppState.databaseRecoveryRequested) {
+    if (DatabaseHelper.supportsRecovery && AppState.databaseRecoveryRequested) {
       await crashReporting;
       runApp(DatabaseRecoveryApp(
         allowContinue: true,
@@ -302,6 +310,8 @@ class MyApp extends StatelessWidget {
                 ? ThemeMode.dark
                 : ThemeMode.light,
             translations: AppTranslations(),
+            localizationsDelegates: GlobalMaterialLocalizations.delegates,
+            supportedLocales: const [Locale('en', 'US'), Locale('ar', 'AR')],
             locale: initialLocale,
             fallbackLocale: const Locale('en', 'US'),
             defaultTransition: Transition.fade,

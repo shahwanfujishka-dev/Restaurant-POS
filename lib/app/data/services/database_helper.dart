@@ -39,6 +39,8 @@ class DatabaseHelper {
   final bool _isMasterStaging;
   Future<Database>? _stagingDatabase;
 
+  static const productSyncCheckpointPrefix = 'master_product_sync_time:';
+
   static const _catalogTables = [
     'categories',
     'products',
@@ -84,6 +86,16 @@ class DatabaseHelper {
             insertMissing: true,
           );
         }
+        if (!fullRefresh) {
+          await _copyMasterRows(snapshot, txn, 'customers');
+        }
+        // A price group, category or favorite can disappear from the catalog.
+        // Its next request must start fresh if it becomes available again.
+        await txn.delete(
+          'app_settings',
+          where: 'key GLOB ?',
+          whereArgs: ['$productSyncCheckpointPrefix*'],
+        );
         await _copyMasterRows(snapshot, txn, 'app_settings');
         checkSession();
       });
@@ -100,16 +112,38 @@ class DatabaseHelper {
     }
   }
 
+  Future<void> seedMasterTable(
+    String table, {
+    String? where,
+    List<Object?>? whereArgs,
+  }) async {
+    final live = await instance.database;
+    final staging = await database;
+    await staging.transaction(
+      (txn) => _copyMasterRows(
+        live,
+        txn,
+        table,
+        where: where,
+        whereArgs: whereArgs,
+      ),
+    );
+  }
+
   Future<void> _copyMasterRows(
     Database source,
     Transaction target,
     String table, {
     bool insertMissing = false,
+    String? where,
+    List<Object?>? whereArgs,
   }) async {
     const pageSize = 500;
     for (int offset = 0; ; offset += pageSize) {
       final rows = await source.query(
         table,
+        where: where,
+        whereArgs: whereArgs,
         orderBy: 'rowid',
         limit: pageSize,
         offset: offset,
@@ -139,6 +173,8 @@ class DatabaseHelper {
     _inspectPlaintextDatabase = kDebugMode && inspectPlaintextInDebug;
     _databasesDirectory = _inspectPlaintextDatabase ? join(path, 'debug') : path;
   }
+
+  static bool get supportsRecovery => !_inspectPlaintextDatabase;
 
   Future<Database> get database async {
     if (_isMasterStaging) {
@@ -225,18 +261,38 @@ class DatabaseHelper {
   /// Publishes a verified, independent SQLCipher snapshot in one of two slots.
   Future<void> backupLocalDatabase({bool force = false}) async {
     if (_isMasterStaging || _inspectPlaintextDatabase) return;
-    final pending = _backupInProgress;
-    if (pending != null) {
-      await pending;
-      if (!force) return;
-      return backupLocalDatabase(force: true);
-    }
-    final backup = _backupLocalDatabase(force: force);
-    _backupInProgress = backup;
+    await _runBackupOperation(() => _backupLocalDatabase(force: force));
+  }
+
+  Future<void> _runBackupOperation(Future<void> Function() operation) async {
+    final previous = _backupInProgress;
+    final pending = () async {
+      if (previous != null) {
+        // The previous caller reports its own failure.
+        await previous.catchError((Object _) {});
+      }
+      const delays = [Duration(milliseconds: 250), Duration(seconds: 1)];
+      for (var attempt = 0; ; attempt++) {
+        try {
+          await operation();
+          return;
+        } on DatabaseException catch (error) {
+          final code = error.getResultCode();
+          final primaryCode = code == null ? null : code & 0xff;
+          // SQLITE_BUSY (5) and SQLITE_LOCKED (6) can be transient.
+          if ((primaryCode != 5 && primaryCode != 6) ||
+              attempt == delays.length) {
+            rethrow;
+          }
+          await Future<void>.delayed(delays[attempt]);
+        }
+      }
+    }();
+    _backupInProgress = pending;
     try {
-      await backup;
+      await pending;
     } finally {
-      _backupInProgress = null;
+      if (identical(_backupInProgress, pending)) _backupInProgress = null;
     }
   }
 
@@ -282,28 +338,58 @@ class DatabaseHelper {
   Future<void> archiveCompletedOrderDays({
     required int openingMinutes,
     required DateTime now,
+    bool debugFiveMinuteWindows = false,
   }) async {
     if (_isMasterStaging || _inspectPlaintextDatabase) return;
     if (openingMinutes < 0 || openingMinutes >= 24 * 60) {
       throw ArgumentError.value(openingMinutes, 'openingMinutes');
     }
+    await _runBackupOperation(
+      () => _archiveCompletedOrderDays(
+        openingMinutes: openingMinutes,
+        now: now,
+        useTestWindows: kDebugMode && debugFiveMinuteWindows,
+      ),
+    );
+  }
 
+  Future<void> _archiveCompletedOrderDays({
+    required int openingMinutes,
+    required DateTime now,
+    required bool useTestWindows,
+  }) async {
     final path = (await database).path;
     final key = await _loadOrCreateEncryptionKey(path);
-    final directory = Directory(join(dirname(path), 'daily-order-backups'));
+    final directory = Directory(
+      join(dirname(path), useTestWindows ? 'test-order-backups' : 'daily-order-backups'),
+    );
     // SQLite treats unzoned timestamps as written. Convert explicitly zoned
     // timestamps to local wall time before applying the opening-time offset.
     const timestamp = 'COALESCE(NULLIF(o.created_at, \'\'), o.updated_at)';
+    const hasZone = '''
+      upper(substr($timestamp, -1)) = 'Z'
+      OR instr(substr($timestamp, 11), '+') > 0
+      OR instr(substr($timestamp, 11), '-') > 0
+    ''';
     const businessDay = '''
-      date(CASE
-        WHEN upper(substr($timestamp, -1)) = 'Z'
-          OR instr(substr($timestamp, 11), '+') > 0
-          OR instr(substr($timestamp, 11), '-') > 0
+      date(CASE WHEN $hasZone
         THEN datetime($timestamp, 'localtime')
         ELSE $timestamp
       END, ?)
     ''';
-    final offset = '-$openingMinutes minutes';
+    const utcSeconds = '''
+      CAST(CASE WHEN $hasZone
+        THEN strftime('%s', $timestamp)
+        ELSE strftime('%s', $timestamp, 'utc')
+      END AS INTEGER)
+    ''';
+    const windowSeconds = 5 * 60;
+    final period = useTestWindows
+        ? "strftime('%Y-%m-%dT%H-%M-00Z', "
+            "$utcSeconds - (($utcSeconds % $windowSeconds + $windowSeconds) "
+            "% $windowSeconds), 'unixepoch')"
+        : businessDay;
+    final periodArgs = useTestWindows ? <String>[] : ['-$openingMinutes minutes'];
     final localNow = now.toLocal();
     final opening = DateTime(
       localNow.year,
@@ -315,23 +401,33 @@ class DatabaseHelper {
     final currentDay = localNow.isBefore(opening)
         ? DateTime(opening.year, opening.month, opening.day - 1)
         : opening;
-    final currentDate = currentDay.toIso8601String().substring(0, 10);
+    final currentWindow = now.toUtc();
+    final currentPeriod = useTestWindows
+        ? DateTime.utc(
+            currentWindow.year,
+            currentWindow.month,
+            currentWindow.day,
+            currentWindow.hour,
+            currentWindow.minute ~/ 5 * 5,
+          ).toIso8601String().substring(0, 19).replaceAll(':', '-') + 'Z'
+        : currentDay.toIso8601String().substring(0, 10);
     final source = await _openBackupConnection(path, key);
     try {
       final days = await source.rawQuery('''
-        SELECT DISTINCT $businessDay AS business_date
+        SELECT DISTINCT $period AS archive_period
         FROM orders o
-        WHERE business_date < ? AND ($_needsLiveAcknowledgement)
-        ORDER BY business_date
-      ''', [offset, currentDate]);
+        WHERE archive_period < ? AND ($_needsLiveAcknowledgement)
+        ORDER BY archive_period
+      ''', [...periodArgs, currentPeriod]);
       if (days.isEmpty) return;
 
       await directory.create(recursive: true);
       for (final row in days) {
-        final day = row['business_date'] as String;
-        final destination = File(
-          join(directory.path, 'orders-${day}_open-$openingMinutes.db'),
-        );
+        final archivedPeriod = row['archive_period'] as String;
+        final fileName = useTestWindows
+            ? 'orders-$archivedPeriod.db'
+            : 'orders-${archivedPeriod}_open-$openingMinutes.db';
+        final destination = File(join(directory.path, fileName));
         if (await destination.exists()) continue;
         final temporary = await directory.createTemp('.pending-');
         try {
@@ -364,8 +460,8 @@ class DatabaseHelper {
 
               await txn.execute('''
                 INSERT INTO daily_archive.orders
-                SELECT o.* FROM main.orders o WHERE $businessDay = ?
-              ''', [offset, day]);
+                SELECT o.* FROM main.orders o WHERE $period = ?
+              ''', [...periodArgs, archivedPeriod]);
               for (final table in tables.skip(1)) {
                 await txn.execute('''
                   INSERT INTO daily_archive.$table
@@ -384,7 +480,12 @@ class DatabaseHelper {
               ''');
               await txn.rawInsert(
                 'INSERT INTO daily_archive.archive_metadata VALUES (?, ?, ?, ?)',
-                [1, day, openingMinutes, now.toUtc().toIso8601String()],
+                [
+                  1,
+                  archivedPeriod.substring(0, 10),
+                  useTestWindows ? 0 : openingMinutes,
+                  now.toUtc().toIso8601String(),
+                ],
               );
             });
           } finally {
@@ -419,16 +520,7 @@ class DatabaseHelper {
   Future<void> clearAcknowledgedOrderBackups() async {
     if (_isMasterStaging || _inspectPlaintextDatabase) return;
     final cutoff = DateTime.now();
-    while (_backupInProgress != null) {
-      await _backupInProgress;
-    }
-    final cleanup = _clearAcknowledgedOrderBackups(cutoff);
-    _backupInProgress = cleanup;
-    try {
-      await cleanup;
-    } finally {
-      _backupInProgress = null;
-    }
+    await _runBackupOperation(() => _clearAcknowledgedOrderBackups(cutoff));
   }
 
   Future<void> _clearAcknowledgedOrderBackups(DateTime cutoff) async {
@@ -648,6 +740,68 @@ class DatabaseHelper {
     }
   }
 
+  static const _recoveryHoldPrefix = 'recovery_hold:';
+
+  Future<bool> isRecoveredOrderHeld(String orderId) async {
+    if (orderId.isEmpty) return false;
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT 1 FROM app_settings s
+      WHERE s.key = ?
+         OR s.key IN (
+           SELECT ? || uuid FROM orders WHERE server_id = ?
+         )
+      LIMIT 1
+    ''', ['$_recoveryHoldPrefix$orderId', _recoveryHoldPrefix, orderId]);
+    return rows.isNotEmpty;
+  }
+
+  Future<List<Map<String, Object?>>> getRecoveredOrdersForReview() async {
+    final db = await database;
+    return db.rawQuery('''
+      SELECT substr(s.key, ?) AS uuid, o.branch_inv, o.inv_no, o.server_id,
+             o.created_at,
+             (SELECT COUNT(*) FROM payments p
+              WHERE p.is_synced IS NOT 1
+                AND (p.order_uuid = substr(s.key, ?) OR p.order_uuid = o.server_id))
+               AS pending_payments
+      FROM app_settings s
+      LEFT JOIN orders o ON s.key = ? || o.uuid
+      WHERE s.key GLOB ?
+      ORDER BY o.created_at, s.key
+    ''', [
+      _recoveryHoldPrefix.length + 1,
+      _recoveryHoldPrefix.length + 1,
+      _recoveryHoldPrefix,
+      '$_recoveryHoldPrefix*',
+    ]);
+  }
+
+  Future<void> releaseRecoveredOrderForSync(String uuid) async {
+    final db = await database;
+    await db.delete(
+      'app_settings',
+      where: 'key = ?',
+      whereArgs: ['$_recoveryHoldPrefix$uuid'],
+    );
+  }
+
+  Future<void> _holdRecoveredSales(Database db) async {
+    await db.rawInsert('''
+      INSERT OR IGNORE INTO app_settings (key, value)
+      SELECT ? || uuid, 'pending review'
+      FROM orders WHERE is_synced IS NOT 1 OR hub_synced IS NOT 1
+      UNION
+      SELECT ? || COALESCE(
+        (SELECT uuid FROM orders WHERE uuid = p.order_uuid LIMIT 1),
+        (SELECT uuid FROM orders WHERE server_id = p.order_uuid LIMIT 1),
+        p.order_uuid
+      ), 'pending review'
+      FROM payments p WHERE p.is_synced IS NOT 1
+        AND p.order_uuid IS NOT NULL AND p.order_uuid != ''
+    ''', [_recoveryHoldPrefix, _recoveryHoldPrefix]);
+  }
+
   static const _recoverySidecars = ['-wal', '-shm', '-journal'];
   static const _recoveryFiles = ['', ..._recoverySidecars];
   bool _restoreInProgress = false;
@@ -655,6 +809,7 @@ class DatabaseHelper {
   Future<void> restoreRecoverySnapshot(
     File source, {
     bool allowUnverifiedCurrent = false,
+    bool holdPendingSalesForReview = false,
   }) async {
     if (_inspectPlaintextDatabase) {
       throw StateError('Recovery is unavailable in plaintext inspection mode.');
@@ -679,8 +834,8 @@ class DatabaseHelper {
       try {
         final candidate = await source.copy(join(staging.path, 'candidate.db'));
         final summary = await verifyRecoverySnapshot(candidate);
-        if (summary.pending != 0) {
-          throw StateError('This backup has records that need reconciliation.');
+        if (summary.pending != 0 && !holdPendingSalesForReview) {
+          throw StateError('Confirm that recovered sales will be held for review.');
         }
         final stagedDatabase = await _openAppDatabase(
           candidate.path,
@@ -688,6 +843,7 @@ class DatabaseHelper {
         );
         try {
           await _checkStartupIntegrity(stagedDatabase);
+          if (summary.pending != 0) await _holdRecoveredSales(stagedDatabase);
           final mode = await stagedDatabase.rawQuery('PRAGMA journal_mode = DELETE');
           if (mode.single.values.single != 'delete') {
             throw StateError('The staged database could not be consolidated.');
@@ -791,7 +947,10 @@ class DatabaseHelper {
     if (_inspectPlaintextDatabase) return null;
     final dbDirectory =
         _databasesDirectory ?? await databaseFactoryFfi.getDatabasesPath();
-    const backupFolders = ['daily-order-backups'];
+    const backupFolders = [
+      'daily-order-backups',
+      if (kDebugMode) 'test-order-backups',
+    ];
     File? latest;
     DateTime? latestModified;
     for (final folder in backupFolders) {
@@ -2235,11 +2394,29 @@ CREATE TABLE orders (
           final oldPayload = row['payload'] as String? ?? '';
           final hasDetail = oldPayload.contains('"sales_order_sub"') ||
               oldPayload.contains('"sale_items"');
-          final sameTotal = rawTotal != null &&
+          final sameTotal = rawTotal == null ||
               (_toDouble(row['total_amount']) - _toDouble(rawTotal)).abs() < 1.0;
 
           final toWrite = Map<String, dynamic>.of(values);
-          if (hasDetail && sameTotal) toWrite.remove('payload'); // keep items
+          if (hasDetail && sameTotal) {
+            toWrite.remove('payload');
+            final captainName = json['agent_name']?.toString().trim() ?? '';
+            final captainId = json['sale_agent'];
+            if (captainName.isNotEmpty || captainId != null) {
+              try {
+                final stored = jsonDecode(oldPayload);
+                if (stored is Map) {
+                  toWrite['payload'] = jsonEncode({
+                    ...stored,
+                    if (captainName.isNotEmpty) 'agent_name': captainName,
+                    if (captainId != null) 'sale_agent': captainId,
+                  });
+                }
+              } on FormatException {
+                toWrite['payload'] = values['payload'];
+              }
+            }
+          }
 
           await txn.update('orders', toWrite, where: 'uuid = ?', whereArgs: [row['uuid']]);
         } else {
@@ -2628,11 +2805,16 @@ CREATE TABLE orders (
     required bool usesHub,
     bool keepPendingSales = false,
     bool clearBranch = false,
+    int? confirmedDiscardCount,
   }) async {
     final db = await database;
     return db.transaction((txn) async {
       final pending = await _countPendingSales(txn, usesHub: usesHub);
-      if (pending > 0 && (clearBranch || !keepPendingSales)) return pending;
+      final discardPending = pending > 0 && pending == confirmedDiscardCount;
+      if (pending > 0 && !discardPending && (clearBranch || !keepPendingSales)) {
+        return pending;
+      }
+      final preservePending = pending > 0 && !discardPending;
 
       final tables = await txn.query(
         'sqlite_master',
@@ -2642,7 +2824,7 @@ CREATE TABLE orders (
       );
       const printerTables = {'token_printer_assignments', 'category_printers'};
       const salesTables = ['order_items', 'payments', 'orders'];
-      if (pending == 0) {
+      if (!preservePending) {
         for (final table in salesTables) {
           await txn.delete(table);
         }
@@ -2659,7 +2841,7 @@ CREATE TABLE orders (
             if (!clearBranch) ...['receipt_printer_*', 'receipt_paper_width'],
             'local_inv_seq_*',
             'local_so_seq_*',
-            if (pending > 0) ...['sync_step1_*', 'reserved_inv_*'],
+            if (preservePending) ...['sync_step1_*', 'reserved_inv_*'],
           ];
           await txn.delete(
             name,
@@ -2670,7 +2852,7 @@ CREATE TABLE orders (
           await txn.delete(name);
         }
       }
-      return pending;
+      return preservePending ? pending : 0;
     });
   }
 
@@ -2774,11 +2956,14 @@ CREATE TABLE orders (
   }
 
   Future<List<Map<String, dynamic>>> getCategories() async {
-    final db = await instance.database;
+    final db = await database;
     return await db.query('categories', orderBy: 'sort_order ASC');
   }
 
-  Future<void> insertProducts(List<Map<String, dynamic>> products) async {
+  Future<void> insertProducts(
+    List<Map<String, dynamic>> products, {
+    bool insertMissing = false,
+  }) async {
     final db = await database;
     await db.transaction((txn) async {
       final batch = txn.batch();
@@ -2786,7 +2971,9 @@ CREATE TABLE orders (
         batch.insert(
           'products',
           prod,
-          conflictAlgorithm: ConflictAlgorithm.replace,
+          conflictAlgorithm: insertMissing
+              ? ConflictAlgorithm.ignore
+              : ConflictAlgorithm.replace,
         );
       }
       await batch.commit(noResult: true);

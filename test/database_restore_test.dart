@@ -53,5 +53,49 @@ void main() {
     await helper.restoreRecoverySnapshot(snapshot);
     expect(await helper.getSetting('restore_test'), 'snapshot');
     expect(await marker.exists(), isFalse);
+
+    final restored = await helper.database;
+    await restored.insert('orders', {
+      'uuid': 'recovered-order',
+      'server_id': '42',
+      'is_synced': 1,
+    });
+    await restored.insert('orders', {'uuid': 'pending-order', 'is_synced': 0});
+    await restored.insert('payments', {
+      'order_uuid': 'recovered-order',
+      'amount': 15,
+      'is_synced': 0,
+    });
+    await helper.backupLocalDatabase(force: true);
+    final pendingSnapshot = (await helper.findRecoverySnapshots())
+        .singleWhere((file) => file.path != snapshot.path);
+    await restored.close();
+    await live.writeAsString('simulated corruption', flush: true);
+
+    await expectLater(
+      helper.restoreRecoverySnapshot(pendingSnapshot, allowUnverifiedCurrent: true),
+      throwsStateError,
+    );
+    await helper.restoreRecoverySnapshot(
+      pendingSnapshot,
+      allowUnverifiedCurrent: true,
+      holdPendingSalesForReview: true,
+    );
+    expect(await helper.isRecoveredOrderHeld('pending-order'), isTrue);
+    expect(await helper.isRecoveredOrderHeld('recovered-order'), isTrue);
+    expect(await helper.isRecoveredOrderHeld('42'), isTrue);
+    expect(await helper.isRecoveredOrderHeld('unrelated-order'), isFalse);
+
+    await (await helper.database).close();
+    await helper.verifyStartupDatabase();
+    final sales = await helper.getRecoveredOrdersForReview();
+    expect(sales.map((sale) => sale['uuid']),
+        unorderedEquals(['pending-order', 'recovered-order']));
+    expect(sales.singleWhere((sale) => sale['uuid'] == 'recovered-order')
+        ['pending_payments'], 1);
+    await helper.releaseRecoveredOrderForSync('recovered-order');
+    expect(await helper.isRecoveredOrderHeld('42'), isFalse);
+    expect(await helper.isRecoveredOrderHeld('pending-order'), isTrue);
+    expect(await helper.getUnsyncedPayments(), hasLength(1));
   });
 }

@@ -70,13 +70,16 @@ class _DashboardContentState extends State<_DashboardContent> {
 
 class _OrderMode extends OrderTypeController {
   @override
-  Future<void> selectOrderType(OrderType type, {bool navigate = true}) async {
+  Future<void> selectOrderType(OrderType type) async {
     selectedType.value = type;
   }
 }
 
 class _Cart extends GetxController implements CartController {
   final count = 3.obs;
+
+  @override
+  bool get isEditing => false;
 
   @override
   int get totalItemsCount => count.value;

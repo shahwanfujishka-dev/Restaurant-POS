@@ -63,6 +63,7 @@ class OrderModel {
   final String? customerName;
   final String? tokenNo;
   final String? captainName;
+  final int? captainId;
   final int chairNumber;
   final int sales_odr_pos_status;
   final List<OrderItem> items;
@@ -102,6 +103,7 @@ class OrderModel {
     this.customerName,
     this.tokenNo,
     this.captainName,
+    this.captainId,
     required this.chairNumber,
     required this.sales_odr_pos_status,
     required this.items,
@@ -153,6 +155,7 @@ class OrderModel {
     String? customerName,
     String? tokenNo,
     String? captainName,
+    int? captainId,
     int? chairNumber,
     int? sales_odr_pos_status,
     List<OrderItem>? items,
@@ -192,6 +195,7 @@ class OrderModel {
       customerName: customerName ?? this.customerName,
       tokenNo: tokenNo ?? this.tokenNo,
       captainName: captainName ?? this.captainName,
+      captainId: captainId ?? this.captainId,
       chairNumber: chairNumber ?? this.chairNumber,
       sales_odr_pos_status: sales_odr_pos_status ?? this.sales_odr_pos_status,
       items: items ?? this.items,

@@ -87,9 +87,10 @@ class _HomeViewState extends State<HomeView> {
         final textScaler = MediaQuery.textScalerOf(context);
         final tablet = !compact && viewport.maxWidth < 1120;
         final titleSize = compact || tablet ? 20.0 : 24.0;
+        const roleSize = 12.0;
         final toolbarHeight = math.max(
           tablet ? 56.0 : 64.0,
-          textScaler.scale(titleSize) + 24,
+          textScaler.scale(titleSize) + textScaler.scale(roleSize) + 24,
         );
         final statusHeight = math.max(52.0, textScaler.scale(13) + 22);
         final showStatusLabel =
@@ -119,8 +120,7 @@ class _HomeViewState extends State<HomeView> {
             available: AppState.availableOrderTypes,
             onSelected: isEditing
                 ? null
-                : (type) =>
-                    orderTypeController.selectOrderType(type, navigate: false),
+                : orderTypeController.selectOrderType,
           );
 
           final appBar = AppBar(
@@ -135,18 +135,34 @@ class _HomeViewState extends State<HomeView> {
             title: Row(
               children: [
                 Flexible(
-                  child: Semantics(
-                    header: true,
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        color: colors.text,
-                        fontSize: titleSize,
-                        fontWeight: FontWeight.w700,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Semantics(
+                        header: true,
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                            color: colors.text,
+                            fontSize: titleSize,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
                       ),
-                    ),
+                      Text(
+                        (AppState.isCaptain ? 'role_captain' : 'role_user').tr,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: colors.text,
+                          fontSize: roleSize,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 if (!compact) ...[
@@ -239,9 +255,6 @@ class _HomeViewState extends State<HomeView> {
                     userName: username,
                     onLogout: controller.logout,
                     onSettings: () => Get.toNamed(Routes.SETTINGS),
-                    onChangeOrderType: isEditing
-                        ? null
-                        : () => Get.toNamed(Routes.ORDER_TYPE),
                     onToggleLanguage: _toggleLanguage,
                     isArabic: Get.locale?.languageCode == 'ar',
                   )

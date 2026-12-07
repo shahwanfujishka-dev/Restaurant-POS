@@ -141,10 +141,12 @@ class LocalHubOrderService {
       'sales_odr_table_id':
           payload['table_id'] ?? (payload['res_table']?['rt_id']) ?? '',
       'sales_odr_table_name':
-          payload['customer_name'] ??
-          payload['cust_name'] ??
           payload['table_name'] ??
+          payload['sales_odr_table_name'] ??
+          payload['res_table']?['rt_name'] ??
           '',
+      'cust_name': payload['cust_name'] ?? payload['customer_name'],
+      'sale_agent': payload['sale_agent'],
       'sales_odr_no_seats': _toInt(
         payload['no_seats'] ??
             payload['sales_odr_no_seats'] ??
@@ -364,6 +366,9 @@ class LocalHubOrderService {
         .toString()
         .trim();
     if (uuid.isEmpty) throw Exception('Order UUID is required for update');
+    if (await DatabaseHelper.instance.isRecoveredOrderHeld(uuid)) {
+      throw StateError('This recovered sale needs review on the hub before editing.');
+    }
 
     final existing = await _findOrder(uuid);
     final Map<String, dynamic>? ex = existing.isNotEmpty
@@ -585,125 +590,120 @@ class LocalHubOrderService {
   }
 
   Future<Map<String, dynamic>> fetchMasterTables() async {
-    debugPrint('[LocalHubOrderService] fetchMasterTables starting...');
     try {
       final db = await _db.database;
-      final activeOrders = await db.query(
-        'orders',
-        where: 'status NOT IN (?, ?, ?)',
-        whereArgs: ['paid', 'cancelled', 'deleted'],
-      );
+      final layout = await _db.getTableLayout();
+      final orders = await db.rawQuery("""
+        SELECT uuid, server_id, inv_no, table_id, status, branch_inv,
+               CASE WHEN status NOT IN ('paid', 'cancelled', 'deleted')
+                    AND CAST(table_id AS INTEGER) > 0 THEN payload END AS payload
+        FROM orders
+        WHERE NOT (uuid IS NULL AND server_id IS NULL AND inv_no IS NULL)
+      """);
+      final representedIds = <String>{};
+      final representedInvoices = <String>{};
+      final ordersByTable = <int, List<Map<String, dynamic>>>{};
 
-      // 2. Group by table_id
-      final Map<int, List<Map<String, dynamic>>> hubOccupancy = {};
-      for (var order in activeOrders) {
+      bool validInvoice(String number) =>
+          number.isNotEmpty && !const {'0', 'LOCAL', 'OFFLINE'}.contains(number);
+
+      for (final order in orders) {
+        for (final field in ['uuid', 'server_id']) {
+          final id = order[field]?.toString() ?? '';
+          if (id.isNotEmpty && id != '0') representedIds.add(id);
+        }
+        final invoice = order['inv_no']?.toString() ?? '';
+        if (validInvoice(invoice)) representedInvoices.add(invoice);
         final tableId = _toInt(order['table_id']);
-        if (tableId == 0) continue;
+        final status = order['status']?.toString();
+        if (tableId <= 0 || const {'paid', 'cancelled', 'deleted'}.contains(status)) {
+          continue;
+        }
 
-        int seats = 0;
-        final payloadStr = order['payload'] as String?;
-        if (payloadStr != null && payloadStr.isNotEmpty) {
+        var seats = 0;
+        final payload = order['payload'] as String?;
+        if (payload != null && payload.isNotEmpty) {
           try {
-            final payload = jsonDecode(payloadStr);
-            seats = _toInt(
-              payload['no_seats'] ?? payload['sales_odr_no_seats'],
-            );
-          } catch (e) {}
+            final decoded = jsonDecode(payload);
+            if (decoded is Map) {
+              seats = _toInt(decoded['no_seats'] ?? decoded['sales_odr_no_seats']);
+            }
+          } on FormatException catch (error) {
+            debugPrint('Invalid seat data for order ${order['uuid']}: $error');
+          }
         }
 
-        // Fallback for seats if payload missing it
-        if (seats == 0) {
-          seats = _toInt(order['total_seats'] ?? 0);
-        }
-
-        if (!hubOccupancy.containsKey(tableId)) {
-          hubOccupancy[tableId] = [];
-        }
-
-        hubOccupancy[tableId]!.add({
+        (ordersByTable[tableId] ??= []).add({
           'sales_odr_id': order['uuid'],
           'sq_id': order['server_id'],
-          'sales_odr_inv_no': order['inv_no'],
-          'sq_inv_no': _toInt(order['inv_no']),
+          'sales_odr_inv_no': invoice,
+          'sq_inv_no': _toInt(invoice),
           'sales_odr_no_seats': seats,
-          'status': order['status'],
-          'sales_odr_pos_status': _statusToPosStatus(
-            order['status']?.toString(),
-          ),
+          'status': status,
+          'sales_odr_pos_status': _statusToPosStatus(status),
           'branch_inv': order['branch_inv'],
         });
       }
 
-      final areas = await _db.getAreas();
-      List<Map<String, dynamic>> dataList = [];
-      for (var area in areas) {
-        final tables = await _db.getTablesForArea(area['id']);
-        dataList.add({
-          'ra_id': area['id'],
-          'ra_name': area['name'],
-          'ra_is_default': area['is_default'],
-          'ra_prcgrp_id': area['price_group_id'],
-          'pos_tables': tables.map((t) {
-            final tId = _toInt(t['id']);
-
-            // Start with static processing table from server
-            List<dynamic> combined = [];
-            final cloudProcessing = t['processing_table'] is String
-                ? jsonDecode(t['processing_table'])
-                : (t['processing_table'] is List ? t['processing_table'] : []);
-            if (cloudProcessing is List) combined.addAll(cloudProcessing);
-
-            // Merge with local hub orders
-            if (hubOccupancy.containsKey(tId)) {
-              for (var hubOrder in hubOccupancy[tId]!) {
-                final hUuid = hubOrder['sales_odr_id']?.toString();
-                final hServerId = hubOrder['sq_id']?.toString();
-
-                // Use findIndex or similar to update existing if found
-                int existingIdx = combined.indexWhere((c) {
-                  final cUuid =
-                      (c['sales_odr_id'] ?? c['local_uuid'] ?? c['uuid'])
-                          ?.toString();
-                  final cServerId = (c['sq_id'] ?? c['sales_odr_id'])
-                      ?.toString();
-
-                  bool matchUuid =
-                      (hUuid != null && hUuid.isNotEmpty && hUuid == cUuid);
-                  bool matchServerId =
-                      (hServerId != null &&
-                      hServerId.isNotEmpty &&
-                      hServerId == cServerId);
-                  return matchUuid || matchServerId;
-                });
-
-                if (existingIdx != -1) {
-                  // Update existing entry with fresh status info from Hub
-                  final existing = Map<String, dynamic>.from(
-                    combined[existingIdx],
-                  );
-                  existing['status'] = hubOrder['status'];
-                  existing['sales_odr_pos_status'] =
-                      hubOrder['sales_odr_pos_status'];
-                  combined[existingIdx] = existing;
-                } else {
-                  combined.add(hubOrder);
+      final tablesByArea = <int, List<Map<String, dynamic>>>{};
+      for (final table in layout.tables) {
+        final tableId = _toInt(table['id']);
+        final capacity = _toInt(table['chair_count']);
+        final processing = <Map<dynamic, dynamic>>[];
+        final cached = table['processing_table'];
+        if (cached is String && cached.isNotEmpty) {
+          try {
+            final decoded = jsonDecode(cached);
+            if (decoded is List) {
+              for (final row in decoded.whereType<Map>()) {
+                final hasLocalRecord = [
+                  row['sales_odr_id'],
+                  row['sq_id'],
+                  row['local_uuid'],
+                  row['uuid'],
+                ].any((id) => id != null && representedIds.contains(id.toString()));
+                final invoice =
+                    (row['sales_odr_inv_no'] ?? row['sq_inv_no'])?.toString() ?? '';
+                final status = row['status']?.toString();
+                final posStatus = (row['sales_odr_pos_status'] ?? row['res_status'])
+                    ?.toString();
+                if (!hasLocalRecord &&
+                    !representedInvoices.contains(invoice) &&
+                    !const {'paid', 'cancelled', 'deleted'}.contains(status) &&
+                    !const {'3', '4'}.contains(posStatus)) {
+                  processing.add(row);
                 }
               }
             }
-
-            return {
-              'rt_id': t['id'],
-              'rt_name': t['name'],
-              'rt_seat_count': t['chair_count'],
-              'rt_avl_seat': t['available_seat_count'],
-              'processing_table': combined,
-            };
-          }).toList(),
+          } on FormatException catch (error) {
+            debugPrint('Invalid cached occupancy for table $tableId: $error');
+          }
+        }
+        processing.addAll(ordersByTable[tableId] ?? []);
+        final occupied = processing.fold<int>(
+          0,
+          (count, order) =>
+              count + _toInt(order['sales_odr_no_seats'] ?? order['no_seats']),
+        );
+        (tablesByArea[_toInt(table['area_id'])] ??= []).add({
+          'rt_id': tableId,
+          'rt_name': table['name'],
+          'rt_seat_count': capacity,
+          'rt_avl_seat': (capacity - occupied).clamp(0, capacity),
+          'processing_table': processing,
         });
       }
-      debugPrint(
-        '[LocalHubOrderService] fetchMasterTables returning ${dataList.length} areas',
-      );
+
+      final dataList = [
+        for (final area in layout.areas)
+          {
+            'ra_id': area['id'],
+            'ra_name': area['name'],
+            'ra_is_default': area['is_default'],
+            'ra_prcgrp_id': area['price_group_id'],
+            'pos_tables': tablesByArea[_toInt(area['id'])] ?? [],
+          },
+      ];
       return {'success': true, 'data': dataList};
     } catch (e) {
       debugPrint('[LocalHubOrderService] fetchMasterTables error: $e');

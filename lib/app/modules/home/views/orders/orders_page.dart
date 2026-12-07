@@ -455,7 +455,10 @@ class _OrderCard extends StatelessWidget {
     final colors = AppColors.of(context);
     return Obx(() {
       final status = order.status.value;
-      final accent = _OrderTab.forOrder(order).accent(context);
+      final isHeld = status == OrderStatus.draft;
+      final accent = isHeld
+          ? colors.subtext
+          : _OrderTab.forOrder(order).accent(context);
       final time = MaterialLocalizations.of(
         context,
       ).formatTimeOfDay(TimeOfDay.fromDateTime(order.createdAt));
@@ -468,10 +471,15 @@ class _OrderCard extends StatelessWidget {
           controller.loadingOrderDetailsIds.contains(order.invNo);
       final busy = actionsLoading();
       return Material(
-        color: colors.card,
+        color: isHeld
+            ? Color.alphaBlend(accent.withValues(alpha: .18), colors.card)
+            : colors.card,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: accent.withValues(alpha: .42)),
+          side: BorderSide(
+            color: accent.withValues(alpha: isHeld ? .85 : .42),
+            width: isHeld ? 2 : 1,
+          ),
         ),
         clipBehavior: Clip.antiAlias,
         child: Column(
@@ -1139,7 +1147,9 @@ class _Age extends StatelessWidget {
         message: 'orders_elapsed'.tr,
         child: _Chip(
           controller.getElapsedTime(order.createdAt),
-          color: _warning(context),
+          color: order.status.value == OrderStatus.draft
+              ? AppColors.of(context).subtext
+              : _warning(context),
           icon: Icons.timer_outlined,
         ),
       ),
@@ -1161,22 +1171,30 @@ class _Status extends StatelessWidget {
       OrderStatus.paid => _OrderTab.paid.accent(context),
       _ => posNavigationAccent(context),
     };
-    return _Chip(status.name.tr, color: color);
+    final isHeld = status == OrderStatus.draft;
+    return _Chip(
+      isHeld ? 'on_hold'.tr : status.name.tr,
+      color: color,
+      icon: isHeld ? Icons.pause_circle_outline : null,
+      filled: isHeld,
+    );
   }
 }
 
 class _Chip extends StatelessWidget {
-  const _Chip(this.label, {required this.color, this.icon});
+  const _Chip(this.label, {required this.color, this.icon, this.filled = false});
 
   final String label;
   final Color color;
   final IconData? icon;
+  final bool filled;
 
   @override
   Widget build(BuildContext context) {
+    final foreground = filled ? AppColors.of(context).card : color;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: color.withValues(alpha: .12),
+        color: filled ? color : color.withValues(alpha: .12),
         borderRadius: BorderRadius.circular(6),
       ),
       child: Padding(
@@ -1185,11 +1203,11 @@ class _Chip extends StatelessWidget {
           crossAxisAlignment: WrapCrossAlignment.center,
           spacing: 4,
           children: [
-            if (icon != null) Icon(icon, size: 13, color: color),
+            if (icon != null) Icon(icon, size: 13, color: foreground),
             Text(
               label,
               style: TextStyle(
-                color: color,
+                color: foreground,
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
               ),
@@ -1208,9 +1226,12 @@ bool _canPay(OrderStatus status) =>
 String _invoice(OrderModel order) =>
     order.displayInvNo.isEmpty ? order.id : order.displayInvNo;
 String _identifier(OrderModel order) {
-  if (order.tableName.trim().isNotEmpty &&
-      order.status.value != OrderStatus.paid) {
-    return order.tableName.trim();
+  if (order.status.value != OrderStatus.paid) {
+    final captain = order.captainName?.trim() ?? '';
+    if (order.sales_odr_order_type != OrderType.dineIn.id && captain.isNotEmpty) {
+      return captain;
+    }
+    if (order.tableName.trim().isNotEmpty) return order.tableName.trim();
   }
   return OrderType.values
       .firstWhere(

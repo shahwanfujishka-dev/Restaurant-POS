@@ -1,4 +1,4 @@
-package com.example.restaurant_pos
+package com.restaurant.pos
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
