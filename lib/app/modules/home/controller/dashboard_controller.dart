@@ -70,6 +70,7 @@ class DashboardController extends GetxController {
     'POS_PROFILE_PRODUCT_TAPS',
   );
   final _workers = <Worker>[];
+  int _favoritesRequest = 0;
   // Local Snackbar State
   final localErrorTitle = ''.obs;
   final localErrorMessage = ''.obs;
@@ -183,51 +184,22 @@ class DashboardController extends GetxController {
   }
 
   Future<void> fetchFavorites() async {
+    final request = ++_favoritesRequest;
+    isLoadingFavorites.value = true;
     try {
-      isLoadingFavorites.value = true;
-
-      final localFavs = await _dbHelper.getFavorites();
-      favorites.assignAll(localFavs.map(FavoriteModel.fromJson));
-
-      if (DeviceConfig.operationMode != OperationMode.local ||
-          DeviceConfig.role == DeviceRole.server) {
-        final response = await _apiService.post(
-          ApiEndpoints.listFavorites,
-          data: {"usr_id": int.tryParse(AppState.userId) ?? 0},
-        );
-
-        if (response.statusCode == 200) {
-          final List<dynamic> data = response.data['data'] ?? [];
-          final favList = data
-              .map((json) => FavoriteModel.fromJson(json))
-              .toList();
-          favorites.assignAll(favList);
-
-          await _dbHelper.insertFavorites(
-            data
-                .map(
-                  (json) => {
-                    'id': json['fav_id'] ?? json['favp_id'] ?? json['id'],
-                    'name':
-                        json['fav_name'] ??
-                        json['favp_name'] ??
-                        json['name'] ??
-                        '',
-                    'image':
-                        json['fav_img_url'] ??
-                        json['favp_img_url'] ??
-                        json['image'] ??
-                        '',
-                  },
-                )
-                .toList(),
-          );
-        }
+      final rows = await _dbHelper.getFavorites();
+      if (isDisposed || request != _favoritesRequest) return;
+      favorites.assignAll(rows.map(FavoriteModel.fromJson));
+      final selected = selectedFavoriteId.value;
+      if (selected != null && !favorites.any((favorite) => favorite.id == selected)) {
+        setFavorite(null);
       }
     } catch (e) {
-      debugPrint("Error fetching favorites: $e");
+      debugPrint("Error loading synced favorites: $e");
     } finally {
-      isLoadingFavorites.value = false;
+      if (!isDisposed && request == _favoritesRequest) {
+        isLoadingFavorites.value = false;
+      }
     }
   }
 

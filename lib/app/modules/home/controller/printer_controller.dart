@@ -1651,7 +1651,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   /// Shapes text with Flutter and packs the pixels into ESC/POS image bytes.
   Future<List<int>> _renderRaster(
     List<_L> lines, {
-    bool columnFormat = false,
+    bool bufferedGraphics = false,
   }) async {
     final w = _dots.toDouble();
     final items = <(TextPainter, Offset)>[];
@@ -1736,7 +1736,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       rec.endRecording(),
       w.toInt(),
       h,
-      columnFormat: columnFormat,
+      bufferedGraphics: bufferedGraphics,
     );
   }
 
@@ -1744,7 +1744,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     ui.Picture picture,
     int iw,
     int ih, {
-    bool columnFormat = false,
+    bool bufferedGraphics = false,
   }) async {
     final ui.Image image;
     try {
@@ -1772,29 +1772,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     }
     final rows = last + 2 > ih ? ih : last + 2;
 
-    if (columnFormat) {
-      // ESC * mode 33 sends three vertical bytes per column in 24-dot bands.
-      const bandHeight = 24;
-      final bytes = <int>[0x1B, 0x33, bandHeight];
-      for (var top = 0; top < rows; top += bandHeight) {
-        bytes.addAll([0x1B, 0x2A, 33, iw & 0xFF, iw >> 8]);
-        for (var x = 0; x < iw; x++) {
-          for (var offset = 0; offset < bandHeight; offset += 8) {
-            var column = 0;
-            for (var bit = 0; bit < 8; bit++) {
-              final row = top + offset + bit;
-              if (row < rows && px[(row * iw + x) * 4] < 160) {
-                column |= 0x80 >> bit;
-              }
-            }
-            bytes.add(column);
-          }
-        }
-        bytes.add(0x0A);
-      }
-      return bytes..addAll([0x1B, 0x32]); // Restore default line spacing.
-    }
-
     // pack 1 bit per pixel (1 = black)
     final bits = Uint8List(wb * rows);
     for (int r = 0; r < rows; r++) {
@@ -1803,6 +1780,25 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       for (int x = 0; x < iw; x++) {
         if (px[base + x * 4] < 160) bits[o + (x >> 3)] |= 0x80 >> (x & 7);
       }
+    }
+
+    if (bufferedGraphics) {
+      // Each print command feeds by the raster height, independent of text
+      // line spacing. Limit packet height for printers with smaller buffers.
+      const maxRows = 128;
+      final bytes = <int>[];
+      for (var top = 0; top < rows; top += maxRows) {
+        final height = math.min(maxRows, rows - top);
+        final length = wb * height + 10;
+        bytes.addAll([
+          0x1D, 0x28, 0x4C, length & 0xFF, length >> 8,
+          0x30, 0x70, 0x30, 1, 1, 0x31,
+          iw & 0xFF, iw >> 8, height & 0xFF, height >> 8,
+          ...Uint8List.sublistView(bits, top * wb, (top + height) * wb),
+          0x1D, 0x28, 0x4C, 2, 0, 0x30, 0x32,
+        ]);
+      }
+      return bytes;
     }
 
     return [
@@ -1891,7 +1887,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       if (!receiptHeader) return _printStrip(g, line);
       return [
         ...g.setStyles(const PosStyles(align: PosAlign.left)),
-        ...await _renderRaster([line], columnFormat: true),
+        ...await _renderRaster([line], bufferedGraphics: true),
       ];
     }
     return g.text(
@@ -1972,7 +1968,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         recorder.endRecording(),
         width,
         height,
-        columnFormat: true,
+        bufferedGraphics: true,
       );
       if (bytes.isEmpty) return const [];
       return [
@@ -2156,7 +2152,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     List<int> b = g.reset();
     b += g.setGlobalFont(PosFontType.fontA);
     b += await _headerBytes(g);
-    b += g.text(_hr);
+    final receiptRule = '-' * (_paperSize == PaperSize.mm58 ? 28 : 40);
+    b += g.text(receiptRule);
 
     final String cust = customerName ?? order.customerName ?? "Cash Customer";
     if (cust.trim().isNotEmpty) b += await _kv(g, "Customer:", cust);
@@ -2187,7 +2184,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     );
     if (_isDineIn(order)) b += await _kv(g, "Table:", order.tableName);
 
-    b += g.text(_hr);
+    b += g.text(receiptRule);
 
     b += g.row([
       PosColumn(text: "Item", width: 6),
@@ -2203,7 +2200,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         styles: const PosStyles(align: PosAlign.right),
       ),
     ]);
-    b += g.text(_hr);
+    b += g.text(receiptRule);
 
     double calculatedSubTotal = 0;
     double calculatedTax = 0;
@@ -2276,7 +2273,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         ? 0.0
         : ((order.totalTax > 0) ? order.totalTax : calculatedTax);
 
-    b += g.text(_hr);
+    b += g.text(receiptRule);
     b += await _kv(g, "Sub Total", finalSubTotal.toStringAsFixed(2), kw: 6);
 
     if (AppState.cmpTaxType == 1) {
@@ -2328,7 +2325,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     }
 
     b += await _kv(g, "NET TOTAL", netTotal.toStringAsFixed(2), kw: 6);
-    b += g.text(_hr);
+    b += g.text(receiptRule);
 
     if (splitShares.isNotEmpty) {
       b += await _kv(g, "Split between", "${splitShares.length} guests", kw: 6);
@@ -2345,7 +2342,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           b += await _kv(g, label, entry.key, kw: 6);
         }
       }
-      b += g.text(_hr);
+      b += g.text(receiptRule);
     } else if (!isCompliment && _upiAvailable) {
       b += _upiQrBytes(g, amount: netTotal, note: invoiceLabel);
     }

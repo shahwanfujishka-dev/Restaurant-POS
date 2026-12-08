@@ -11,6 +11,7 @@ import 'package:restaurant_pos/app/data/services/api_endpoints.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/database_helper.dart';
 import 'package:restaurant_pos/app/data/services/sync_service.dart';
+import 'package:restaurant_pos/app/data/utils/AppState.dart';
 import 'package:restaurant_pos/app/modules/cart/controller/cart_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/dashboard_controller.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/models/dashboard_models.dart';
@@ -43,7 +44,8 @@ void main() {
 
   tearDown(Get.reset);
 
-  test('an open dashboard shows newly synced POS categories', () async {
+  test('an open dashboard shows newly synced categories and favorites', () async {
+    await AppState.updateSession(profile: {'usr_id': 42});
     Get.put<ApiService>(_EmptyDashboardApi());
     Get.put<CartController>(_CartWithoutCaptainLoad());
     final sync = Get.put<SyncService>(_SyncWithoutPolling());
@@ -70,10 +72,16 @@ void main() {
     }
 
     await waitForCategory('69');
-    await storage.insertCategories([
-      {'id': '70', 'name': 'ANAS!', 'cat_pos': '1', 'sort_order': 1},
-    ]);
-    sync.masterCatalogRevision.value++;
+    await sync.refreshMasterCatalog((staging) async {
+      await staging.insertCategories([
+        {'id': '69', 'name': 'TEST SDSDS', 'cat_pos': '1', 'sort_order': 0},
+        {'id': '70', 'name': 'ANAS!', 'cat_pos': '1', 'sort_order': 1},
+      ]);
+      await staging.insertFavorites([
+        {'id': 11, 'name': 'jacket', 'image': ''},
+      ]);
+    }, fullRefresh: true);
+    expect(dashboard.favorites.single.name, 'jacket');
     await waitForCategory('70');
     if (dashboard.isLoadingProducts.value) {
       final finished = Completer<void>();

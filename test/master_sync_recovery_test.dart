@@ -51,7 +51,7 @@ class _RepeatSyncApi extends ApiService {
       ));
     }
     final Object rows = switch (path) {
-      ApiEndpoints.getProducts when productsUnchanged => [],
+      ApiEndpoints.getProducts when productsUnchanged && data['fav_id'] != 1 => [],
       ApiEndpoints.downloadCategories when addedCategoryAvailable => [
         {
           'cat_id': 70,
@@ -90,10 +90,13 @@ class _RepeatSyncApi extends ApiService {
         if (updated) {'cust_id': 21, 'name': 'New customer'},
       ],
       ApiEndpoints.listFavorites => [
+        if (productsUnchanged) {'favp_id': 11, 'favp_name': 'jacket'},
         if (updated) {'fav_id': 1, 'fav_name': 'Favorites'},
       ],
       ApiEndpoints.getProducts when updated && data['fav_id'] == 1 => [
-        {'prd_id': 31, 'prd_name': 'Vegetable curry'},
+        if (!productsUnchanged) {'prd_id': 31, 'prd_name': 'Vegetable curry'},
+        if (productsUnchanged && data['sync_time'] == '')
+          {'prd_id': 32, 'prd_name': 'Chicken curry'},
       ],
       ApiEndpoints.getProducts when updated && data['category_id'] == 69 => [
         {'prd_id': 31, 'prd_name': 'Vegetable curry', 'prd_is_veg': 1},
@@ -332,10 +335,15 @@ void main() {
     expect(api.productRequests, [
       (null, null, 'products:null:null'),
       (69, null, 'products:69:null'),
-      (null, 1, 'products:null:1'),
+      (null, 11, ''),
+      (null, 1, ''),
     ]);
     expect(await storage.getProducts(categoryId: '69'), hasLength(2));
-    expect(await storage.getFavoriteProducts(1, 0), hasLength(1));
+    final favoriteGroups = await storage.getFavorites();
+    expect(favoriteGroups.map((row) => row['name']), ['jacket', 'Favorites']);
+    expect(await storage.getFavoriteProducts(11, 0), isEmpty);
+    final updatedFavorites = await storage.getFavoriteProducts(1, 0);
+    expect(updatedFavorites.map((row) => row['id']), ['32']);
     final customers = await db.query('customers', orderBy: 'cust_id');
     expect(customers.map((row) => row['name']), [
       'Local customer',

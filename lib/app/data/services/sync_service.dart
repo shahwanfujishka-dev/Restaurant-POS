@@ -13,6 +13,7 @@ import 'package:get/get_state_manager/src/rx_flutter/rx_disposable.dart';
 import 'package:get/get_utils/src/extensions/internacionalization.dart';
 import 'package:get_storage/get_storage.dart';
 import '../../modules/cart/controller/cart_controller.dart';
+import '../../modules/home/controller/dashboard_controller.dart';
 import '../../modules/home/controller/order_controller.dart';
 import '../../modules/home/controller/printer_controller.dart';
 import '../../modules/home/controller/table_controller.dart';
@@ -753,6 +754,10 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     );
     checkSession();
     masterCatalogRevision.value++;
+    if (Get.isRegistered<DashboardController>()) {
+      await Get.find<DashboardController>().fetchFavorites();
+      checkSession();
+    }
     final upiId = await _dbHelper.getSetting('as_upi_id');
     final upiEnabled = await _dbHelper.getSetting('as_upi_enable');
     checkSession();
@@ -799,25 +804,28 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     final priceGroup = request['price_group_id'];
     final category = request['category_id'];
     final favorite = request['fav_id'];
+    // Adding an existing product to a favorite can leave the product's sync
+    // timestamp unchanged. Download the full membership on every sync.
+    if (favorite != null) {
+      final response = await post(
+        ApiEndpoints.getProducts,
+        data: {...request, 'sync_time': ''},
+      );
+      masterRows(response);
+      return response;
+    }
+
     final filter = jsonEncode([priceGroup, category, favorite]);
     final key = '${DatabaseHelper.productSyncCheckpointPrefix}$filter';
     final scope = _masterSyncScope();
     final previous = await _readMasterSyncTime(key, scope);
 
-    if (previous.isNotEmpty) {
-      if (favorite != null) {
-        await staging.seedMasterTable(
-          'favorite_products',
-          where: 'price_group_id = ? AND favorite_id = ?',
-          whereArgs: [priceGroup, favorite],
-        );
-      } else if (category == null) {
-        await staging.seedMasterTable(
-          'products',
-          where: 'price_group_id = ?',
-          whereArgs: [priceGroup],
-        );
-      }
+    if (previous.isNotEmpty && category == null) {
+      await staging.seedMasterTable(
+        'products',
+        where: 'price_group_id = ?',
+        whereArgs: [priceGroup],
+      );
     }
 
     final startedAt = DateTime.now().toUtc().toIso8601String();
