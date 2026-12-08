@@ -55,6 +55,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   final DatabaseHelper _dbHelper = DatabaseHelper.instance;
   final isSyncing = false.obs;
   final isMasterSyncing = false.obs;
+  final masterCatalogRevision = 0.obs;
   final masterSyncProgress = 0.0.obs;
   final isHubSyncing = false.obs;
   final orderSyncIssues = <String, OrderSyncIssue>{}.obs;
@@ -751,6 +752,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       checkSession: checkSession,
     );
     checkSession();
+    masterCatalogRevision.value++;
     final upiId = await _dbHelper.getSetting('as_upi_id');
     final upiEnabled = await _dbHelper.getSetting('as_upi_enable');
     checkSession();
@@ -837,10 +839,15 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     post,
     Future<void> Function(List<dynamic> page, int partNo) applyPage, {
     void Function(int partNo)? onPage,
+    bool requireServerCheckpoint = false,
   }) async {
     const limit = 1000;
     final key = 'master_sync_time:$path';
-    final scope = _masterSyncScope();
+    final accountScope = _masterSyncScope();
+    // Invalidate legacy device-generated timestamps for server-only cursors.
+    final scope = requireServerCheckpoint
+        ? 'server-category-v2:$accountScope'
+        : accountScope;
     final previous = await _readMasterSyncTime(key, scope);
     if (previous.isNotEmpty && table != null) {
       await staging.seedMasterTable(table);
@@ -850,6 +857,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     // be requested again on the next run.
     final startedAt = DateTime.now().toUtc().toIso8601String();
     String? serverTime;
+    BigInt? latestCategoryTime;
     for (var partNo = 0; ; partNo++) {
       onPage?.call(partNo);
       final response = await post(
@@ -858,11 +866,25 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       );
       final page = masterRows(response);
       serverTime = _responseSyncTime(response) ?? serverTime;
+      if (requireServerCheckpoint) {
+        for (final row in page) {
+          final value = row['server_sync_time'];
+          final time = BigInt.tryParse(value?.toString() ?? '');
+          if (time != null &&
+              time > BigInt.zero &&
+              (latestCategoryTime == null || time > latestCategoryTime)) {
+            latestCategoryTime = time;
+          }
+        }
+      }
 
       if (page.isNotEmpty) await applyPage(page, partNo);
       if (page.length < limit) {
         // Settings publish in the same transaction as the staged catalog.
-        await staging.saveSetting(key, '$scope${serverTime ?? startedAt}');
+        final checkpoint = serverTime ??
+            latestCategoryTime?.toString() ??
+            (requireServerCheckpoint ? '' : startedAt);
+        await staging.saveSetting(key, '$scope$checkpoint');
         return;
       }
     }
@@ -894,12 +916,15 @@ class SyncService extends GetxService with WidgetsBindingObserver {
             'id': id,
             'name': (row['cat_name'] ?? '').toString(),
             'cat_pos': (row['cat_pos'] ?? '').toString(),
-            'token_printer_id': (row['cat_token_printer'] as num? ?? 0).toInt(),
+            'token_printer_id': row['cat_token_printer'] is num
+                ? (row['cat_token_printer'] as num).toInt()
+                : int.tryParse(row['cat_token_printer']?.toString() ?? '') ?? 0,
             'sort_order': sortOrders.putIfAbsent(id, () => nextSortOrder++),
           };
         }).toList();
         await staging.insertCategories(categories);
       },
+      requireServerCheckpoint: true,
     );
   }
 

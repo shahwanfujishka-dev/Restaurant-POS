@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'package:flutter/cupertino.dart';
@@ -58,6 +59,7 @@ class DashboardController extends GetxController {
   RxBool get isSyncing => _syncService.isSyncing;
   bool isDisposed = false;
   int _productRequest = 0;
+  int _categoryRequest = 0;
   int _catalogGeneration = 0;
   final _fallbackDetails = <
     (String, int, int),
@@ -112,6 +114,12 @@ class DashboardController extends GetxController {
     _workers.add(ever(_syncService.isMasterSyncing, (_) {
       _catalogGeneration++;
       _fallbackDetails.clear();
+    }));
+    _workers.add(ever(_syncService.masterCatalogRevision, (_) {
+      _catalogGeneration++;
+      _fallbackDetails.clear();
+      unawaited(fetchVatType());
+      unawaited(fetchCategories());
     }));
     refreshDashboardData();
   }
@@ -246,9 +254,14 @@ class DashboardController extends GetxController {
   }
 
   Future<void> fetchCategories({bool isLoadMore = false}) async {
+    if (isDisposed) return;
+    final request = ++_categoryRequest;
+    bool isCurrent() => !isDisposed && request == _categoryRequest;
+
     isLoadingCategories.value = true;
     try {
       final localData = await _dbHelper.getCategories();
+      if (!isCurrent()) return;
       final List<CategoryModel> fetchedCategories = localData
           .map(
             (json) => CategoryModel.fromJson({
@@ -268,6 +281,7 @@ class DashboardController extends GetxController {
             hostIp: hostIp,
             port: DeviceConfig.hostPort,
           );
+          if (!isCurrent()) return;
           if (hubResult['success'] == true) {
             final List<dynamic> data = hubResult['data'] ?? [];
             await _dbHelper.insertCategories(data.cast<Map<String, dynamic>>());
@@ -292,6 +306,7 @@ class DashboardController extends GetxController {
             ApiEndpoints.downloadCategories,
             data: {"part_no": 0, "limit": 1000, "sync_time": ""},
           );
+          if (!isCurrent()) return;
           if (response.statusCode == 200) {
             final List<dynamic> data = response.data['data'] ?? [];
             final List<Map<String, dynamic>> mapped = data
@@ -321,23 +336,20 @@ class DashboardController extends GetxController {
         }
       }
 
-      final posCategories = fetchedCategories
-          .where((cat) => cat.cat_pos == "1")
-          .toList();
-
-      categories.clear();
-      categories.add(
+      if (!isCurrent()) return;
+      categories.assignAll([
         CategoryModel(id: '', name: 'All', cat_pos: '1', tokenPrinterId: 0),
-      );
-
-      categories.addAll(posCategories);
+        ...fetchedCategories.where((cat) => cat.cat_pos == "1"),
+      ]);
 
       allCategoriesForPrinters.assignAll(fetchedCategories);
     } catch (e) {
       debugPrint("Error fetching categories: $e");
     } finally {
-      isLoadingCategories.value = false;
-      await fetchProducts();
+      if (isCurrent()) {
+        isLoadingCategories.value = false;
+        await fetchProducts();
+      }
     }
   }
 

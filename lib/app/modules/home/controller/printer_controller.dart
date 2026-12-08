@@ -1648,10 +1648,11 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   // Raster strips
   // ──────────────────────────────────────────────────────────────────────
 
-  /// Draws [lines] with Flutter's text engine (proper Arabic shaping + RTL)
-  /// and returns ready-to-send ESC/POS `GS v 0` raster bytes. Dart-side
-  /// work is raw RGBA -> 1bpp packing, with no PNG round trip.
-  Future<List<int>> _renderRaster(List<_L> lines) async {
+  /// Shapes text with Flutter and packs the pixels into ESC/POS image bytes.
+  Future<List<int>> _renderRaster(
+    List<_L> lines, {
+    bool columnFormat = false,
+  }) async {
     final w = _dots.toDouble();
     final items = <(TextPainter, Offset)>[];
     final rules = <double>[];
@@ -1731,10 +1732,20 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           ..strokeWidth = 2,
       );
     }
-    return _rasterBytes(rec.endRecording(), w.toInt(), h);
+    return _rasterBytes(
+      rec.endRecording(),
+      w.toInt(),
+      h,
+      columnFormat: columnFormat,
+    );
   }
 
-  Future<List<int>> _rasterBytes(ui.Picture picture, int iw, int ih) async {
+  Future<List<int>> _rasterBytes(
+    ui.Picture picture,
+    int iw,
+    int ih, {
+    bool columnFormat = false,
+  }) async {
     final ui.Image image;
     try {
       image = await picture.toImage(iw, ih);
@@ -1760,6 +1771,29 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       }
     }
     final rows = last + 2 > ih ? ih : last + 2;
+
+    if (columnFormat) {
+      // ESC * mode 33 sends three vertical bytes per column in 24-dot bands.
+      const bandHeight = 24;
+      final bytes = <int>[0x1B, 0x33, bandHeight];
+      for (var top = 0; top < rows; top += bandHeight) {
+        bytes.addAll([0x1B, 0x2A, 33, iw & 0xFF, iw >> 8]);
+        for (var x = 0; x < iw; x++) {
+          for (var offset = 0; offset < bandHeight; offset += 8) {
+            var column = 0;
+            for (var bit = 0; bit < 8; bit++) {
+              final row = top + offset + bit;
+              if (row < rows && px[(row * iw + x) * 4] < 160) {
+                column |= 0x80 >> bit;
+              }
+            }
+            bytes.add(column);
+          }
+        }
+        bytes.add(0x0A);
+      }
+      return bytes..addAll([0x1B, 0x32]); // Restore default line spacing.
+    }
 
     // pack 1 bit per pixel (1 = black)
     final bits = Uint8List(wb * rows);
@@ -1850,12 +1884,15 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       String text, {
         bool big = false,
         bool bold = false,
+        bool receiptHeader = false,
       }) async {
     if (_needsRaster(text)) {
-      return _printStrip(
-        g,
-        _L(text, center: true, bold: bold, size: big ? 34 : 24),
-      );
+      final line = _L(text, center: true, bold: bold, size: big ? 34 : 24);
+      if (!receiptHeader) return _printStrip(g, line);
+      return [
+        ...g.setStyles(const PosStyles(align: PosAlign.left)),
+        ...await _renderRaster([line], columnFormat: true),
+      ];
     }
     return g.text(
       text,
@@ -1930,11 +1967,16 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       final recorder = ui.PictureRecorder();
       final canvas = Canvas(recorder);
       canvas.drawColor(Colors.white, BlendMode.src);
-      canvas.drawImage(logo, Offset((dots - width) / 2, 0), Paint());
-      final bytes = await _rasterBytes(recorder.endRecording(), dots, height);
+      canvas.drawImage(logo, Offset.zero, Paint());
+      final bytes = await _rasterBytes(
+        recorder.endRecording(),
+        width,
+        height,
+        columnFormat: true,
+      );
       if (bytes.isEmpty) return const [];
       return [
-        ...g.setStyles(const PosStyles(align: PosAlign.left)),
+        ...g.setStyles(const PosStyles(align: PosAlign.center)),
         ...bytes,
         ...g.emptyLines(1),
       ];
@@ -1950,13 +1992,15 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   }
 
   Future<List<int>> _headerBytes(Generator g) async {
+    Future<List<int>> line(String text, {bool big = false}) =>
+        _textLine(g, text, big: big, receiptHeader: true);
+
     List<int> b = [...await _branchLogoBytes(g)];
-    b += await _textLine(g, AppState.branchName, big: true);
-    b += await _textLine(g, AppState.branchAddress);
-    b += await _textLine(g, "Ph:${AppState.branchPhNo}");
-    b += await _textLine(g, "MOB:${AppState.branchMob}");
-    b += await _textLine(
-      g,
+    b += await line(AppState.branchName, big: true);
+    b += await line(AppState.branchAddress);
+    b += await line("Ph:${AppState.branchPhNo}");
+    b += await line("MOB:${AppState.branchMob}");
+    b += await line(
       AppState.cmpTaxType != 1
           ? "GST No: ${AppState.branchVat}"
           : "VAT No: ${AppState.branchVat}",
@@ -2109,7 +2153,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     final bool isCompliment = paymentMethod?.toLowerCase() == 'compliment';
 
     final g = Generator(_paperSize, profile);
-    List<int> b = [];
+    List<int> b = g.reset();
     b += g.setGlobalFont(PosFontType.fontA);
     b += await _headerBytes(g);
     b += g.text(_hr);

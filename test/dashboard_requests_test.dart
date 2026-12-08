@@ -43,6 +43,57 @@ void main() {
 
   tearDown(Get.reset);
 
+  test('an open dashboard shows newly synced POS categories', () async {
+    Get.put<ApiService>(_EmptyDashboardApi());
+    Get.put<CartController>(_CartWithoutCaptainLoad());
+    final sync = Get.put<SyncService>(_SyncWithoutPolling());
+    final storage = DatabaseHelper.instance;
+    await storage.insertCategories([
+      {'id': '69', 'name': 'TEST SDSDS', 'cat_pos': '1', 'sort_order': 0},
+    ]);
+    final dashboard = Get.put(DashboardController());
+
+    Future<void> waitForCategory(String id) async {
+      if (dashboard.categories.any((category) => category.id == id)) return;
+      final found = Completer<void>();
+      final worker = ever(dashboard.categories, (_) {
+        if (!found.isCompleted &&
+            dashboard.categories.any((category) => category.id == id)) {
+          found.complete();
+        }
+      });
+      try {
+        await found.future.timeout(const Duration(seconds: 5));
+      } finally {
+        worker.dispose();
+      }
+    }
+
+    await waitForCategory('69');
+    await storage.insertCategories([
+      {'id': '70', 'name': 'ANAS!', 'cat_pos': '1', 'sort_order': 1},
+    ]);
+    sync.masterCatalogRevision.value++;
+    await waitForCategory('70');
+    if (dashboard.isLoadingProducts.value) {
+      final finished = Completer<void>();
+      final worker = ever(dashboard.isLoadingProducts, (bool loading) {
+        if (!loading && !finished.isCompleted) finished.complete();
+      });
+      try {
+        await finished.future.timeout(const Duration(seconds: 5));
+      } finally {
+        worker.dispose();
+      }
+    }
+
+    expect(dashboard.categories.map((category) => category.name), [
+      'All',
+      'TEST SDSDS',
+      'ANAS!',
+    ]);
+  });
+
   test('an older product response cannot replace the current search', () async {
     final api = _PendingProductApi();
     Get.put<ApiService>(api);
@@ -188,6 +239,20 @@ class _PendingProductApi extends ApiService {
       ),
     );
   }
+}
+
+class _EmptyDashboardApi extends ApiService {
+  @override
+  Future<Response> post(
+    String path, {
+    dynamic data,
+    Options? options,
+    CancelToken? cancelToken,
+  }) async => Response(
+    requestOptions: RequestOptions(path: path),
+    statusCode: 200,
+    data: {'data': path == ApiEndpoints.getVatType ? {'vat_type': 0} : []},
+  );
 }
 
 class _CartWithoutCaptainLoad extends CartController {

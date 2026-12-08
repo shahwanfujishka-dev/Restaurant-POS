@@ -19,6 +19,9 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _RepeatSyncApi extends ApiService {
   bool updated = false;
+  bool categoryCursorAvailable = true;
+  bool categoryRowTimeAvailable = false;
+  bool addedCategoryAvailable = false;
   bool productsUnchanged = false;
   final productRequests = <(Object?, Object?, Object?)>[];
   final pageRequests = <(String, int, Object?)>[];
@@ -49,11 +52,33 @@ class _RepeatSyncApi extends ApiService {
     }
     final Object rows = switch (path) {
       ApiEndpoints.getProducts when productsUnchanged => [],
+      ApiEndpoints.downloadCategories when addedCategoryAvailable => [
+        {
+          'cat_id': 70,
+          'cat_name': 'ANAS!',
+          'cat_flag': 1,
+          'cat_pos': 1,
+          'cat_tax_cat_id': 3,
+          'server_sync_flag': 0,
+          'server_sync_time': 261207174503301269,
+          'local_sync_time': 0,
+          'cat_token_printer': 2,
+        },
+      ],
       ApiEndpoints.downloadCategories when updated => [
-        {'cat_id': 1001, 'cat_pos': 1, 'cat_name': 'New category'},
+        {
+          'cat_id': 69,
+          'cat_pos': 1,
+          'cat_name': 'TEST SDSDS',
+          'cat_flag': 1,
+          'server_sync_flag': 0,
+          if (categoryRowTimeAvailable)
+            'server_sync_time': 261207172921135223,
+          'cat_token_printer': '7',
+        },
       ],
       ApiEndpoints.downloadCategories => switch (partNo) {
-        0 => List.generate(1000, (i) => {'cat_id': i + 1, 'cat_pos': 0}),
+        0 => List.generate(1000, (i) => {'cat_id': i + 100, 'cat_pos': 0}),
         _ => [],
       },
       ApiEndpoints.getVatType => {'vat_type': 0},
@@ -70,7 +95,7 @@ class _RepeatSyncApi extends ApiService {
       ApiEndpoints.getProducts when updated && data['fav_id'] == 1 => [
         {'prd_id': 31, 'prd_name': 'Vegetable curry'},
       ],
-      ApiEndpoints.getProducts when updated && data['category_id'] == 1001 => [
+      ApiEndpoints.getProducts when updated && data['category_id'] == 69 => [
         {'prd_id': 31, 'prd_name': 'Vegetable curry', 'prd_is_veg': 1},
         {'prd_id': 32, 'prd_name': 'Chicken curry', 'prd_is_veg': 2},
       ],
@@ -81,7 +106,9 @@ class _RepeatSyncApi extends ApiService {
       statusCode: 200,
       data: {
         'data': rows,
-        if (paginatedPaths.contains(path)) 'sync_time': 'cursor:$path:$partNo',
+        if (paginatedPaths.contains(path) &&
+            (path != ApiEndpoints.downloadCategories || categoryCursorAvailable))
+          'sync_time': 'cursor:$path:$partNo',
         if (isProductRequest)
           'sync_time': 'products:${data['category_id']}:${data['fav_id']}',
       },
@@ -284,32 +311,64 @@ void main() {
       (ApiEndpoints.getProductUnitsAndAddons, 0,
         'cursor:${ApiEndpoints.getProductUnitsAndAddons}:0'),
     ]));
-    expect(await storage.getCategories(), hasLength(1001));
-    final products = await storage.getProducts(categoryId: '1001');
+    final categories = await storage.getCategories();
+    expect(categories, hasLength(1001));
+    expect(categories.last['token_printer_id'], 7);
+    final products = await storage.getProducts(categoryId: '69');
     expect(products.map((row) => row['is_veg']), [1, 2]);
     final favorites = await storage.getFavoriteProducts(1, 0);
-    expect(favorites.single['category_id'], '1001');
+    expect(favorites.single['category_id'], '69');
     expect(favorites.single['is_veg'], 1);
     expect(api.productRequests, [
       (null, null, 'products:null:null'),
-      (1001, null, ''),
+      (69, null, ''),
       (null, 1, ''),
     ]);
 
     api.productRequests.clear();
     api.productsUnchanged = true;
+    api.categoryCursorAvailable = false;
     await service.syncMasterData();
     expect(api.productRequests, [
       (null, null, 'products:null:null'),
-      (1001, null, 'products:1001:null'),
+      (69, null, 'products:69:null'),
       (null, 1, 'products:null:1'),
     ]);
-    expect(await storage.getProducts(categoryId: '1001'), hasLength(2));
+    expect(await storage.getProducts(categoryId: '69'), hasLength(2));
     expect(await storage.getFavoriteProducts(1, 0), hasLength(1));
     final customers = await db.query('customers', orderBy: 'cust_id');
     expect(customers.map((row) => row['name']), [
       'Local customer',
       'New customer',
+    ]);
+
+    api.pageRequests.clear();
+    api.categoryRowTimeAvailable = true;
+    await service.syncMasterData();
+    Iterable<(String, int, Object?)> categoryRequests() => api.pageRequests
+        .where((request) => request.$1 == ApiEndpoints.downloadCategories);
+    expect(categoryRequests(), [(ApiEndpoints.downloadCategories, 0, '')]);
+    final category = (await storage.getCategories()).single;
+    expect(category['id'], '69');
+    expect(category['name'], 'TEST SDSDS');
+    expect(category['cat_pos'], '1');
+
+    api.pageRequests.clear();
+    api.addedCategoryAvailable = true;
+    await service.syncMasterData();
+    expect(categoryRequests(), [
+      (ApiEndpoints.downloadCategories, 0, '261207172921135223'),
+    ]);
+    final updatedCategories = await storage.getCategories();
+    expect(updatedCategories.map((row) => row['id']), ['69', '70']);
+    expect(updatedCategories.last['name'], 'ANAS!');
+    expect(updatedCategories.last['cat_pos'], '1');
+    expect(updatedCategories.last['token_printer_id'], 2);
+
+    api.pageRequests.clear();
+    await service.syncMasterData();
+    expect(categoryRequests(), [
+      (ApiEndpoints.downloadCategories, 0, '261207174503301269'),
     ]);
 
     await db.insert('orders', {'uuid': 'sale-after-preferences-erased'});
