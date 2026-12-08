@@ -1,9 +1,13 @@
 import 'dart:io';
 
+import 'package:dio/dio.dart';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:get/get.dart';
+import 'package:get/get.dart' hide Response;
 import 'package:get_storage/get_storage.dart';
 import 'package:restaurant_pos/app/data/Device_Roles/device_roles.dart';
 import 'package:restaurant_pos/app/data/models/order_model.dart';
@@ -11,6 +15,7 @@ import 'package:restaurant_pos/app/data/models/order_type.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/order_submission.dart';
 import 'package:restaurant_pos/app/data/services/sync_service.dart';
+import 'package:restaurant_pos/app/data/translations/app_translations.dart';
 import 'package:restaurant_pos/app/data/utils/AppState.dart';
 import 'package:restaurant_pos/app/modules/auth/controllers/auth_controller.dart';
 import 'package:restaurant_pos/app/modules/cart/controller/cart_controller.dart';
@@ -23,9 +28,81 @@ import 'package:restaurant_pos/app/modules/home/controller/settings_controller.d
 import 'package:restaurant_pos/app/modules/home/controller/table_controller.dart';
 import 'package:restaurant_pos/app/modules/home/views/cashier/cashier_view.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/models/dashboard_models.dart';
+import 'package:restaurant_pos/app/modules/home/views/settings/settings_view.dart';
 import 'package:restaurant_pos/app/modules/order_type/controller/order_type_controller.dart';
+import 'package:restaurant_pos/app/routes/app_pages.dart';
 import 'package:restaurant_pos/app/theme/app_theme.dart';
 import 'package:restaurant_pos/app/theme/theme_controller.dart';
+
+class _LocalModeSettings extends SettingsController {
+  @override
+  void onInit() {}
+
+  @override
+  Future<void> startLocalServer() async {
+    isHubServerRunning.value = true;
+  }
+}
+
+class _ClientConnectionSettings extends _LocalModeSettings {
+  final attemptedHosts = <String?>[];
+
+  @override
+  Future<void> testHubConnection() async {
+    attemptedHosts.add(hostIp.value);
+  }
+}
+
+class _OrdersForLocalMode extends OrdersController {
+  int downloads = 0;
+  CancelToken? downloadCancellation;
+
+  @override
+  void onInit() {}
+
+  @override
+  Future<void> fetchOrders() async {}
+
+  @override
+  Future<int> cacheActiveOrdersForHost({
+    required CancelToken cancelToken,
+    required void Function(int checked, int total) onProgress,
+  }) async {
+    downloads++;
+    downloadCancellation = cancelToken;
+    onProgress(1, 3);
+    await cancelToken.whenCancel;
+    return 0;
+  }
+}
+
+class _AuthWithScannerResult extends AuthController {
+  Map<String, dynamic>? scannedConfig;
+
+  @override
+  Future<void> updateBranchConfig(Map<String, dynamic> config) async {
+    scannedConfig = config;
+  }
+}
+
+class _BranchVerificationApi extends ApiService {
+  bool reject = false;
+  String? activeUrlDuringVerification;
+
+  @override
+  Future<Response> verifyBranch(
+    String serverUrl, {
+    required Map<String, dynamic> data,
+  }) async {
+    activeUrlDuringVerification = AppState.serverUrl;
+    final id = data['branch_id'];
+    return Response(
+      requestOptions: RequestOptions(path: serverUrl),
+      statusCode: reject ? 403 : 200,
+      data: reject ? null : {'token': 'token-$id', 'branch_name': 'Branch $id'},
+    );
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -61,6 +138,218 @@ void main() {
     await storageDirectory.delete(recursive: true);
   });
 
+  for (final startDownload in [false, true]) {
+    testWidgets(
+      startDownload
+          ? 'Local mode shows order progress and cancels the download before switching'
+          : 'Local mode can switch without requesting any cloud orders',
+      (tester) async {
+        GetStorage().writeInMemory('device_role_override', DeviceRole.server.name);
+        Get.put<SyncService>(_SyncWithoutPolling());
+        final orders = Get.put<OrdersController>(_OrdersForLocalMode())
+            as _OrdersForLocalMode;
+        final controller = _LocalModeSettings();
+        await tester.pumpWidget(
+          GetMaterialApp(
+            translations: AppTranslations(),
+            locale: const Locale('en', 'US'),
+            home: const Scaffold(),
+          ),
+        );
+
+        final switchMode = controller.changeOperationMode(true);
+        await tester.pumpAndSettle();
+        expect(find.text('Download active orders?'), findsOneWidget);
+        expect(controller.isOnlineMode, isTrue);
+
+        if (startDownload) {
+          await tester.tap(find.text('Download and switch'));
+          await tester.pumpAndSettle();
+          expect(find.text('Checked 1 of 3 order details'), findsOneWidget);
+          expect(controller.isOnlineMode, isTrue);
+          await tester.tap(find.text('Stop download and switch'));
+        } else {
+          await tester.tap(find.text('Switch without downloading'));
+        }
+        await tester.pumpAndSettle();
+        await switchMode;
+
+        expect(orders.downloads, startDownload ? 1 : 0);
+        expect(orders.downloadCancellation?.isCancelled, startDownload ? true : null);
+        expect(controller.isLocalMode, isTrue);
+        expect(controller.isChangingRole.value, isFalse);
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+      },
+    );
+  }
+
+  testWidgets('Local mode retries missing order details without switching mode', (
+    tester,
+  ) async {
+    GetStorage().writeInMemory('device_role_override', DeviceRole.server.name);
+    GetStorage().writeInMemory('operation_mode', OperationMode.local.name);
+    Get.put<SyncService>(_SyncWithoutPolling());
+    final orders = _OrdersForLocalMode();
+    Get.put<OrdersController>(orders);
+    final controller = _LocalModeSettings();
+    await tester.pumpWidget(
+      GetMaterialApp(
+        translations: AppTranslations(),
+        locale: const Locale('en', 'US'),
+        home: const Scaffold(),
+      ),
+    );
+
+    final retry = controller.retryLocalOrderDownload();
+    await tester.pumpAndSettle();
+    expect(find.text('Checked 1 of 3 order details'), findsOneWidget);
+    expect(DeviceConfig.isLocal, isTrue);
+    await tester.tap(find.text('Stop download'));
+    await tester.pumpAndSettle();
+    await retry;
+
+    expect(orders.downloads, 1);
+    expect(orders.downloadCancellation?.isCancelled, isTrue);
+    expect(DeviceConfig.isLocal, isTrue);
+    expect(controller.isChangingRole.value, isFalse);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('AuthController accepts a result from the named scanner route', (
+    tester,
+  ) async {
+    final controller = _AuthWithScannerResult();
+    const config = {'branch_id': 42, 'company_code': 'TEST'};
+    await tester.pumpWidget(
+      GetMaterialApp(
+        home: const Scaffold(),
+        getPages: [
+          GetPage(
+            name: Routes.QrScann,
+            page: () => Scaffold(
+              body: TextButton(
+                onPressed: () => Get.back(result: config),
+                child: const Text('Return scan'),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    final cancelled = controller.scanBranch();
+    await tester.pumpAndSettle();
+    expect(find.text('Return scan'), findsOneWidget);
+    Get.back();
+    await tester.pumpAndSettle();
+    await cancelled;
+    expect(controller.scannedConfig, isNull);
+
+    final scanned = controller.scanBranch();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Return scan'));
+    await tester.pumpAndSettle();
+    await scanned;
+    expect(controller.scannedConfig, config);
+  });
+
+  testWidgets('Settings switches labels and time picker to Arabic', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 1800);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    GetStorage().writeInMemory('device_role_override', DeviceRole.server.name);
+    GetStorage().writeInMemory('operation_mode', OperationMode.local.name);
+    Get.put<SyncService>(_SyncWithoutPolling());
+    Get.put<SettingsController>(_LocalModeSettings());
+
+    await tester.pumpWidget(
+      ScreenUtilInit(
+        designSize: const Size(360, 812),
+        builder: (context, child) => GetMaterialApp(
+          locale: const Locale('en', 'US'),
+          translations: AppTranslations(),
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          supportedLocales: const [Locale('en', 'US'), Locale('ar', 'AR')],
+          home: const SettingsView(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Backup and recovery'), findsOneWidget);
+
+    final update = Get.updateLocale(const Locale('ar', 'AR'));
+    await tester.pumpAndSettle();
+    await update;
+
+    final translations = AppTranslations().keys['ar_AR']!;
+    expect(find.text('Backup and recovery'), findsNothing);
+    expect(find.text(translations['settings_backup_recovery']!), findsOneWidget);
+    expect(find.text(translations['order_visibility']!), findsOneWidget);
+    final openingTime = find.text(translations['opening_time']!);
+    await tester.ensureVisible(openingTime);
+    await tester.tap(openingTime);
+    await tester.pumpAndSettle();
+
+    final dialog = find.byType(TimePickerDialog);
+    expect(dialog, findsOneWidget);
+    final dialogContext = tester.element(dialog);
+    expect(Directionality.of(dialogContext), TextDirection.rtl);
+    expect(
+      find.text(MaterialLocalizations.of(dialogContext).timePickerDialHelpText),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('Settings validates host IP and saves while the field has focus', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 1200);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    GetStorage().writeInMemory('device_role_override', DeviceRole.client.name);
+    GetStorage().writeInMemory('operation_mode', OperationMode.local.name);
+    Get.put<SyncService>(_SyncWithoutPolling());
+    final controller = _ClientConnectionSettings();
+    Get.put<SettingsController>(controller);
+
+    await tester.pumpWidget(
+      ScreenUtilInit(
+        designSize: const Size(360, 812),
+        builder: (context, child) => GetMaterialApp(
+          locale: const Locale('en', 'US'),
+          translations: AppTranslations(),
+          home: const SettingsView(),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Main Cashier IP'));
+    await tester.pumpAndSettle();
+    final field = find.byType(TextFormField);
+    await tester.enterText(field, '192.168.68.1000');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    expect(field, findsOneWidget);
+    expect(find.textContaining('Enter the Main Cashier IPv4 address'), findsOneWidget);
+    expect(controller.attemptedHosts, isEmpty);
+    expect(controller.hostIp.value, isNull);
+
+    await tester.enterText(field, '172.19.139.103');
+    await tester.tap(find.text('Save'));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    await tester.pumpAndSettle();
+
+    expect(field, findsNothing);
+    expect(controller.attemptedHosts, ['172.19.139.103']);
+    expect(tester.takeException(), isNull);
+  });
+
   test('order submission guard is shared across entry points', () {
     final cart = CartController();
     final first = OrderSubmission(cart);
@@ -75,6 +364,37 @@ void main() {
   });
 
   group('CartController', () {
+    test('editing preserves the assigned captain independently of the customer', () {
+      final cart = CartController();
+      cart.captainsList.assignAll([
+        {'ledger_id': 12, 'ledg_name_only': 'Other captain'},
+        {'ledger_id': 34, 'ledg_name_only': 'Captain Raj'},
+      ]);
+      cart.setCaption(12, 'Other captain');
+      final now = DateTime(2026, 10, 5);
+      cart.startEditingOrder(OrderModel(
+        id: '123',
+        invNo: '456',
+        tableId: '',
+        tableName: 'Delivery',
+        customerName: 'Cash Customer',
+        captainId: 34,
+        captainName: 'Captain Raj',
+        chairNumber: 0,
+        sales_odr_pos_status: 0,
+        sales_odr_order_type: OrderType.delivery.id,
+        items: [],
+        status: OrderStatus.draft,
+        createdAt: now,
+        orderTime: now,
+        totalAmount: 0,
+        totalTax: 0,
+      ));
+
+      expect(cart.selectedCaptainId.value, 34);
+      expect(cart.selectedCaptainName.value, 'Captain Raj');
+    });
+
     test('preserves paid add-on quantity when free allowance grows', () {
       final cart = CartController();
       final addon = AddonModel(
@@ -244,16 +564,16 @@ void main() {
       final cart = Get.put<CartController>(_CartWithoutCaptainLoad());
       final controller = OrderTypeController();
 
-      await controller.selectOrderType(OrderType.dineIn, navigate: false);
+      await controller.selectOrderType(OrderType.dineIn);
       expect(home.pageTitle, 'tables');
 
       cart.selectedTableId.value = '4';
       cart.selectedChairCount.value = 2;
-      await controller.selectOrderType(OrderType.dineIn, navigate: false);
+      await controller.selectOrderType(OrderType.dineIn);
       expect(home.pageTitle, 'dashboard');
       expect(cart.selectedTableId.value, '4');
 
-      await controller.selectOrderType(OrderType.pickUp, navigate: false);
+      await controller.selectOrderType(OrderType.pickUp);
       expect(controller.selectedType.value, OrderType.pickUp);
       expect(AppState.orderType, OrderType.pickUp);
       expect(cart.selectedTableId.value, isEmpty);
@@ -420,6 +740,76 @@ void main() {
     },
   );
 
+  testWidgets('AuthController replaces the verified branch only after success', (
+    tester,
+  ) async {
+    const deviceInfo = MethodChannel('dev.fluttercommunity.plus/device_info');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      deviceInfo,
+      (_) async => {
+        'computerName': 'Test device',
+        'hostName': 'test',
+        'arch': 'arm64',
+        'model': 'Test model',
+        'kernelVersion': '',
+        'osRelease': '',
+        'majorVersion': 0,
+        'minorVersion': 0,
+        'patchVersion': 0,
+        'activeCPUs': 1,
+        'memorySize': 0,
+        'cpuFrequency': 0,
+      },
+    );
+    addTearDown(() => messenger.setMockMethodCallHandler(deviceInfo, null));
+
+    Get.reset();
+    final api = _BranchVerificationApi();
+    Get.put<ApiService>(api);
+    final controller = Get.put(AuthController());
+    final storage = GetStorage();
+    await tester.pumpWidget(GetMaterialApp(home: const Scaffold()));
+
+    await tester.runAsync(() => controller.updateBranchConfig({
+      'server_url': 'https://first.example/',
+      'company_code': 'FIRST',
+      'branch_id': 1,
+    }));
+    await tester.pumpAndSettle();
+    expect(controller.isVerified.value, isTrue);
+    expect(controller.getBranchInfo(), 'FIRST - Branch 1');
+
+    controller.isEditingBranchCode.value = true;
+    api.reject = true;
+    await tester.runAsync(() => controller.processQrValue(
+      '{"server_url":"https://second.example/","company_code":"SECOND","branch_id":2}',
+    ));
+    await tester.pumpAndSettle();
+
+    expect(controller.isVerified.value, isTrue);
+    expect(controller.isEditingBranchCode.value, isTrue);
+    expect(controller.getBranchInfo(), 'FIRST - Branch 1');
+    expect(storage.read('branch_token'), 'token-1');
+    expect(storage.read('base_url'), 'https://first.example/');
+    expect(api.activeUrlDuringVerification, 'https://first.example/');
+
+    api.reject = false;
+    await tester.runAsync(() => controller.updateBranchConfig({
+      'server_url': 'https://second.example/',
+      'company_code': 'SECOND',
+      'branch_id': 2,
+    }));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(controller.isEditingBranchCode.value, isFalse);
+    expect(controller.getBranchInfo(), 'SECOND - Branch 2');
+    expect(storage.read('branch_token'), 'token-2');
+    expect(storage.read('base_url'), 'https://second.example/');
+  });
+
   testWidgets('ThemeController restores and updates the saved preference', (
     tester,
   ) async {
@@ -438,6 +828,7 @@ void main() {
   for (final (viewport, themeMode) in [
     (const Size(1920, 1080), ThemeMode.light),
     (const Size(1920, 1080), ThemeMode.dark),
+    (const Size(960, 600), ThemeMode.light),
     (const Size(760, 1024), ThemeMode.light),
     (const Size(390, 844), ThemeMode.light),
     (const Size(390, 844), ThemeMode.dark),
@@ -453,6 +844,10 @@ void main() {
           theme: AppTheme.lightTheme,
           darkTheme: AppTheme.darkTheme,
           themeMode: themeMode,
+          builder: (context, child) {
+            ScreenUtil.init(context, designSize: viewport);
+            return child!;
+          },
           home: const SizedBox.shrink(),
           getPages: [
             GetPage(
@@ -512,6 +907,78 @@ void main() {
         expect(find.text('checkout_payment_method').hitTestable(), findsOneWidget);
       } else {
         expect(find.text('bill_summary').hitTestable(), findsOneWidget);
+        final tile = find.descendant(
+          of: find.byType(ExpansionTile),
+          matching: find.byType(ListTile),
+        );
+        final controller = Get.find<CashierController>();
+        if (viewport.width >= 900) {
+          for (final (label, editingController) in [
+            ('discount', controller.discountController),
+            ('round_off', controller.roundOffController),
+          ]) {
+            final labelFinder = find.text(label).hitTestable();
+            expect(labelFinder, findsOneWidget);
+            expect(tester.widget<Text>(labelFinder).style?.fontSize, greaterThanOrEqualTo(14));
+            final field = find.byWidgetPredicate(
+              (widget) => widget is TextField && widget.controller == editingController,
+            ).hitTestable();
+            expect(field, findsOneWidget);
+            expect(tester.widget<TextField>(field).style?.fontSize, greaterThanOrEqualTo(16));
+          }
+          final roundOffSign = find.byTooltip('checkout_make_negative');
+          expect(roundOffSign.hitTestable(), findsOneWidget);
+          await tester.tap(roundOffSign);
+          await tester.pumpAndSettle();
+          expect(controller.roundOffIsNegative.value, isTrue);
+        }
+        final customerField = find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.controller == controller.customerNameController,
+        );
+
+        expect(customerField, findsNothing);
+        await tester.tap(find.widgetWithText(OutlinedButton, 'customer_info'));
+        await tester.pumpAndSettle();
+        expect(find.byType(Dialog), findsOneWidget);
+        expect(customerField, findsOneWidget);
+
+        await tester.enterText(customerField, 'Tablet customer');
+        final closeDialog = find.descendant(
+          of: find.byType(Dialog),
+          matching: find.byType(FilledButton),
+        );
+        await tester.ensureVisible(closeDialog);
+        await tester.tap(closeDialog);
+        await tester.pumpAndSettle();
+        expect(find.byType(Dialog), findsNothing);
+        expect(customerField, findsNothing);
+        expect(controller.customerNameController.text, 'Tablet customer');
+
+        final cashField = find.byWidgetPredicate(
+          (widget) =>
+              widget is TextField &&
+              widget.controller == controller.amountController,
+        );
+
+        expect(cashField, findsNothing);
+        await tester.ensureVisible(tile);
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(cashField, findsOneWidget);
+
+        await tester.enterText(cashField, '120.00');
+        await tester.ensureVisible(tile);
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(cashField, findsNothing);
+
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(cashField, findsOneWidget);
+        expect(controller.amountController.text, '120.00');
       }
       expect(tester.takeException(), isNull);
     });

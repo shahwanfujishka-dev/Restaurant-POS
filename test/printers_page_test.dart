@@ -91,6 +91,13 @@ void main() {
       printers.wifiPrinters.add(
         PrinterModel(name: 'Bar device', address: '192.168.1.21', type: 'wifi'),
       );
+      printers.bluetoothPrinters.add(
+        PrinterModel(
+          name: 'Paired thermal printer',
+          address: '00:11:22:33:44:55',
+          type: 'bluetooth',
+        ),
+      );
       await tester.pumpWidget(
         GetMaterialApp(
           theme: AppTheme.lightTheme,
@@ -107,6 +114,18 @@ void main() {
           home: const Scaffold(body: PrintersPage()),
         ),
       );
+
+      expect(find.text('Paired thermal printer'), findsOneWidget);
+      expect(find.text('Grant Permissions'), findsNothing);
+      printers.isBluetoothPermissionGranted.value = false;
+      await tester.pump();
+      expect(find.text('Grant Permissions'), findsOneWidget);
+      printers.bluetoothPermissionBlocked.value = true;
+      await tester.pump();
+      expect(find.text('Open app settings'), findsOneWidget);
+      printers.isBluetoothPermissionGranted.value = true;
+      printers.bluetoothPrinters.clear();
+      await tester.pump();
 
       expect(find.text('Kitchen is offline'), findsOneWidget);
       expect(find.text('1 of 2 assigned'), findsOneWidget);

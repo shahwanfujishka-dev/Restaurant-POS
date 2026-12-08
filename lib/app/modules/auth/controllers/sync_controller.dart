@@ -80,43 +80,31 @@ class SyncController extends GetxController {
     }
   }
 
-  Future<void> _fetchAddonsPaginated(DatabaseHelper staging, int userId) async {
-    const int pageLimit = 1000;
-    int partNo = 0;
-    bool isFirstPage = true;
-    int totalFetched = 0;
-
-    while (true) {
-      statusMessage.value = 'fetching_addons_page'.trParams({'page': (partNo + 1).toString()});
-
-      final response = await _postForSync(
-        ApiEndpoints.getProductUnitsAndAddons,
-        data: {
-          "usr_id": userId,
-          "part_no": partNo,
-          "limit": pageLimit,
-          "sync_time": "",
-        },
-      );
-
-      final List<dynamic> pageData = response.data['data'] ?? [];
-      if (pageData.isEmpty) break;
-
-      if (isFirstPage) {
-        isFirstPage = false;
-      }
-
-      await staging.insertBulkProductUnits(pageData);
-      totalFetched += pageData.length;
-      progress.value =
-          (0.90 + (totalFetched / (totalFetched + pageLimit)) * 0.09).clamp(
-            0.90,
-            0.99,
-          );
-      if (pageData.length < pageLimit) break;
-
-      partNo++;
-    }
+  Future<void> _fetchAddonsPaginated(DatabaseHelper staging, int userId) {
+    var totalFetched = 0;
+    return SyncService.downloadMasterPages(
+      staging,
+      ApiEndpoints.getProductUnitsAndAddons,
+      'bulk_product_units',
+      (path, {required data}) => _postForSync(
+        path,
+        data: {'usr_id': userId, ...data},
+      ),
+      (page, _) async {
+        await staging.insertBulkProductUnits(page);
+        totalFetched += page.length;
+        progress.value =
+            (0.90 + (totalFetched / (totalFetched + 1000)) * 0.09).clamp(
+              0.90,
+              0.99,
+            );
+      },
+      onPage: (partNo) {
+        statusMessage.value = 'fetching_addons_page'.trParams({
+          'page': (partNo + 1).toString(),
+        });
+      },
+    );
   }
 
   Future<void> startSync() async {
@@ -139,7 +127,7 @@ class SyncController extends GetxController {
       isComplete.value = true;
       await Future<void>.delayed(const Duration(milliseconds: 1400));
       if (!isClosed) {
-        Get.offAllNamed(ScreenType.isMobile() ? Routes.ORDER_TYPE : Routes.HOME);
+        Get.offAllNamed(Routes.HOME);
       }
     } catch (error, stackTrace) {
       if (isClosed) return;
@@ -153,7 +141,7 @@ class SyncController extends GetxController {
   void retryNow() {
     if (_retryGate == null) return;
     _retryTimer?.cancel();
-    final gate = _retryGate!;
+      final gate = _retryGate!;
     _retryGate = null;
     retrySeconds.value = 0;
     gate.complete();
@@ -269,72 +257,70 @@ class SyncController extends GetxController {
   Future<List<dynamic>> _downloadCatalog(DatabaseHelper staging) async {
     final int userId = int.tryParse(AppState.userId) ?? 0;
 
-    final apiResults = await Future.wait([
-      _postForSync(
-        ApiEndpoints.downloadCategories,
-        data: {"part_no": 0, "limit": 1000, "sync_time": ""},
+    final (_, _, apiResults) = await (
+      SyncService.downloadMasterCategories(staging, _postForSync),
+      SyncService.downloadMasterCustomers(
+        staging,
+        _postForSync,
+        replaceCustomers: true,
       ),
-      _postForSync(
-        ApiEndpoints.getTables,
-        data: {"usr_id": userId},
-      ),
-      _postForSync(
-        ApiEndpoints.listFavorites,
-        data: {"usr_id": userId},
-      ),
-      _postForSync(
-        ApiEndpoints.getVatType,
-        data: {"part_no": 0, "limit": 500, "sync_time": ""},
-      ),
-      _postForSync(
-        ApiEndpoints.getBranchCashAccounts,
-        data: {"usr_id": userId},
-      ),
-      _postForSync(
-        ApiEndpoints.getBranchBankAccounts,
-        data: {"usr_id": userId},
-      ),
-      _postForSync(
-        ApiEndpoints.listSoldOrders,
-        data: {
-          "usr_id": userId,
-          "date": DateFormat('yyyy-MM-dd').format(DateTime.now()),
-        },
-      ),
-      _postForSync(
-        ApiEndpoints.downloadCustomers,
-        data: {"part_no": 0, "limit": 1000, "sync_time": ""},
-      ),
-      _postForSync(
-        ApiEndpoints.getCaptains,
-        data: {"usr_id": userId},
-      ),
-      _postForSync(
-        ApiEndpoints.getUpiSettings,
-        data: {"usr_id": userId},
-      ),
-      _postForSync(
-        ApiEndpoints.downloadUnits,
-        data: {"part_no": 0, "limit": "", "sync_time": ""},
-      ),
-      _postForSync(
-        ApiEndpoints.downloadStockUnitRates,
-        data: {"part_no": 0, "limit": "", "sync_time": ""},
-      ),
-    ]);
+      Future.wait([
+        _postForSync(
+          ApiEndpoints.getTables,
+          data: {"usr_id": userId},
+        ),
+        _postForSync(
+          ApiEndpoints.listFavorites,
+          data: {"usr_id": userId},
+        ),
+        _postForSync(
+          ApiEndpoints.getVatType,
+          data: {"part_no": 0, "limit": 500, "sync_time": ""},
+        ),
+        _postForSync(
+          ApiEndpoints.getBranchCashAccounts,
+          data: {"usr_id": userId},
+        ),
+        _postForSync(
+          ApiEndpoints.getBranchBankAccounts,
+          data: {"usr_id": userId},
+        ),
+        _postForSync(
+          ApiEndpoints.listSoldOrders,
+          data: {
+            "usr_id": userId,
+            "date": DateFormat('yyyy-MM-dd').format(DateTime.now()),
+          },
+        ),
+        _postForSync(
+          ApiEndpoints.getCaptains,
+          data: {"usr_id": userId},
+        ),
+        _postForSync(
+          ApiEndpoints.getUpiSettings,
+          data: {"usr_id": userId},
+        ),
+        _postForSync(
+          ApiEndpoints.downloadUnits,
+          data: {"part_no": 0, "limit": "", "sync_time": ""},
+        ),
+        _postForSync(
+          ApiEndpoints.downloadStockUnitRates,
+          data: {"part_no": 0, "limit": "", "sync_time": ""},
+        ),
+      ]),
+    ).wait;
 
     progress.value = 0.10;
     statusMessage.value = 'processing_metadata'.tr;
 
-    final categoryResponse = apiResults[0];
-    final tablesResponse = apiResults[1];
-    final vatResponse = apiResults[3];
-    final cashAccResponse = apiResults[4];
-    final bankAccResponse = apiResults[5];
-    final soldOrdersResponse = apiResults[6];
-    final customerResponse = apiResults[7];
-    final captainsResponse = apiResults[8];
-    final upiResponse = apiResults[9];
+    final tablesResponse = apiResults[0];
+    final vatResponse = apiResults[2];
+    final cashAccResponse = apiResults[3];
+    final bankAccResponse = apiResults[4];
+    final soldOrdersResponse = apiResults[5];
+    final captainsResponse = apiResults[6];
+    final upiResponse = apiResults[7];
 
     if (upiResponse.statusCode == 200) {
       var upiData = upiResponse.data['data'];
@@ -347,13 +333,8 @@ class SyncController extends GetxController {
       }
     }
 
-    if (customerResponse.statusCode == 200) {
-      final List<dynamic> customerData = customerResponse.data['data'] ?? [];
-      await staging.insertCustomers(customerData.cast<Map<String, dynamic>>());
-    }
-
     if (captainsResponse.statusCode == 200) {
-      final List<dynamic> captainsData = captainsResponse.data['data'] ?? [];
+      final captainsData = SyncService.masterRows(captainsResponse);
       await staging.insertCaptains(captainsData.cast<Map<String, dynamic>>());
     }
 
@@ -373,20 +354,7 @@ class SyncController extends GetxController {
       await staging.insertLedgers(data.cast<Map<String, dynamic>>(), 'bank');
     }
 
-    final List<Map<String, dynamic>> categories = [];
-    if (categoryResponse.statusCode == 200) {
-      final List<dynamic> data = categoryResponse.data['data'] ?? [];
-      for (int i = 0; i < data.length; i++) {
-        final json = data[i];
-        categories.add({
-          'id': (json['cat_id'] ?? '').toString().trim(),
-          'name': (json['cat_name'] ?? '').toString(),
-          'cat_pos': (json['cat_pos'] ?? '').toString(),
-          'token_printer_id': (json['cat_token_printer'] as num? ?? 0).toInt(),
-          'sort_order': i,
-        });
-      }
-    }
+    final categories = await staging.getCategories();
 
     Set<int> priceGroupIds = {0};
     List<dynamic> areasData = [];
@@ -398,8 +366,8 @@ class SyncController extends GetxController {
     }
 
     final List<Map<String, dynamic>> favorites = [];
-    if (apiResults[2].statusCode == 200) {
-      final List<dynamic> favData = apiResults[2].data['data'] ?? [];
+    if (apiResults[1].statusCode == 200) {
+      final List<dynamic> favData = apiResults[1].data['data'] ?? [];
       for (var json in favData) {
         final dynamic fId = json['fav_id'] ?? json['favp_id'] ?? json['id'];
         if (fId != null) {
@@ -415,7 +383,6 @@ class SyncController extends GetxController {
     stage.value = SyncStage.tables;
     statusMessage.value = 'sync_saving_tables'.tr;
     await Future.wait([
-      staging.insertCategories(categories),
       staging.insertAreas(areasData.cast<Map<String, dynamic>>()),
       staging.insertFavorites(favorites),
     ]);
@@ -424,7 +391,7 @@ class SyncController extends GetxController {
 
     stage.value = SyncStage.menu;
     statusMessage.value = 'processing_metadata'.tr;
-    final List<dynamic> unitsData = apiResults[10].data['data'] ?? [];
+    final unitsData = SyncService.masterRows(apiResults[8]);
     await staging.insertUnits(unitsData);
 
     final posCategories = categories.where((c) => c['cat_pos'] == "1").toList();
@@ -437,7 +404,7 @@ class SyncController extends GetxController {
       stage.value = SyncStage.workspace;
       statusMessage.value = 'sync_saving_stock'.tr;
     }
-    final List<dynamic> ratesData = apiResults[11].data['data'] ?? [];
+    final ratesData = SyncService.masterRows(apiResults[9]);
     await staging.insertStockUnitRates(ratesData);
 
     if (!isCaptain) stage.value = SyncStage.finalizing;
@@ -562,9 +529,13 @@ class SyncController extends GetxController {
     if (catId != null) requestData["category_id"] = int.tryParse(catId) ?? 0;
     if (favId != null) requestData["fav_id"] = favId;
 
-    final res = await _postForSync(ApiEndpoints.getProducts, data: requestData);
+    final res = await SyncService.downloadMasterProductList(
+      staging,
+      requestData,
+      _postForSync,
+    );
 
-    final List<dynamic> rawData = res.data['data'] ?? [];
+    final rawData = SyncService.masterRows(res);
     if (rawData.isEmpty) return;
 
     final String baseUrl = res.data['url']?.toString() ?? "";
@@ -595,7 +566,7 @@ class SyncController extends GetxController {
       });
       if (favId != null) favoriteProductIds.add(prdId);
     }
-    await staging.insertProducts(products);
+    await staging.insertProducts(products, insertMissing: favId != null);
     if (favId != null && favoriteProductIds.isNotEmpty) {
       await staging.insertFavoriteProducts(favId, pgId, favoriteProductIds);
     }

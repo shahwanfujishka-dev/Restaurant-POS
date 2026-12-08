@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show mapEquals, setEquals;
 import 'package:flutter/material.dart';
@@ -14,6 +15,7 @@ import '../../../data/services/api_endpoints.dart';
 import '../../../data/services/api_services.dart';
 import '../../../data/services/database_helper.dart';
 import '../../../data/services/local_hub_client.dart';
+import '../../../data/services/local_hub_order_service.dart';
 import '../../../data/utils/AppState.dart';
 import '../../../theme/app_theme.dart';
 import '../../../widgets/navigation_rail.dart';
@@ -178,10 +180,42 @@ class TablesController extends GetxController with WidgetsBindingObserver {
     return 0;
   }
 
+  Future<List<Map<String, dynamic>>> fetchCloudAreas({
+    CancelToken? cancelToken,
+  }) async {
+    final response = await _apiService.post(
+      ApiEndpoints.getTables,
+      data: {'usr_id': int.tryParse(AppState.userId) ?? 0},
+      cancelToken: cancelToken,
+    );
+    final body = response.data;
+    final areas = body is Map ? body['data'] : body;
+    if (response.statusCode != 200 || areas is! List) {
+      throw StateError('Live table availability is unavailable.');
+    }
+    return areas.cast<Map<String, dynamic>>();
+  }
+
   // Dual-Load Strategy: Load from DB first (instant), then API for fresh status
-  Future<void> fetchTables({bool silent = false}) async {
+  Future<void> fetchTables({bool silent = false, bool requireFresh = false}) async {
     _activeFetches++;
     try {
+      if (DeviceConfig.isLocal && DeviceConfig.isServer && !requireFresh) {
+        if (!silent && areas.isEmpty) isLoading.value = true;
+        final snapshot = await LocalHubOrderService.instance.fetchMasterTables();
+        if (snapshot['success'] == true && snapshot['data'] is List) {
+          localOrdersOccupancy.clear();
+          pendingUpdateIds.clear();
+          _publishAreas(
+            (snapshot['data'] as List)
+                .cast<Map<String, dynamic>>()
+                .map(AreaModel.fromJson)
+                .toList(),
+          );
+        }
+        return;
+      }
+
       if (!silent) {
         if (areas.isEmpty) isLoading.value = true;
         await _updateLocalOccupancy();
@@ -211,30 +245,20 @@ class TablesController extends GetxController with WidgetsBindingObserver {
           }
         }
       } else {
-        // CLOUD MODE (or Local Hub Host)
-        final Map<String, dynamic> requestBody = {
-          "usr_id": int.tryParse(AppState.userId) ?? 0,
-        };
+        // Online refresh or an explicit live availability check.
         try {
-          final response = await _apiService.post(
-            ApiEndpoints.getTables,
-            data: requestBody,
-          );
-          if (response.statusCode == 200) {
-            if (response.data is Map && response.data['data'] is List) {
-              dataList = response.data['data'];
-              hasAuthoritativeResponse = true;
-            } else if (response.data is List) {
-              dataList = response.data;
-              hasAuthoritativeResponse = true;
-            }
-          }
+          dataList = await fetchCloudAreas();
+          hasAuthoritativeResponse = true;
         } catch (e) {
+          if (requireFresh) rethrow;
           debugPrint("fetchTables: Cloud API failed, using local cache: $e");
           return;
         }
       }
 
+      if (requireFresh && !hasAuthoritativeResponse) {
+        throw StateError('Live table availability is unavailable.');
+      }
       if (hasAuthoritativeResponse) {
         // The API response is a complete snapshot; reconcile removals as well as updates.
         await _dbHelper.insertAreas(dataList.cast<Map<String, dynamic>>());
@@ -242,6 +266,7 @@ class TablesController extends GetxController with WidgetsBindingObserver {
         await _loadFromLocalDB();
       }
     } catch (e) {
+      if (requireFresh) rethrow;
       debugPrint('Error fetching tables: $e');
     } finally {
       _activeFetches--;
@@ -261,8 +286,8 @@ class TablesController extends GetxController with WidgetsBindingObserver {
         if (status == 'paid' || status == 'cancelled' || status == 'deleted')
           continue;
 
-        final tableId = (order['table_id'] as num?)?.toInt();
-        if (tableId == null) continue;
+        final tableId = _safeInt(order['table_id']);
+        if (tableId <= 0) continue;
 
         // Mark both UUID and server_id to avoid double counting with Host data
         final uuid = order['uuid']?.toString();
@@ -323,6 +348,10 @@ class TablesController extends GetxController with WidgetsBindingObserver {
         ),
     ];
 
+    _publishAreas(fetchedAreas);
+  }
+
+  void _publishAreas(List<AreaModel> fetchedAreas) {
     areas.assignAll(fetchedAreas);
     if (areas.isEmpty) {
       selectedArea.value = null;
@@ -357,18 +386,22 @@ class TablesController extends GetxController with WidgetsBindingObserver {
                     order['uuid'] ??
                     order['local_uuid'])
                 ?.toString();
+        final localUuid = order['local_uuid']?.toString();
 
         // Skip current editing order's seats in occupied calculation
         if (cartController.isEditing &&
             ((orderInvNo != null &&
                     orderInvNo == cartController.editingInvNo.value) ||
                 (orderId != null &&
-                    orderId == cartController.editingOrderId.value))) {
+                    orderId == cartController.editingOrderId.value) ||
+                (localUuid != null &&
+                    localUuid == cartController.editingOrderId.value))) {
           continue;
         }
 
         // Skip orders that have a pending local update (we use the local count instead)
-        if (orderId != null && pendingUpdateIds.contains(orderId)) {
+        if (pendingUpdateIds.contains(orderId) ||
+            pendingUpdateIds.contains(localUuid)) {
           continue;
         }
 
@@ -388,17 +421,7 @@ class TablesController extends GetxController with WidgetsBindingObserver {
     return occupied;
   }
 
-  List<TableModel> get visibleTables {
-    final cartController = Get.find<CartController>();
-    final originalTableId = cartController.isEditing
-        ? cartController.originalTableId.value
-        : '';
-    return (selectedArea.value?.tables ?? <TableModel>[])
-        .where((table) =>
-            table.availableSeatCount > 0 ||
-            table.id.toString() == originalTableId)
-        .toList();
-  }
+  List<TableModel> get visibleTables => selectedArea.value?.tables ?? [];
 
   void selectTable(TableModel table) {
     final cartController = Get.find<CartController>();

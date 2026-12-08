@@ -1,19 +1,123 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:get/get.dart';
+import 'package:get/get.dart' hide Response;
 import 'package:get_storage/get_storage.dart';
 import 'package:restaurant_pos/app/data/Device_Roles/device_roles.dart';
+import 'package:restaurant_pos/app/data/services/api_endpoints.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/database_helper.dart';
 import 'package:restaurant_pos/app/data/services/sync_service.dart';
 import 'package:restaurant_pos/app/data/utils/AppState.dart';
 import 'package:restaurant_pos/app/modules/cart/controller/cart_controller.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _RepeatSyncApi extends ApiService {
+  bool updated = false;
+  bool categoryCursorAvailable = true;
+  bool categoryRowTimeAvailable = false;
+  bool addedCategoryAvailable = false;
+  bool productsUnchanged = false;
+  final productRequests = <(Object?, Object?, Object?)>[];
+  final pageRequests = <(String, int, Object?)>[];
+
+  @override
+  Future<Response> postForMasterSync(
+    String path, {
+    required Map<String, dynamic> data,
+    Options? options,
+    CancelToken? cancelToken,
+  }) async {
+    final partNo = data['part_no'];
+    const paginatedPaths = {
+      ApiEndpoints.downloadCategories,
+      ApiEndpoints.downloadCustomers,
+      ApiEndpoints.getProductUnitsAndAddons,
+    };
+    if (partNo is int && paginatedPaths.contains(path)) {
+      pageRequests.add((path, partNo, data['sync_time']));
+    }
+    final isProductRequest = path == ApiEndpoints.getProducts;
+    if (isProductRequest) {
+      productRequests.add((
+        data['category_id'],
+        data['fav_id'],
+        data['sync_time'],
+      ));
+    }
+    final Object rows = switch (path) {
+      ApiEndpoints.getProducts when productsUnchanged && data['fav_id'] != 1 => [],
+      ApiEndpoints.downloadCategories when addedCategoryAvailable => [
+        {
+          'cat_id': 70,
+          'cat_name': 'ANAS!',
+          'cat_flag': 1,
+          'cat_pos': 1,
+          'cat_tax_cat_id': 3,
+          'server_sync_flag': 0,
+          'server_sync_time': 261207174503301269,
+          'local_sync_time': 0,
+          'cat_token_printer': 2,
+        },
+      ],
+      ApiEndpoints.downloadCategories when updated => [
+        {
+          'cat_id': 69,
+          'cat_pos': 1,
+          'cat_name': 'TEST SDSDS',
+          'cat_flag': 1,
+          'server_sync_flag': 0,
+          if (categoryRowTimeAvailable)
+            'server_sync_time': 261207172921135223,
+          'cat_token_printer': '7',
+        },
+      ],
+      ApiEndpoints.downloadCategories => switch (partNo) {
+        0 => List.generate(1000, (i) => {'cat_id': i + 100, 'cat_pos': 0}),
+        _ => [],
+      },
+      ApiEndpoints.getVatType => {'vat_type': 0},
+      ApiEndpoints.getCaptains => [
+        {'ledger_id': 15, 'ledger_name': 'Original captain'},
+        if (updated) {'ledger_id': 16, 'ledger_name': 'New captain'},
+      ],
+      ApiEndpoints.downloadCustomers => [
+        if (updated) {'cust_id': 21, 'name': 'New customer'},
+      ],
+      ApiEndpoints.listFavorites => [
+        if (productsUnchanged) {'favp_id': 11, 'favp_name': 'jacket'},
+        if (updated) {'fav_id': 1, 'fav_name': 'Favorites'},
+      ],
+      ApiEndpoints.getProducts when updated && data['fav_id'] == 1 => [
+        if (!productsUnchanged) {'prd_id': 31, 'prd_name': 'Vegetable curry'},
+        if (productsUnchanged && data['sync_time'] == '')
+          {'prd_id': 32, 'prd_name': 'Chicken curry'},
+      ],
+      ApiEndpoints.getProducts when updated && data['category_id'] == 69 => [
+        {'prd_id': 31, 'prd_name': 'Vegetable curry', 'prd_is_veg': 1},
+        {'prd_id': 32, 'prd_name': 'Chicken curry', 'prd_is_veg': 2},
+      ],
+      _ => [],
+    };
+    return Response(
+      requestOptions: RequestOptions(path: path),
+      statusCode: 200,
+      data: {
+        'data': rows,
+        if (paginatedPaths.contains(path) &&
+            (path != ApiEndpoints.downloadCategories || categoryCursorAvailable))
+          'sync_time': 'cursor:$path:$partNo',
+        if (isProductRequest)
+          'sync_time': 'products:${data['category_id']}:${data['fav_id']}',
+      },
+    );
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -35,7 +139,8 @@ void main() {
       Get.reset();
       await DefaultCacheManager().dispose();
       await db.close();
-      // GetStorage can recreate its backup while the test directory is deleted.
+      // GetStorage writes backup files asynchronously after flushing storage.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
       for (var attempt = 0; ; attempt++) {
         try {
           await directory.delete(recursive: true);
@@ -48,7 +153,8 @@ void main() {
       }
     });
 
-    Get.put(ApiService());
+    final api = _RepeatSyncApi();
+    Get.put<ApiService>(api);
     final service = SyncService();
     await AppState.updateSession(profile: {'usr_id': 42, 'usr_type': 7});
     expect(AppState.userType, 7);
@@ -92,6 +198,10 @@ void main() {
         await staging.insertCategories([
           {'id': 'failed', 'name': 'Incomplete menu', 'sort_order': 0},
         ]);
+        await staging.saveSetting(
+          'master_sync_time:${ApiEndpoints.downloadCategories}',
+          'unpublished-checkpoint',
+        );
         started.complete();
         await download.future;
       }, fullRefresh: true),
@@ -103,6 +213,10 @@ void main() {
 
     download.completeError(StateError('Connection lost'));
     await failure;
+    expect(
+      await storage.getSetting('master_sync_time:${ApiEndpoints.downloadCategories}'),
+      isNull,
+    );
     expect(await AppState.requiresMasterSync(), isTrue);
     expect((await storage.getCategories()).single['id'], 'old');
 
@@ -171,16 +285,144 @@ void main() {
     expect(await db.query('token_printer_assignments'), isEmpty);
     expect(await storage.getSetting('local_inv_seq_TEST'), '12');
 
+    final liveCart = Get.put(CartController());
+    await service.syncMasterData();
+    expect(liveCart.captainsList.map((row) => row['ledger_id']), [15]);
+    expect(await storage.getProducts(), isEmpty);
+    expect(api.pageRequests, unorderedEquals([
+      (ApiEndpoints.downloadCategories, 0, ''),
+      (ApiEndpoints.downloadCategories, 1, ''),
+      (ApiEndpoints.downloadCustomers, 0, ''),
+      (ApiEndpoints.getProductUnitsAndAddons, 0, ''),
+    ]));
+    api.pageRequests.clear();
+    expect(api.productRequests, [(null, null, '')]);
+    api.productRequests.clear();
+
+    await storage.insertCustomers([
+      {'cust_id': 20, 'name': 'Local customer'},
+    ]);
+    api.updated = true;
+    await service.syncMasterData();
+
+    expect(liveCart.captainsList.map((row) => row['ledger_id']), [15, 16]);
+    expect(api.pageRequests, unorderedEquals([
+      (ApiEndpoints.downloadCategories, 0,
+        'cursor:${ApiEndpoints.downloadCategories}:1'),
+      (ApiEndpoints.downloadCustomers, 0,
+        'cursor:${ApiEndpoints.downloadCustomers}:0'),
+      (ApiEndpoints.getProductUnitsAndAddons, 0,
+        'cursor:${ApiEndpoints.getProductUnitsAndAddons}:0'),
+    ]));
+    final categories = await storage.getCategories();
+    expect(categories, hasLength(1001));
+    expect(categories.last['token_printer_id'], 7);
+    final products = await storage.getProducts(categoryId: '69');
+    expect(products.map((row) => row['is_veg']), [1, 2]);
+    final favorites = await storage.getFavoriteProducts(1, 0);
+    expect(favorites.single['category_id'], '69');
+    expect(favorites.single['is_veg'], 1);
+    expect(api.productRequests, [
+      (null, null, 'products:null:null'),
+      (69, null, ''),
+      (null, 1, ''),
+    ]);
+
+    api.productRequests.clear();
+    api.productsUnchanged = true;
+    api.categoryCursorAvailable = false;
+    await service.syncMasterData();
+    expect(api.productRequests, [
+      (null, null, 'products:null:null'),
+      (69, null, 'products:69:null'),
+      (null, 11, ''),
+      (null, 1, ''),
+    ]);
+    expect(await storage.getProducts(categoryId: '69'), hasLength(2));
+    final favoriteGroups = await storage.getFavorites();
+    expect(favoriteGroups.map((row) => row['name']), ['jacket', 'Favorites']);
+    expect(await storage.getFavoriteProducts(11, 0), isEmpty);
+    final updatedFavorites = await storage.getFavoriteProducts(1, 0);
+    expect(updatedFavorites.map((row) => row['id']), ['32']);
+    final customers = await db.query('customers', orderBy: 'cust_id');
+    expect(customers.map((row) => row['name']), [
+      'Local customer',
+      'New customer',
+    ]);
+
+    api.pageRequests.clear();
+    api.categoryRowTimeAvailable = true;
+    await service.syncMasterData();
+    Iterable<(String, int, Object?)> categoryRequests() => api.pageRequests
+        .where((request) => request.$1 == ApiEndpoints.downloadCategories);
+    expect(categoryRequests(), [(ApiEndpoints.downloadCategories, 0, '')]);
+    final category = (await storage.getCategories()).single;
+    expect(category['id'], '69');
+    expect(category['name'], 'TEST SDSDS');
+    expect(category['cat_pos'], '1');
+
+    api.pageRequests.clear();
+    api.addedCategoryAvailable = true;
+    await service.syncMasterData();
+    expect(categoryRequests(), [
+      (ApiEndpoints.downloadCategories, 0, '261207172921135223'),
+    ]);
+    final updatedCategories = await storage.getCategories();
+    expect(updatedCategories.map((row) => row['id']), ['69', '70']);
+    expect(updatedCategories.last['name'], 'ANAS!');
+    expect(updatedCategories.last['cat_pos'], '1');
+    expect(updatedCategories.last['token_printer_id'], 2);
+
+    api.pageRequests.clear();
+    await service.syncMasterData();
+    expect(categoryRequests(), [
+      (ApiEndpoints.downloadCategories, 0, '261207174503301269'),
+    ]);
+
+    await db.insert('orders', {'uuid': 'sale-after-preferences-erased'});
+    await db.insert('payments', {
+      'order_uuid': 'sale-after-preferences-erased',
+    });
+    await preferences.erase();
+
+    final nextProfile = {'usr_id': 44};
+    await expectLater(
+      AppState.updateSession(profile: nextProfile),
+      throwsA(
+        isA<PendingSalesSignInError>()
+            .having((error) => error.count, 'count', 2)
+            .having(
+              (error) => error.message,
+              'message',
+              contains('previous sign-in details are missing'),
+            ),
+      ),
+    );
+    expect(AppState.isLoggedIn, isFalse);
+    expect(await storage.getPendingSyncTotal(), 2);
+
+    await expectLater(
+      AppState.updateSession(profile: nextProfile, confirmedDiscardCount: 1),
+      throwsA(isA<PendingSalesSignInError>()),
+    );
+    expect(await storage.getPendingSyncTotal(), 2);
+
+    await AppState.updateSession(profile: nextProfile, confirmedDiscardCount: 2);
+    expect(AppState.userId, '44');
+    expect(await storage.getPendingSyncTotal(), 0);
+    expect(await db.query('orders'), isEmpty);
+    expect(await db.query('payments'), isEmpty);
+
     // GetStorage writes its backup asynchronously after flushing the main file.
     final backup = File('${directory.path}/GetStorage.bak');
     var savedProfile = '';
     for (var attempt = 0; attempt < 100; attempt++) {
       if (await backup.exists()) {
         savedProfile = await backup.readAsString();
-        if (savedProfile.contains('"usr_id":43')) break;
+        if (savedProfile.contains('"user_profile":{"usr_id":44}')) break;
       }
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    expect(savedProfile, contains('"usr_id":43'));
+    expect(savedProfile, contains('"user_profile":{"usr_id":44}'));
   });
 }

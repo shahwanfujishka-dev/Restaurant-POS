@@ -191,3 +191,19 @@ class AppColors extends ThemeExtension<AppColors> {
     );
   }
 }
+
+enum CartActionColor {
+  hold(Color(0xFF805106), Color(0xFFF3C573)),
+  print(Color(0xFF205B92), Color(0xFFA5D1FF)),
+  receipt(Color(0xFF67418D), Color(0xFFD9BCFF));
+
+  const CartActionColor(this.light, this.dark);
+
+  final Color light;
+  final Color dark;
+
+  Color foreground(AppColors colors) => colors.isDark ? dark : light;
+
+  Color background(AppColors colors) =>
+      Color.alphaBlend(foreground(colors).withValues(alpha: .12), colors.card);
+}

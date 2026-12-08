@@ -14,6 +14,7 @@ import '../../../data/models/order_model.dart';
 import '../../../data/services/api_endpoints.dart';
 import '../../../data/services/api_services.dart';
 import '../../../data/services/database_helper.dart';
+import '../../../data/services/sync_service.dart';
 import '../../../data/utils/AppState.dart';
 import '../../cart/controller/cart_controller.dart';
 import 'dashboard_controller.dart';
@@ -28,6 +29,8 @@ class CashierController extends GetxController {
   final paymentMethods = ['Cash', 'Card', 'Bank', 'Credit', 'Multiple'];
   final isCustomerSelectEnabled = false.obs;
   final customers = <Map<String, dynamic>>[].obs;
+  Worker? _customerCatalogWorker;
+  int _customerCacheRequest = 0;
   final selectedCustomer = Rxn<Map<String, dynamic>>();
   final TextEditingController customerNameController = TextEditingController(
     text: 'cash_customer'.tr,
@@ -104,6 +107,12 @@ class CashierController extends GetxController {
     splitCountController.text = "1";
     _generateSplitAmounts(1);
     fetchAccounts();
+    if (Get.isRegistered<SyncService>()) {
+      _customerCatalogWorker = ever(
+        Get.find<SyncService>().masterCatalogRevision,
+        (_) => unawaited(_loadCachedCustomers()),
+      );
+    }
     fetchCustomers();
     ever(isCustomerSelectEnabled, (bool enabled) {
       if (!enabled) {
@@ -114,6 +123,7 @@ class CashierController extends GetxController {
 
   @override
   void onClose() {
+    _customerCatalogWorker?.dispose();
     scrollController.dispose();
     for (var controller in splitControllers) {
       controller.dispose();
@@ -175,21 +185,32 @@ class CashierController extends GetxController {
     }
   }
 
-  Future<void> fetchCustomers() async {
+  Future<void> _loadCachedCustomers() async {
+    final request = ++_customerCacheRequest;
     try {
       final localCustomers = await _dbHelper.getCustomers();
-      customers.assignAll(localCustomers);
+      if (!isClosed && request == _customerCacheRequest) {
+        customers.assignAll(localCustomers);
+      }
+    } catch (error) {
+      log('Error loading cached customers: $error');
+    }
+  }
+
+  Future<void> fetchCustomers() async {
+    try {
+      await _loadCachedCustomers();
+      if (isClosed) return;
 
       final response = await _apiService.post(
         ApiEndpoints.downloadCustomers,
         data: {"part_no": 0, "limit": 1000, "sync_time": ""},
       );
 
-      if (response.statusCode == 200) {
+      if (response.statusCode == 200 && !isClosed) {
         final List<dynamic> data = response.data['data'] ?? [];
-        final list = data.map((e) => e as Map<String, dynamic>).toList();
-        await _dbHelper.insertCustomers(list);
-        customers.assignAll(list);
+        await _dbHelper.insertCustomers(data.cast<Map<String, dynamic>>());
+        await _loadCachedCustomers();
       }
     } catch (e) {
       log("Error fetching customers: $e");
@@ -507,7 +528,7 @@ class CashierController extends GetxController {
           'address': customerAddressController.text,
           'vat_no': customerVatController.text,
         });
-        fetchCustomers();
+        unawaited(_loadCachedCustomers());
       }
       final Map<String, int> payTypeMap = {
         'Cash': 2,
@@ -659,9 +680,7 @@ class CashierController extends GetxController {
         final ordersController = Get.find<OrdersController>();
         ordersController.markOrderAsPaidLocally(order.id);
         unawaited(ordersController.fetchOrdersSafely());
-        Get.offAllNamed(
-          ScreenType.isMobile() ? Routes.ORDER_TYPE : Routes.HOME,
-        );
+        Get.offAllNamed(Routes.HOME);
 
         final String? branchInv =
             preview['sales_odr_sales_branch_inv']?.toString() ??
@@ -780,7 +799,7 @@ class CashierController extends GetxController {
         ordersController.markOrderAsPaidLocally(orderIdForDb);
         ordersController.fetchOrdersSafely();
       }
-      Get.offAllNamed(ScreenType.isMobile() ? Routes.ORDER_TYPE : Routes.HOME);
+      Get.offAllNamed(Routes.HOME);
       showSafeSnackbar(
         isComp ? 'compliment'.tr : 'paid'.tr,
         isComp ? 'compliment_offline_msg'.tr : 'payment_completed'.tr,

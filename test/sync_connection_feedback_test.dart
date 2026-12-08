@@ -68,13 +68,15 @@ void main() {
     late SyncController controller;
 
     await tester.pumpWidget(
-      Builder(builder: (_) {
-        controller = Get.put(SyncController());
-        expect(cart.editingOrderId.value, 'order-being-edited');
-        expect(cart.resetCount, 0);
-        expect(api.attempts, isEmpty);
-        return const SizedBox.shrink();
-      }),
+      GetMaterialApp(
+        home: Builder(builder: (_) {
+          controller = Get.put(SyncController());
+          expect(cart.editingOrderId.value, 'order-being-edited');
+          expect(cart.resetCount, 0);
+          expect(api.attempts, isEmpty);
+          return const SizedBox.shrink();
+        }),
+      ),
     );
     await tester.pump();
     expect(cart.editingOrderId.value, isEmpty);

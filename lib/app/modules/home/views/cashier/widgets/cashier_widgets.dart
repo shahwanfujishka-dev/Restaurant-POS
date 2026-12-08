@@ -14,7 +14,7 @@ class CashierWidgets {
 
   static Color tint(AppColors colors) => colors.isDark
       ? Color.alphaBlend(accent(colors).withValues(alpha: 0.12), colors.card)
-      : const Color(0xFFE8F5EE);
+      : const Color(0xFFE8F3EC);
 
   static Color warning(AppColors colors) =>
       colors.isDark ? AppTheme.accentAmber : const Color(0xFF875600);
@@ -29,7 +29,8 @@ class CashierWidgets {
     required AppColors colors,
     required List<Widget> children,
     Widget? trailing,
-    double minHeight = 0,
+    IconData? icon,
+    String? description,
     bool bare = false,
   }) {
     final content = Column(
@@ -38,36 +39,120 @@ class CashierWidgets {
       children: [
         Row(
           children: [
+            if (icon != null) ...[
+              Icon(icon, color: accent(colors), size: 15),
+              const SizedBox(width: 12),
+            ],
             Expanded(
               child: Text(
                 title,
                 style: TextStyle(
                   color: colors.text,
                   fontWeight: FontWeight.w700,
-                  fontSize: bare ? 14 : 18,
+                  fontSize: AppTypography.sizeText,
                 ),
               ),
             ),
             if (trailing != null) ...[const SizedBox(width: 8), trailing],
           ],
         ),
-        SizedBox(height: bare ? 8 : 16),
+        if (description != null) ...[
+          const SizedBox(height: 6),
+          Text(description, style: TextStyle(color: colors.subtext, fontSize: 13)),
+        ],
+        const SizedBox(height: 10),
         ...children,
       ],
     );
     if (bare) return content;
     return Container(
       width: double.infinity,
-      constraints: BoxConstraints(minHeight: minHeight),
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: colors.card,
         border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(16),
+        borderRadius: BorderRadius.circular(12),
       ),
       child: content,
     );
   }
+
+  static Widget badge(String label, AppColors colors, {bool warning = false}) {
+    final foreground = warning ? CashierWidgets.warning(colors) : colors.subtext;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: warning && !colors.isDark
+            ? const Color(0xFFFFF2D8)
+            : Color.alphaBlend(foreground.withValues(alpha: .10), colors.card),
+        borderRadius: BorderRadius.circular(30),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Text(label, style: TextStyle(color: foreground, fontSize: 11)),
+      ),
+    );
+  }
+
+  static Widget checkoutProgress(Color foreground) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Text('checkout_step_review'.tr, style: TextStyle(color: foreground.withValues(alpha: .72), fontSize: 13)),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Icon(Icons.arrow_forward, size: 15, color: foreground.withValues(alpha: .55)),
+      ),
+      Text('checkout_step_payment'.tr, style: TextStyle(color: foreground, fontSize: 13, fontWeight: FontWeight.w700)),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Icon(Icons.arrow_forward, size: 15, color: foreground.withValues(alpha: .55)),
+      ),
+      Text('checkout_step_complete'.tr, style: TextStyle(color: foreground.withValues(alpha: .72), fontSize: 13)),
+    ],
+  );
+
+  static IconData _paymentIcon(String method) => switch (method) {
+    'Cash' => Icons.payments_outlined,
+    'Card' => Icons.credit_card_outlined,
+    'Bank' => Icons.account_balance_outlined,
+    'Credit' => Icons.badge_outlined,
+    _ => Icons.call_split,
+  };
+
+  static Widget paymentSummary(
+    String method,
+    double total, {
+    required double cash,
+    required double bank,
+    required AppColors colors,
+  }) => Builder(
+    builder: (context) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('checkout_payment_summary'.tr.toUpperCase(), style: TextStyle(
+          color: colors.subtext, fontSize: 11, fontWeight: FontWeight.w700,
+        )),
+        const SizedBox(height: 12),
+        for (final (label, value) in method == 'Multiple'
+            ? [('Cash', cash), ('Bank', bank)]
+            : [(method, total)])
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                Icon(_paymentIcon(label), color: accent(colors), size: 18),
+                const SizedBox(width: 10),
+                Expanded(child: Text(label.tr)),
+                Flexible(child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: amount(context, value, colors.text, 16),
+                )),
+              ],
+            ),
+          ),
+      ],
+    ),
+  );
 
   static Widget amount(
     BuildContext context,
@@ -102,8 +187,11 @@ class CashierWidgets {
     bool compact = false,
   }) => LayoutBuilder(
     builder: (context, constraints) {
-      final count = !compact && constraints.maxWidth >= 550 ? methods.length : 3;
-      const gap = 8.0;
+      if (methods.isEmpty) return const SizedBox.shrink();
+      final count = !compact && constraints.maxWidth >= 560
+          ? methods.length
+          : constraints.maxWidth < 240 ? 2 : 3;
+      final gap = compact ? 8.0 : 12.0;
       double widthFor(int index) {
         final remainder = methods.length % count;
         final lastRow = remainder > 0 && index >= methods.length - remainder;
@@ -140,16 +228,37 @@ class CashierWidgets {
                         borderRadius: BorderRadius.circular(10),
                         child: Padding(
                           padding: EdgeInsets.symmetric(
-                            vertical: compact ? 11 : 12,
-                            horizontal: 4,
+                            vertical: compact ? 11 : 14,
+                            horizontal: compact ? 4 : 12,
                           ),
                           child: Column(
+                            crossAxisAlignment: compact
+                                ? CrossAxisAlignment.center
+                                : CrossAxisAlignment.start,
                             children: [
+                              if (!compact) ...[
+                                Row(
+                                  children: [
+                                    Icon(
+                                      _paymentIcon(method),
+                                      size: 21,
+                                      color: method == selected ? accent(colors) : colors.subtext,
+                                    ),
+                                    const Spacer(),
+                                    AnimatedOpacity(
+                                      opacity: method == selected ? 1 : 0,
+                                      duration: motion(context),
+                                      child: Icon(Icons.check_circle, color: accent(colors), size: 18),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                              ],
                               Text(
                                 compact && method == selected
                                     ? '✓ ${method.tr}'
                                     : method.tr,
-                                textAlign: TextAlign.center,
+                                textAlign: compact ? TextAlign.center : TextAlign.start,
                                 style: TextStyle(
                                   fontWeight: FontWeight.w700,
                                   color: method == selected
@@ -158,13 +267,12 @@ class CashierWidgets {
                                   fontSize: compact ? 14 : null,
                                 ),
                               ),
-                              if (!compact) const SizedBox(height: 3),
+                              if (!compact) const SizedBox(height: 6),
                               if (!compact) Text(
                                 (method == selected
-                                        ? 'checkout_selected'
+                                        ? 'checkout_method_selected'
                                         : 'checkout_method_${method.toLowerCase()}')
                                     .tr,
-                                textAlign: TextAlign.center,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -199,12 +307,23 @@ class CashierWidgets {
     List<Map<String, dynamic>> customers,
     Function(Map<String, dynamic>?) onCustomerSelected,
     AppColors colors, {
-    double minHeight = 0,
+    bool bare = false,
   }) => Obx(() {
     final method = paymentMethod.value;
     final useAccount = isCustomerSelectEnabled.value;
+    final customerField = useAccount
+        ? minimalCustomerSelector(selectedCustomer, customers, onCustomerSelected, colors)
+        : minimalCustomerField(
+            'customer'.tr, customerNameController, colors, keyboardType: TextInputType.name,
+          );
+    final mobileField = minimalCustomerField(
+      'mobile'.tr, customerMobileController, colors, keyboardType: TextInputType.phone,
+    );
     return panel(
       title: 'customer_info'.tr,
+      bare: bare,
+      icon: Icons.person_outline,
+      description: 'checkout_customer_hint'.tr,
       trailing: method == 'Card' || method == 'Credit'
           ? Tooltip(
               message: 'select_customer'.tr,
@@ -213,35 +332,23 @@ class CashierWidgets {
                 onChanged: (value) => isCustomerSelectEnabled.value = value,
               ),
             )
-          : Text(
-              'checkout_optional'.tr,
-              style: TextStyle(color: colors.subtext, fontSize: 12),
-            ),
+          : badge('checkout_optional'.tr, colors),
       colors: colors,
-      minHeight: minHeight,
       children: [
-        if (useAccount)
-          minimalCustomerSelector(
-            selectedCustomer,
-            customers,
-            onCustomerSelected,
-            colors,
-          )
-        else
-          minimalCustomerField(
-            'customer'.tr,
-            customerNameController,
-            colors,
-            keyboardType: TextInputType.name,
-          ),
-        const SizedBox(height: 10),
-        minimalCustomerField(
-          'mobile'.tr,
-          customerMobileController,
-          colors,
-          keyboardType: TextInputType.phone,
+        LayoutBuilder(
+          builder: (context, constraints) => constraints.maxWidth >= 420
+              ? Row(
+                  children: [
+                    Expanded(child: customerField),
+                    const SizedBox(width: 16),
+                    Expanded(child: mobileField),
+                  ],
+                )
+              : Column(
+                  children: [customerField, const SizedBox(height: 12), mobileField],
+                ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 16),
         if (useAccount) ...[
           minimalCustomerField(
             (AppState.cmpTaxType == 1 ? 'vat' : 'gstin').tr,
@@ -275,7 +382,7 @@ class CashierWidgets {
         colors,
       ),
       child: Container(
-        padding: EdgeInsets.symmetric(horizontal: 12.w, vertical: 10.h),
+        padding: EdgeInsets.symmetric(horizontal: AppTypography.smallText, vertical: AppTypography.smallText),
         decoration: BoxDecoration(
           color: colors.bg,
           borderRadius: BorderRadius.circular(8.r),
@@ -285,10 +392,10 @@ class CashierWidgets {
           children: [
             Icon(
               Icons.search,
-              size: AppTypography.sizeCategory,
+              size: AppTypography.smallText,
               color: colors.subtext,
             ),
-            SizedBox(width: 8.w),
+            SizedBox(width: AppTypography.smallText),
             Expanded(
               child: Obx(
                 () => Text(
@@ -298,7 +405,7 @@ class CashierWidgets {
                         ? colors.text
                         : colors.subtext,
                     fontWeight: FontWeight.w500,
-                    fontSize: AppTypography.sizeCategory,
+                    // fontSize: AppTypography.sizeText,
                   ),
                 ),
               ),
@@ -374,35 +481,59 @@ class CashierWidgets {
   static Widget summaryRow(String label, String value, AppColors colors) => Row(
     children: [
       Expanded(
-        child: Text(label.tr, style: TextStyle(color: colors.subtext)),
+        child: Text(
+          label.tr,
+          style: AppTypography.cardSubtitle.copyWith(color: colors.subtext),
+        ),
       ),
       Text(
         value,
-        style: TextStyle(color: colors.text, fontWeight: FontWeight.w600),
+        style: AppTypography.cardSubtitle.copyWith(
+          color: colors.text,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     ],
   );
 
   static Widget grandTotalCard(double total, AppColors colors) => Builder(
     builder: (context) => Container(
-      padding: const EdgeInsets.all(16),
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(
+        horizontal: AppTypography.foodIcon,
+        vertical: AppTypography.sizeText,
+      ),
       decoration: BoxDecoration(
         color: tint(colors),
         borderRadius: BorderRadius.circular(12),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Text(
-            'checkout_total_due'.tr,
-            style: TextStyle(
-              color: accent(colors),
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
+          Flexible(
+            child: Text(
+              'checkout_total_due'.tr,
+              style: TextStyle(
+                color: accent(colors),
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
-          const SizedBox(height: 4),
-          amount(context, total, accent(colors), 30),
+          const SizedBox(width: 12),
+          Flexible(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: AlignmentDirectional.centerEnd,
+              child: amount(
+                context,
+                total,
+                accent(colors),
+                AppTypography.iconLarge,
+              ),
+            ),
+          ),
         ],
       ),
     ),
@@ -412,7 +543,13 @@ class CashierWidgets {
     TextEditingController controller,
     ValueChanged<String> onChanged,
     AppColors colors,
-  ) => _adjustment('discount', controller, onChanged, colors, prefix: '− ');
+  ) => _adjustment(
+    'discount',
+    controller,
+    onChanged,
+    colors,
+    sign: Icon(Icons.remove, size: AppTypography.smallText),
+  );
 
   static Widget minimalRoundOffInput(
     TextEditingController controller,
@@ -427,11 +564,18 @@ class CashierWidgets {
       controller,
       onChanged,
       colors,
-      sign: IconButton(
+      sign: IconButton.filledTonal(
         tooltip:
             (negative ? 'checkout_make_positive' : 'checkout_make_negative').tr,
         onPressed: () => onSignChanged(!negative),
-        icon: Icon(negative ? Icons.remove : Icons.add, size: 18),
+        style: IconButton.styleFrom(
+          backgroundColor: tint(colors),
+          foregroundColor: accent(colors),
+        ),
+        icon: Icon(
+          negative ? Icons.remove : Icons.add,
+          size: AppTypography.smallText,
+        ),
       ),
     );
   });
@@ -441,27 +585,48 @@ class CashierWidgets {
     TextEditingController controller,
     ValueChanged<String> onChanged,
     AppColors colors, {
-    String? prefix,
-    Widget? sign,
+    required Widget sign,
   }) => Row(
     children: [
       Expanded(
-        child: Text(label.tr, style: TextStyle(color: colors.subtext)),
+        child: Text(
+          label.tr,
+          style: AppTypography.cardSubtitle.copyWith(color: colors.subtext),
+        ),
       ),
-      ?sign,
-      Flexible(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 148),
-          child: TextField(
-            controller: controller,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            inputFormatters: [
-              FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-            ],
-            textAlign: TextAlign.end,
-            selectAllOnFocus: true,
-            onChanged: onChanged,
-            decoration: _fieldDecoration(colors, hint: '0.00', prefix: prefix),
+      Expanded(
+        child: Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: (AppTypography.sizeText * 10)
+                  .clamp(120.0, 180.0)
+                  .toDouble() +
+                  kMinInteractiveDimension,
+            ),
+            child: TextField(
+              controller: controller,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              inputFormatters: [
+                FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+              ],
+              textAlign: TextAlign.end,
+              selectAllOnFocus: true,
+              onTapAlwaysCalled: true,
+              onTap: () {
+                controller.selection = TextSelection(
+                  baseOffset: 0,
+                  extentOffset: controller.text.length,
+                );
+              },
+              onChanged: onChanged,
+              style: AppTypography.cardSubtitle.copyWith(color: colors.text),
+              decoration: _fieldDecoration(colors, hint: '0.00').copyWith(
+                prefixIcon: Center(widthFactor: 1, heightFactor: 1, child: sign),
+              ),
+            ),
           ),
         ),
       ),
@@ -545,7 +710,13 @@ class CashierWidgets {
       for (final item in items) (item['ledger_id'] as num).toInt(): item,
     };
     return InputDecorator(
-      decoration: _fieldDecoration(colors, label: label.tr),
+      decoration: _fieldDecoration(colors, label: label.tr).copyWith(
+        prefixIcon: Icon(
+          _paymentIcon(label == 'cash_account' ? 'Cash' : 'Bank'),
+          color: accent(colors),
+          size: 18,
+        ),
+      ),
       child: DropdownButtonHideUnderline(
         child: DropdownButton<int>(
           isDense: true,
@@ -597,6 +768,16 @@ class CashierWidgets {
             child: TextField(
               controller: ctrl,
               readOnly: readOnly,
+              selectAllOnFocus: !readOnly,
+              onTapAlwaysCalled: true,
+              onTap: readOnly
+                  ? null
+                  : () {
+                      ctrl.selection = TextSelection(
+                        baseOffset: 0,
+                        extentOffset: ctrl.text.length,
+                      );
+                    },
               keyboardType: const TextInputType.numberWithOptions(
                 decimal: true,
               ),

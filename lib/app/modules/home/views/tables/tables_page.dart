@@ -7,6 +7,7 @@ import '../../../../theme/app_theme.dart';
 import '../../../../widgets/navigation_rail.dart';
 import '../../controller/table_controller.dart';
 import 'widgets/table_card.dart';
+import 'widgets/table_shimmer.dart';
 
 class TablesPage extends StatefulWidget {
   const TablesPage({super.key});
@@ -54,6 +55,7 @@ class _TablesPageState extends State<TablesPage> {
               final columns = ((width - 16) / (width < 520 ? 150 : 218))
                   .floor()
                   .clamp(1, 6);
+              final tableHeight = 172.0 + (scaledText - 14).clamp(0, 5) * 5;
               return CustomScrollView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
@@ -130,34 +132,40 @@ class _TablesPageState extends State<TablesPage> {
                         ),
                       ),
                     ),
-                  if (visible.isEmpty)
+                  if (loading && tables.isEmpty)
+                    SliverToBoxAdapter(
+                      child: TableShimmer(
+                        columns: largeText ? 1 : columns,
+                        tileHeight: tableHeight,
+                        showAreaPlaceholder: areas.isEmpty,
+                      ),
+                    )
+                  else if (visible.isEmpty)
                     SliverFillRemaining(
                       hasScrollBody: false,
                       child: Center(
-                        child: loading && tables.isEmpty
-                            ? const CircularProgressIndicator()
-                            : Padding(
-                                padding: const EdgeInsets.all(20),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(Icons.table_restaurant_outlined, size: 38, color: colors.subtext),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      (_filter == null ? 'no_tables_found' : 'tables_no_status_matches').tr,
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(color: colors.text, fontSize: 17, fontWeight: FontWeight.w700),
-                                    ),
-                                    const SizedBox(height: 8),
-                                    TextButton(
-                                      onPressed: _filter == null
-                                          ? () => controller.fetchTables()
-                                          : () => setState(() => _filter = null),
-                                      child: Text((_filter == null ? 'retry' : 'all').tr),
-                                    ),
-                                  ],
-                                ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(20),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.table_restaurant_outlined, size: 38, color: colors.subtext),
+                              const SizedBox(height: 12),
+                              Text(
+                                (_filter == null ? 'no_tables_found' : 'tables_no_status_matches').tr,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: colors.text, fontSize: 17, fontWeight: FontWeight.w700),
                               ),
+                              const SizedBox(height: 8),
+                              TextButton(
+                                onPressed: _filter == null
+                                    ? () => controller.fetchTables()
+                                    : () => setState(() => _filter = null),
+                                child: Text((_filter == null ? 'retry' : 'all').tr),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
                     )
                   else
@@ -174,7 +182,7 @@ class _TablesPageState extends State<TablesPage> {
                           : SliverGrid.builder(
                               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: columns,
-                                mainAxisExtent: 172 + (scaledText - 14).clamp(0, 5) * 5,
+                                mainAxisExtent: tableHeight,
                                 mainAxisSpacing: 10,
                                 crossAxisSpacing: 10,
                               ),

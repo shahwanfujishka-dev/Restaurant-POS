@@ -2,9 +2,11 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
+import 'package:shimmer/shimmer.dart';
 import 'package:restaurant_pos/app/data/models/order_type.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/translations/app_translations.dart';
@@ -14,6 +16,7 @@ import 'package:restaurant_pos/app/modules/home/controller/dashboard_controller.
 import 'package:restaurant_pos/app/modules/home/views/dashoard/dashboard_page.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/models/dashboard_models.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/widgets/cart_panel.dart';
+import 'package:restaurant_pos/app/modules/home/views/dashoard/widgets/dashboard_widgets/main_content.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/widgets/product_details_dialog.dart';
 import 'package:restaurant_pos/app/modules/order_type/controller/order_type_controller.dart';
 import 'package:restaurant_pos/app/theme/app_theme.dart';
@@ -124,6 +127,15 @@ class _Catalog extends GetxController implements DashboardController {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+void _configureTypography(Size size) {
+  ScreenUtil.configure(
+    data: MediaQueryData(size: size),
+    designSize: const Size(360, 812),
+    minTextAdapt: true,
+    splitScreenMode: true,
+  );
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -142,16 +154,20 @@ void main() {
     });
   });
 
-  for (final (size, textScale) in [
-    (const Size(1280, 780), 1.0),
-    (const Size(820, 600), 1.0),
-    (const Size(320, 568), 2.0),
+  for (final (size, textScale, docked) in [
+    (const Size(1280, 780), 1.0, true),
+    (const Size(806, 520), 1.0, true),
+    (const Size(692, 720), 1.0, true),
+    (const Size(806, 360), 1.0, false),
+    (const Size(390, 740), 1.0, false),
+    (const Size(320, 568), 2.0, false),
   ]) {
     testWidgets('catalog and cart respond to $size at ${textScale}x text', (
       tester,
     ) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = size;
+      _configureTypography(size);
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(Get.reset);
@@ -172,22 +188,129 @@ void main() {
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(context).copyWith(
               textScaler: TextScaler.linear(textScale),
-              disableAnimations: true,
+              disableAnimations: size != const Size(806, 520),
             ),
             child: child!,
           ),
-          home: const Scaffold(body: DashboardPage()),
+          home: const Scaffold(
+            appBar: PreferredSize(
+              preferredSize: Size.fromHeight(CatalogAppBar.height),
+              child: CatalogAppBar(),
+            ),
+            body: DashboardPage(),
+          ),
         ),
       );
 
-      final docked = size.width >= 980;
-      expect(find.byType(CartPanel), docked ? findsOneWidget : findsNothing);
-      expect(
-        find.text('Your cart is empty'),
-        docked ? findsOneWidget : findsNothing,
-      );
+      final panel = find.byType(CartPanel);
+      final content = find.byType(MainContent);
+      double catalogWidth() => tester.getSize(content).width;
+      expect(panel, findsNothing);
+      expect(catalogWidth(), size.width);
 
-      await tester.tap(find.text('Vegetarian'));
+      if (size == const Size(1280, 780)) {
+        final firstProduct = find.byKey(const ValueKey('rice'));
+        final meals = find.text('Meals');
+        expect(
+          tester.getRect(meals).right,
+          lessThan(tester.getRect(firstProduct).left),
+        );
+        await tester.tap(meals);
+        await tester.pumpAndSettle();
+        expect(catalog.selectedCategoryId.value, 'meals');
+        await tester.tap(find.text('All'));
+        await tester.pumpAndSettle();
+      }
+
+      if (size == const Size(806, 520) || size == const Size(1280, 780)) {
+        final products = catalog.filteredFoodItems.toList();
+        catalog.isLoadingProducts.value = true;
+        catalog.filteredFoodItems.clear();
+        await tester.pump();
+
+        expect(find.bySemanticsLabel('Loading products'), findsOneWidget);
+        expect(find.text('No matching products'), findsNothing);
+        expect(
+          find.byType(Shimmer),
+          size == const Size(806, 520) ? findsOneWidget : findsNothing,
+        );
+
+        catalog.isLoadingProducts.value = false;
+        await tester.pumpAndSettle();
+        expect(find.bySemanticsLabel('Loading products'), findsNothing);
+        expect(find.text('No matching products'), findsOneWidget);
+
+        catalog.filteredFoodItems.assignAll(products);
+        await tester.pumpAndSettle();
+        expect(find.text('Rice bowl'), findsOneWidget);
+
+        catalog.isLoadingDetails.value = true;
+        await tester.pump();
+        final loadingBarrier = find.descendant(
+          of: content,
+          matching: find.byType(ModalBarrier),
+        );
+        expect(tester.widget<ModalBarrier>(loadingBarrier).color, isNull);
+        expect(find.byType(LinearProgressIndicator), findsOneWidget);
+        expect(find.text('Rice bowl'), findsOneWidget);
+
+        catalog.isLoadingDetails.value = false;
+        await tester.pumpAndSettle();
+        expect(loadingBarrier, findsNothing);
+      }
+
+      if (size.width < 600) {
+        Rect categoryBounds(String label) => tester.getRect(
+          find.ancestor(
+            of: find.text(label),
+            matching: find.byType(InkWell),
+          ).first,
+        );
+
+        final all = categoryBounds('All');
+        final meals = categoryBounds('Meals');
+        final product = tester.getRect(find.byKey(const ValueKey('rice')));
+        expect(all.left, product.left);
+        expect(all.width, lessThan(meals.width));
+        expect(meals.right, lessThanOrEqualTo(size.width - 12));
+        await tester.tap(find.text('Meals'));
+        await tester.pump();
+        expect(catalog.selectedCategoryId.value, 'meals');
+
+        catalog.categories.addAll([
+          for (var i = 0; i < 5; i++)
+            CategoryModel(
+              id: 'extra-$i',
+              cat_pos: '1',
+              name: 'Special category $i',
+              tokenPrinterId: 0,
+            ),
+        ]);
+        await tester.pump();
+        final strip = catalog.categoryScrollController;
+        strip.jumpTo(16);
+        await tester.pump();
+        expect(categoryBounds('All').left, lessThan(0));
+        await tester.tap(find.text('All'));
+        await tester.pumpAndSettle();
+        expect(strip.offset, 0);
+      }
+
+      final dietMenu = find.byTooltip('Veg / Non-veg');
+      if (dietMenu.evaluate().isNotEmpty) {
+        await tester.tap(dietMenu);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.ancestor(
+            of: find.text('Veg'),
+            matching: find.byType(CheckedPopupMenuItem<({FoodDiet? diet})>),
+          ),
+        );
+      } else {
+        await tester.tap(
+          find.ancestor(of: find.text('Veg'), matching: find.byType(FilterChip)),
+        );
+      }
       await tester.pumpAndSettle();
       expect(find.text('Spiced chicken'), findsNothing);
       await tester.enterText(find.byType(TextField), 'Rice');
@@ -199,16 +322,71 @@ void main() {
 
       final item = find.text('Rice bowl');
       await tester.ensureVisible(item);
+      await tester.pump();
       await tester.tap(item);
+      if (size == const Size(806, 520)) {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(catalogWidth(), size.width);
+        expect(
+          tester.getTopLeft(panel).dx,
+          inExclusiveRange(size.width - 273, size.width),
+        );
+      }
       await tester.pumpAndSettle();
       expect(cart.totalItemsCount, 1);
       if (docked) {
+        final cartBounds = tester.getRect(panel);
+        expect(
+          tester.getRect(find.byType(CatalogAppBar)).bottom,
+          cartBounds.top,
+        );
+        expect(cartBounds.right, size.width);
+        expect(cartBounds.height, size.height - CatalogAppBar.height);
         expect(find.text('Your cart is empty'), findsNothing);
-        expect(find.text('Grand Total'), findsOneWidget);
+        expect(find.text('Subtotal'), findsOneWidget);
         await tester.tap(find.byTooltip('Increase quantity'));
         await tester.pumpAndSettle();
         expect(cart.totalItemsCount, 2);
+        if (size == const Size(806, 520)) {
+          final grid = tester.widget<SliverGrid>(find.byType(SliverGrid));
+          final delegate =
+              grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+          expect(delegate.crossAxisCount, 4);
+          for (var i = 0; i < 4; i++) {
+            catalog.onProductTapped(catalog.filteredFoodItems.first);
+          }
+          await tester.pumpAndSettle();
+          final hold = find.text('Hold');
+          final place = find.text('Place KOT');
+          final print = find.text('KOT & Print');
+          final receipt = find.text('Receipt');
+          expect(find.text('Subtotal').hitTestable(), findsOneWidget);
+          expect(hold.hitTestable(), findsOneWidget);
+          expect(place.hitTestable(), findsOneWidget);
+          expect(print.hitTestable(), findsOneWidget);
+          expect(receipt.hitTestable(), findsOneWidget);
+          expect(tester.getCenter(hold).dy, tester.getCenter(place).dy);
+          expect(tester.getCenter(print).dy, tester.getCenter(receipt).dy);
+          expect(tester.getCenter(print).dy, greaterThan(tester.getCenter(hold).dy));
+        }
+        final dockedWidth = catalogWidth();
+        cart.cartItems.clear();
+        if (size == const Size(806, 520)) {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 120));
+          expect(catalogWidth(), size.width);
+          expect(
+            tester.getTopLeft(panel).dx,
+            inExclusiveRange(dockedWidth + 1, size.width),
+          );
+          expect(panel.hitTestable(), findsNothing);
+        }
+        await tester.pumpAndSettle();
+        expect(panel, findsNothing);
+        expect(catalogWidth(), size.width);
       } else {
+        expect(panel, findsNothing);
         expect(find.text('Open cart · 1'), findsOneWidget);
       }
       expect(tester.takeException(), isNull);
@@ -221,6 +399,7 @@ void main() {
     ) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = size;
+      _configureTypography(size);
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetViewInsets);
@@ -307,6 +486,7 @@ void main() {
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 760);
+      _configureTypography(const Size(390, 760));
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(Get.reset);

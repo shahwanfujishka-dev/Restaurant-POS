@@ -1,65 +1,77 @@
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_screenutil/flutter_screenutil.dart';
-import 'package:shimmer/shimmer.dart';
+import 'package:get/get.dart';
+
+import '../../../../../theme/app_theme.dart';
+import '../../../../../widgets/content_shimmer.dart';
 
 class TableShimmer extends StatelessWidget {
-  const TableShimmer({super.key});
+  const TableShimmer({
+    super.key,
+    required this.columns,
+    required this.tileHeight,
+    required this.showAreaPlaceholder,
+  });
+
+  final int columns;
+  final double tileHeight;
+  final bool showAreaPlaceholder;
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      children: [
-        // Area shimmer
-        Container(
-          height: 60.h,
-          padding: EdgeInsets.symmetric(vertical: 8.h),
-          child: Shimmer.fromColors(
-            baseColor: Colors.grey[300]!,
-            highlightColor: Colors.grey[100]!,
-            child: ListView.builder(
-              scrollDirection: Axis.horizontal,
-              padding: EdgeInsets.symmetric(horizontal: 16.w),
-              itemCount: 5,
-              itemBuilder: (_, __) => Padding(
-                padding: EdgeInsets.only(right: 12.w),
-                child: Container(
-                  width: 80.w,
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(20.r),
+    final colors = AppColors.of(context);
+    return ContentShimmer(
+      label: 'please_wait'.tr,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 12,
+          children: [
+            if (showAreaPlaceholder)
+              const Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  SkeletonBlock(width: 84, height: 34, radius: 9),
+                  SkeletonBlock(width: 104, height: 34, radius: 9),
+                  SkeletonBlock(width: 68, height: 34, radius: 9),
+                ],
+              ),
+            GridView.builder(
+              primary: false,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: columns,
+                mainAxisExtent: tileHeight,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+              ),
+              itemCount: columns * 2,
+              itemBuilder: (context, _) => DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border.all(color: colors.border),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 10,
+                    children: [
+                      SkeletonBlock(width: 34, height: 34, radius: 9),
+                      SkeletonBlock(width: 96, height: 14),
+                      SkeletonBlock(width: 68, height: 10),
+                      Spacer(),
+                      SkeletonBlock(height: 26),
+                    ],
                   ),
                 ),
               ),
             ),
-          ),
+          ],
         ),
-        // Grid shimmer
-        Expanded(
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: 16.w),
-            child: Shimmer.fromColors(
-              baseColor: Colors.grey[300]!,
-              highlightColor: Colors.grey[100]!,
-              child: GridView.builder(
-                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                  maxCrossAxisExtent: 280.0,
-                  mainAxisSpacing: 12.0,
-                  crossAxisSpacing: 12.0,
-                  childAspectRatio: 1,
-                ),
-                itemCount: 12,
-                itemBuilder: (_, __) => Container(
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(16.r),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
+      ),
     );
   }
 }

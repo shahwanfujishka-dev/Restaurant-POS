@@ -3,9 +3,13 @@ import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:get/get.dart';
 import 'package:path/path.dart' as path;
 
 import '../data/services/database_helper.dart';
+import '../data/translations/app_translations.dart';
+import '../data/utils/AppState.dart';
 import '../theme/app_theme.dart';
 
 class DatabaseRecoveryApp extends StatefulWidget {
@@ -49,7 +53,7 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
     final strings = MaterialLocalizations.of(context);
     final date = strings.formatMediumDate(savedAt);
     final time = strings.formatTimeOfDay(TimeOfDay.fromDateTime(savedAt));
-    return '$date at $time';
+    return 'recovery_saved_date_time'.trParams({'date': date, 'time': time});
   }
   bool _busy = false;
   String? _status;
@@ -70,43 +74,65 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
 
       final summary = await _database.verifyRecoverySnapshot(backup);
       final modified = await backup.lastModified();
+      final pendingCurrent = await _database.inspectCurrentRecoverySales();
+      final String impact;
+      final bool canRestore;
+      if (pendingCurrent != null && pendingCurrent > 0) {
+        canRestore = false;
+        impact = 'recovery_current_pending'.trParams({'count': '$pendingCurrent'});
+      } else {
+        canRestore = true;
+        impact = pendingCurrent == null
+            ? 'recovery_current_unverified'.tr
+            : 'recovery_current_replace'.tr;
+      }
+      final needsReview = summary.pending > 0;
+      final reviewNotice = needsReview
+          ? '\n\n${'recovery_pending_held'.tr}'
+          : '';
       if (!context.mounted) return;
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text(summary.pending == 0 ? 'Restore this backup?' : 'Backup needs review'),
+          constraints: const BoxConstraints(maxWidth: 560),
+          scrollable: true,
+          title: Text(canRestore ? 'recovery_restore_prompt'.tr : 'recovery_restore_blocked'.tr),
           content: Text(
-            'Saved ${_formatSavedAt(context, modified)}\n'
-            'Orders: ${summary.orders}\n'
-            'Payments: ${summary.payments}\n'
-            'Records needing sync review: ${summary.pending}\n\n'
-            '${summary.pending == 0
-                ? 'Restoring replaces the active local database. The current files are kept. Orders newer than the backup may be missing.'
-                : 'This backup needs server reconciliation before it can be restored safely.'}',
+            "${'recovery_backup_summary'.trParams({
+              'time': _formatSavedAt(context, modified),
+              'orders': '${summary.orders}',
+              'payments': '${summary.payments}',
+            })}\n\n$impact${canRestore ? reviewNotice : ''}",
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
-              child: Text(summary.pending == 0 ? 'Cancel' : 'Close'),
+              child: Text((canRestore ? 'cancel' : 'close').tr),
             ),
-            if (summary.pending == 0)
+            if (canRestore)
               FilledButton(
                 onPressed: () => Navigator.pop(context, true),
-                child: const Text('Restore on this device'),
+                child: Text(
+                  needsReview ? 'recovery_restore_and_hold'.tr : 'recovery_restore_device'.tr,
+                ),
               ),
           ],
         ),
       );
       if (confirmed != true) return;
-      await _database.restoreRecoverySnapshot(backup);
-      await _database.verifyStartupDatabase();
+      await _database.restoreRecoverySnapshot(
+        backup,
+        allowUnverifiedCurrent: pendingCurrent == null,
+        holdPendingSalesForReview: needsReview,
+      );
       restored = true;
     } catch (error, stackTrace) {
       log('Database recovery failed', error: error, stackTrace: stackTrace);
       if (mounted) {
         setState(() {
-          _status = 'Could not restore this file. Choose a full database backup '
-              'created with this installation’s encryption key.';
+          _status = Get.locale?.languageCode != 'ar' && error is StateError
+              ? error.message
+              : 'recovery_restore_failed'.tr;
         });
       }
     } finally {
@@ -128,7 +154,7 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
       if (mounted) {
         setState(() {
           _busy = false;
-          _status = 'The existing database could not be opened. Choose a backup to restore.';
+          _status = 'recovery_open_database_failed'.tr;
         });
       }
       return;
@@ -138,8 +164,15 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
+    return GetMaterialApp(
       debugShowCheckedModeBanner: false,
+      translations: AppTranslations(),
+      locale: AppState.appLanguage == 'ar'
+          ? const Locale('ar', 'AR')
+          : const Locale('en', 'US'),
+      fallbackLocale: const Locale('en', 'US'),
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: const [Locale('en', 'US'), Locale('ar', 'AR')],
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
       home: Scaffold(
@@ -149,9 +182,17 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
             builder: (context, snapshot) {
               final theme = Theme.of(context);
               final backups = snapshot.data ?? [];
-              final recommended = backups.indexWhere(
+              final cleanBackup = backups.indexWhere(
                 (backup) => backup.summary?.pending == 0,
               );
+              final recommended = cleanBackup >= 0
+                  ? cleanBackup
+                  : backups.indexWhere((backup) => backup.summary != null);
+              final otherBackups = [
+                for (final (index, backup) in backups.indexed)
+                  if (index != recommended) backup,
+              ];
+              final continueIsPrimary = widget.allowContinue && cleanBackup < 0;
               return SingleChildScrollView(
                 padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 40),
                 child: Center(
@@ -161,7 +202,7 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Align(
-                          alignment: Alignment.centerLeft,
+                          alignment: AlignmentDirectional.centerStart,
                           child: CircleAvatar(
                             radius: 24,
                             backgroundColor: theme.colorScheme.primaryContainer,
@@ -170,47 +211,58 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
                           ),
                         ),
                         const SizedBox(height: 16),
-                        Text('Recover local data', style: theme.textTheme.headlineMedium),
+                        Text('recovery_title'.tr, style: theme.textTheme.headlineMedium),
                         const SizedBox(height: 8),
                         Text(
                           widget.allowContinue
-                              ? 'Choose a backup to restore on this device.'
-                              : 'The local database could not be opened. Choose a backup to recover your data.',
+                              ? 'recovery_pick_backup'.tr
+                              : 'recovery_database_unavailable'.tr,
                           style: theme.textTheme.bodyLarge,
                         ),
                         const SizedBox(height: 24),
                         if (_busy || snapshot.connectionState != ConnectionState.done)
                           const LinearProgressIndicator(),
                         if (snapshot.hasError)
-                          const Text('Backups on this device could not be listed.')
+                          Text('recovery_list_failed'.tr)
                         else if (snapshot.connectionState == ConnectionState.done && backups.isEmpty)
-                          const Text('No full backups were found on this device.'),
-                        if (backups.length > 1) ...[
-                          const Text(
-                            'Each backup is a full copy saved at a different time. '
-                            'The earlier copy is available as a fallback.',
-                          ),
-                          const SizedBox(height: 12),
-                        ],
-                        for (final (index, backup) in backups.indexed)
-                          _buildBackupCard(context, backup, index == recommended),
+                          Text('recovery_none_found'.tr),
+                        if (recommended >= 0)
+                          _buildBackupCard(context, backups[recommended], true)
+                        else if (backups.isNotEmpty)
+                          Text('recovery_none_ready'.tr),
                         const SizedBox(height: 16),
                         Wrap(
                           spacing: 12,
                           runSpacing: 8,
                           children: [
+                            if (continueIsPrimary)
+                              FilledButton(
+                                onPressed: _busy ? null : _continueWithoutRestoring,
+                                child: Text('recovery_continue'.tr),
+                              ),
                             OutlinedButton.icon(
                               onPressed: _busy ? null : () => _recover(context),
                               icon: const Icon(Icons.folder_open_outlined),
-                              label: const Text('Choose another backup file'),
+                              label: Text('recovery_choose_file'.tr),
                             ),
-                            if (widget.allowContinue)
+                            if (widget.allowContinue && !continueIsPrimary)
                               TextButton(
                                 onPressed: _busy ? null : _continueWithoutRestoring,
-                                child: const Text('Continue without restoring'),
+                                child: Text('recovery_continue'.tr),
                               ),
                           ],
                         ),
+                        if (otherBackups.isNotEmpty) ...[
+                          const SizedBox(height: 16),
+                          ExpansionTile(
+                            title: Text('recovery_other_backups'.tr),
+                            tilePadding: EdgeInsets.zero,
+                            children: [
+                              for (final backup in otherBackups)
+                                _buildBackupCard(context, backup, false),
+                            ],
+                          ),
+                        ],
                         if (_status != null) ...[
                           const SizedBox(height: 16),
                           Text(_status!, style: TextStyle(color: theme.colorScheme.error)),
@@ -236,9 +288,9 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
     final summary = backup.summary;
     final savedAt = backup.savedAt;
     final status = switch (summary?.pending) {
-      null => 'Could not verify this backup',
-      0 => 'Ready to restore',
-      final count => '$count records need sync review before restore',
+      null => 'recovery_not_verified'.tr,
+      0 => 'recovery_verified'.tr,
+      final count => 'recovery_held_records'.trParams({'count': '$count'}),
     };
     return Card.outlined(
       margin: const EdgeInsets.only(bottom: 12),
@@ -249,7 +301,7 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (recommended) ...[
-              Text('Recommended', style: theme.textTheme.labelLarge),
+              Text('recovery_recommended'.tr, style: theme.textTheme.labelLarge),
               const SizedBox(height: 4),
             ],
             Text(
@@ -258,14 +310,20 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
             ),
             const SizedBox(height: 6),
             if (summary != null)
-              Text('${summary.orders} orders · ${summary.payments} payments'),
+              Text('recovery_sale_counts'.trParams({'orders': '${summary.orders}', 'payments': '${summary.payments}'})),
             Text(status),
-            if (summary?.pending == 0) ...[
+            if (summary != null) ...[
               const SizedBox(height: 12),
-              FilledButton(
-                onPressed: _busy ? null : () => _recover(context, backup: backup.file),
-                child: const Text('Review and restore'),
-              ),
+              if (summary.pending == 0)
+                FilledButton(
+                  onPressed: _busy ? null : () => _recover(context, backup: backup.file),
+                  child: Text('recovery_review_restore'.tr),
+                )
+              else
+                OutlinedButton(
+                  onPressed: _busy ? null : () => _recover(context, backup: backup.file),
+                  child: Text('recovery_review_restore'.tr),
+                ),
             ],
           ],
         ),

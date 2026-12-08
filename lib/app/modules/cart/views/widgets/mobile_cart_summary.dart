@@ -219,7 +219,7 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
                     ? null
                     : () => submitCartOrder(
                         controller: controller,
-                        destination: Routes.ORDER_TYPE,
+                        destination: Routes.HOME,
                         validateClient: true,
                       ),
               ),
@@ -231,11 +231,12 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
                   _action(
                     context,
                     'hold'.tr,
+                    CartActionColor.hold,
                     processing
                         ? null
                         : () => submitCartOrder(
                             controller: controller,
-                            destination: Routes.ORDER_TYPE,
+                            destination: Routes.HOME,
                             isDraft: true,
                             validateClient: true,
                           ),
@@ -243,11 +244,12 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
                   _action(
                     context,
                     'kot_and_print'.tr,
+                    CartActionColor.print,
                     processing
                         ? null
                         : () => submitCartOrder(
                             controller: controller,
-                            destination: Routes.ORDER_TYPE,
+                            destination: Routes.HOME,
                             shouldPrintReceipt: true,
                             validateClient: true,
                           ),
@@ -256,7 +258,17 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
                     _action(
                       context,
                       'receipt'.tr,
+                      CartActionColor.receipt,
                       processing ? null : _openReceipt,
+                    ),
+                  if (controller.isEditing)
+                    TextButton(
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 44),
+                        foregroundColor: Theme.of(context).colorScheme.error,
+                      ),
+                      onPressed: processing ? null : controller.stopEditing,
+                      child: Text('cancel_edit'.tr),
                     ),
                 ],
               ),
@@ -275,14 +287,24 @@ class _MobileCartSummaryState extends State<MobileCartSummary> {
     await _navigateToCashier();
   }
 
-  Widget _action(BuildContext context, String label, VoidCallback? onPressed) {
+  Widget _action(
+    BuildContext context,
+    String label,
+    CartActionColor tone,
+    VoidCallback? onPressed,
+  ) {
     final colors = AppColors.of(context);
     return OutlinedButton(
       style: OutlinedButton.styleFrom(
         minimumSize: const Size(0, 44),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        foregroundColor: colors.text,
-        side: BorderSide(color: colors.border),
+        foregroundColor: tone.foreground(colors),
+        backgroundColor: tone.background(colors),
+        side: BorderSide(
+          color: onPressed == null
+              ? colors.border
+              : tone.foreground(colors).withValues(alpha: .40),
+        ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
       ),
       onPressed: onPressed,

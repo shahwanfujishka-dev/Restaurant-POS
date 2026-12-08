@@ -240,6 +240,18 @@ class CartController extends GetxController {
     final selected = captainsList.firstWhereOrNull(
       (captain) => captain['ledger_id'] == current,
     );
+    if (isEditing && selected == null) {
+      final name = selectedCaptainName.value.trim().toLowerCase();
+      final matches = captainsList.where((captain) =>
+          name.isNotEmpty &&
+          [captain['ledg_name_only'], captain['ledger_name']].any(
+            (value) => value?.toString().trim().toLowerCase() == name,
+          ));
+      if (current == null && matches.length == 1) {
+        setCaption(matches.single['ledger_id'] as int, selectedCaptainName.value);
+      }
+      return;
+    }
     final userId = int.tryParse(AppState.userId);
     final defaultCaptain = AppState.isCaptain
         ? captainsList.firstWhereOrNull(
@@ -393,6 +405,8 @@ class CartController extends GetxController {
       /// Optional but safe
       "created_at": order.createdAt.toIso8601String(),
       "total_amount": order.totalAmount,
+      "cust_name": order.customerName,
+      "sale_agent": selectedCaptainId.value,
     };
   }
 
@@ -402,6 +416,8 @@ class CartController extends GetxController {
     editingBranchInv.value = order.branchInv ?? ""; // ✅ Added
     editingTokenNo.value = order.tokenNo ?? "";
     wasDraft.value = order.sales_odr_pos_status == 0;
+    setCaption(order.captainId, order.captainName ?? '');
+    _ensureCaptainSelected();
     final originalItemsForKot = <OrderItem>[];
     editingOrderFullData = _buildProcessingTable(order);
 
@@ -1421,6 +1437,11 @@ class CartController extends GetxController {
     preview['sales_odr_table_name'] ??=
         request['table_name'] ?? table['rt_name'];
     preview['sales_odr_date'] ??= request['saleqt_date'];
+    preview['sale_agent'] ??= request['sale_agent'];
+    if ((preview['agent_name']?.toString().trim() ?? '').isEmpty &&
+        selectedCaptainName.value.isNotEmpty) {
+      preview['agent_name'] = selectedCaptainName.value;
+    }
 
     if (previewInMessage) {
       response['message'] = {
@@ -1643,6 +1664,7 @@ class CartController extends GetxController {
           ...body,
           "uuid": orderUuid,
           "created_by_device_id": DeviceConfig.deviceId,
+          "agent_name": selectedCaptainName.value,
           "items": localItems,
           "created_at": now.toIso8601String(),
         };
@@ -1840,8 +1862,15 @@ class CartController extends GetxController {
     final requiresPrinting = DeviceConfig.requireOrderPrinting;
     final operationMode = DeviceConfig.operationMode;
     try {
-      if (AppState.orderType == OrderType.dineIn &&
-          selectedTableId.value.isEmpty) {
+      if (await _dbHelper.isRecoveredOrderHeld(editingOrderId.value)) {
+        showSafeSnackbar(
+          'Recovered sale needs review',
+          'Review this sale in Settings before changing it.',
+        );
+        return null;
+      }
+      final orderTypeId = originalOrderType.value;
+      if (orderTypeId == OrderType.dineIn.id && selectedTableId.value.isEmpty) {
         showSafeSnackbar("Error", "Please select a table and chair first.");
         return null;
       }
@@ -1863,7 +1892,8 @@ class CartController extends GetxController {
       final bool isVatDisabled = dashboardController.vatType.value == 1;
       double totalTax = 0;
       double totalWithTax = 0;
-      bool hasAnyChange = false;
+      bool hasAnyChange =
+          selectedCaptainId.value != editingOrderFullData?['sale_agent'];
       if (wasDraft.value != isDraft) {
         hasAnyChange = true;
         log("║ Status changed: wasDraft ${wasDraft.value} -> isDraft $isDraft");
@@ -1879,13 +1909,6 @@ class CartController extends GetxController {
           "║ Metadata changed: Table ${originalTableId.value} -> ${selectedTableId.value}, Seats ${originalChairCount.value} -> ${selectedChairCount.value}",
         );
       }
-      if (AppState.orderType.id != originalOrderType.value) {
-        hasAnyChange = true;
-        log(
-          "║ Order type changed: ${originalOrderType.value} -> ${AppState.orderType.id}",
-        );
-      }
-
       log("╔══════════════════════════════════════════");
       log("║ updateOrder() START");
       log("║ isVatDisabled: $isVatDisabled");
@@ -2548,7 +2571,10 @@ class CartController extends GetxController {
         "sales_cust_type": (registerCustEnabled == true) ? 1 : 0,
         "cust_type": customerData != null ? "0" : "1",
         "cust_id": customerData,
-        "cust_name": customerData?['name'] ?? customerName ?? "Cash Customer",
+        "cust_name": customerData?['name'] ??
+            customerName ??
+            editingOrderFullData?['cust_name'] ??
+            "Cash Customer",
         "saleqt_date": dateStr,
         "sale_items": saleItems,
         "sq_total": finalTotal,
@@ -2562,12 +2588,13 @@ class CartController extends GetxController {
         if (AppState.cmpTaxType != 1)
           "sq_sgst_tax": isVatDisabled ? 0 : (totalTax / 2),
         "inv_type": 2,
-        "pos_odr_type": AppState.orderType.id,
+        "pos_odr_type": orderTypeId,
         "address": customerAddress,
         "phone_no": customerMobile,
         "vat_no": customerVat,
         "no_seats": selectedChairCount.value,
-        "sale_agent": selectedCaptainId.value ?? GetStorage().read('ledger_id'),
+        if (selectedCaptainId.value != null)
+          "sale_agent": selectedCaptainId.value,
         "is_pos": true,
         "salesub_gd_id": 0,
         "res_table": {
@@ -2663,6 +2690,7 @@ class CartController extends GetxController {
           ...body,
           "uuid": editingOrderId.value,
           "branch_inv": editingBranchInv.value,
+          "agent_name": selectedCaptainName.value,
           "items": hubItems,
         };
         String resolvedBranchInv = editingBranchInv.value;
@@ -2688,9 +2716,10 @@ class CartController extends GetxController {
               hostIp: hostIp,
               port: DeviceConfig.hostPort,
             );
-            if (res is Map)
+            if (res is Map) {
               resolvedBranchInv =
                   res['branch_inv']?.toString() ?? resolvedBranchInv;
+            }
           }
         } catch (e) {
           log("❌ LOCAL updateOrder FAILED: $e");
@@ -2903,6 +2932,7 @@ class CartController extends GetxController {
         "sales_odr_token_no": tokenNo,
         "sales_odr_date": dateStr,
         "agent_name": selectedCaptainName.value,
+        "sale_agent": body["sale_agent"],
         "sales_odr_time": timeStr,
         "sales_odr_total": isCompliment ? 0 : totalWithTax,
         "sales_odr_tax": totalTax,
@@ -2942,6 +2972,10 @@ class CartController extends GetxController {
     final dateStr = DateFormat('yyyy-MM-dd').format(now);
     final timeStr = DateFormat('HH:mm:ss').format(now);
 
+    final existingSubIds = saleItems
+        .map((item) => int.tryParse(item['sales_ord_sub_id'].toString()))
+        .whereType<int>()
+        .toSet();
     int fakeSubId = 1;
     final List<Map<String, dynamic>> orderSub = [];
 
@@ -2957,15 +2991,12 @@ class CartController extends GetxController {
       final String prdId = si['salesub_prd_id']?.toString() ?? '';
       final int unitId = (si['salesub_unit_id'] as num? ?? 0).toInt();
 
-      // Resolve the existing sub ID — for edits this is the real server sub ID,
-      // for new items added during the edit it will be empty/null.
-      final existingSubId = si['sales_ord_sub_id'];
-      final int resolvedSubId =
-          (existingSubId != null &&
-              existingSubId.toString().isNotEmpty &&
-              existingSubId.toString() != 'null')
-          ? int.tryParse(existingSubId.toString()) ?? fakeSubId++
-          : fakeSubId++;
+      // Keep saved row IDs and avoid reusing them for new preview rows.
+      final existingSubId = int.tryParse(si['sales_ord_sub_id'].toString()) ?? 0;
+      while (existingSubIds.contains(fakeSubId)) {
+        fakeSubId++;
+      }
+      final resolvedSubId = existingSubId > 0 ? existingSubId : fakeSubId++;
 
       // Find matching cart item for token printer routing
       final cartItem = cartItems.firstWhereOrNull(
@@ -3056,6 +3087,7 @@ class CartController extends GetxController {
         "sales_odr_date": dateStr,
         "sales_odr_time": timeStr,
         "agent_name": selectedCaptainName.value,
+        "sale_agent": body["sale_agent"],
         "sales_odr_total": totalWithTax,
         "sales_odr_tax": totalTax,
         "cust_name": body["cust_name"],
@@ -3069,7 +3101,7 @@ class CartController extends GetxController {
         "sales_odr_table_id": resTable["rt_id"],
         "sales_odr_table_name": body["table_name"],
         "sales_odr_no_seats": body["no_seats"],
-        "sales_odr_order_type": AppState.orderType.id,
+        "sales_odr_order_type": body["pos_odr_type"],
         "local_uuid": editingOrderId.value,
         "sales_order_sub": orderSub,
         "is_split": isSplit,
@@ -3087,4 +3119,5 @@ class CartController extends GetxController {
     );
     return cartItem?.product.tokenPrinterId;
   }
+
 }

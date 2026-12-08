@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' show PointerDeviceKind;
 
@@ -27,6 +28,10 @@ class _Orders extends GetxController implements OrdersController {
 
   @override
   final isLoading = false.obs;
+  @override
+  final isLoadingPaidOrders = false.obs;
+  @override
+  final loadingOrderDetailsIds = <String>{}.obs;
   @override
   final printingOrderIds = <String>{}.obs;
   @override
@@ -146,6 +151,147 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  test('kitchen tickets keep each item note and receipts omit notes', () async {
+    final original = _Orders._order('1', 'BR-100', 0);
+    final item = original.items.single;
+    const notes = ['No salt', 'Extra spicy', 'Sauce aside'];
+    final order = original.copyWith(
+      items: [
+        for (final note in notes)
+          OrderItem(
+            product: item.product,
+            unit: item.unit,
+            quantity: 1,
+            priceAtOrder: item.priceAtOrder,
+            notes: note,
+          ),
+      ],
+    );
+    final printer = _Printer();
+    final kitchen = await printer.buildOrderPrintPreview(order, kitchen: true);
+    final receipt = await printer.buildOrderPrintPreview(order, kitchen: false);
+    final kitchenText = String.fromCharCodes(kitchen.single.bytes);
+    final receiptText = String.fromCharCodes(receipt.single.bytes);
+
+    for (final note in notes) {
+      expect(kitchenText, contains('NOTE: $note'));
+      expect(receiptText, isNot(contains(note)));
+    }
+    expect('Rice bowl'.allMatches(receiptText), hasLength(1));
+    expect(receiptText, contains('We truly appreciate your visit.'));
+    expect(kitchenText, contains('*** Kitchen Copy ***'));
+
+    const feedAndCut = [0x1B, 0x64, 5, 0x1D, 0x56, 0x00];
+    for (final bytes in [receipt.single.bytes, kitchen.single.bytes]) {
+      expect(bytes.sublist(bytes.length - feedAndCut.length), feedAndCut);
+    }
+  });
+
+  testWidgets('unassigned token does not block the assigned kitchen printers', (
+    tester,
+  ) async {
+    addTearDown(Get.reset);
+    await tester.pumpWidget(const GetMaterialApp(home: Scaffold()));
+
+    final printer = _Printer();
+    final original = _Orders._order('1', 'BR-100', 0);
+    final order = original.copyWith(
+      items: [
+        for (final token in [1, 2, 3])
+          OrderItem(
+            product: FoodItemModel(
+              id: '$token',
+              name: 'Dish $token',
+              categoryId: '',
+              price: 15,
+              prd_tax: 0,
+              image: '',
+              unitDisplay: '',
+            ),
+            unit: original.items.single.unit,
+            quantity: 1,
+            priceAtOrder: 15,
+            tokenPrinterId: token,
+          ),
+      ],
+    );
+    printer.tokenPrinterAssignments.addAll([
+      for (final token in [1, 2])
+        TokenPrinterAssignment(
+          tokenPrinterId: token,
+          address: 'station-$token',
+          name: 'Kitchen $token',
+          type: 'wifi',
+        ),
+    ]);
+
+    await tester.runAsync(() async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final tickets = <Future<String>>[];
+      final listener = server.listen((socket) {
+        tickets.add(socket.fold<List<int>>(
+          [],
+          (bytes, chunk) => bytes..addAll(chunk),
+        ).then(String.fromCharCodes).whenComplete(socket.destroy));
+      });
+      final destinations = <String>[];
+      final socketZone = Zone.current;
+      try {
+        await IOOverrides.runZoned(
+          () async {
+            expect(await printer.printKOT(order, checkConnections: true), isTrue);
+            expect(destinations, ['station-1', 'station-2']);
+            destinations.clear();
+
+            expect(await printer.printKOT(order), isTrue);
+            expect(destinations, unorderedEquals(['station-1', 'station-2']));
+            expect(printer.printIssues[order.id]?.single.target, 'Dish 3 (token 3)');
+          },
+          socketConnect: (host, port, {sourceAddress, sourcePort = 0, timeout}) {
+            destinations.add(host as String);
+            return socketZone.run(
+              () => Socket.connect(server.address, server.port, timeout: timeout),
+            );
+          },
+        );
+        final received = (await Future.wait(tickets)).where((ticket) => ticket.isNotEmpty);
+        expect(received, hasLength(2));
+        expect(received.where((ticket) => ticket.contains('Dish 1')), hasLength(1));
+        expect(received.where((ticket) => ticket.contains('Dish 2')), hasLength(1));
+        expect(received.any((ticket) => ticket.contains('Dish 3')), isFalse);
+      } finally {
+        await listener.cancel();
+        await server.close();
+      }
+    });
+    await tester.pumpAndSettle(const Duration(seconds: 7));
+  });
+
+  testWidgets('held delivery shows its captain and On hold badge', (tester) async {
+    addTearDown(Get.reset);
+    final orders = Get.put<OrdersController>(_Orders()) as _Orders;
+    orders._active.assignAll([
+      _Orders._order('1', 'BR-100', 1, status: OrderStatus.draft).copyWith(
+        tableName: 'Cash Customer',
+        customerName: 'Cash Customer',
+        captainName: 'Captain Raj',
+      ),
+    ]);
+
+    await tester.pumpWidget(GetMaterialApp(
+      theme: AppTheme.lightTheme,
+      translations: AppTranslations(),
+      locale: const Locale('en', 'US'),
+      home: const Scaffold(body: OrdersPage()),
+    ));
+    await tester.tap(find.text('Delivery'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Captain Raj'), findsOneWidget);
+    expect(find.text('On hold'), findsOneWidget);
+    expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
+  });
+
   for (final (size, textScale) in [
     (const Size(1280, 800), 1.0),
     (const Size(820, 640), 1.0),
@@ -197,6 +343,21 @@ void main() {
         await tester.pumpAndSettle();
       }
 
+      if (size.width == 820) {
+        orders._active.addAll([
+          _Orders._order('4', 'BR-400', 0),
+          _Orders._order('5', 'BR-500', 0),
+        ]);
+        await tester.pumpAndSettle();
+        final first = tester.getTopLeft(find.byKey(const ValueKey('1')));
+        final second = tester.getTopLeft(find.byKey(const ValueKey('4')));
+        final third = tester.getTopLeft(find.byKey(const ValueKey('5')));
+        expect(second.dy, first.dy);
+        expect(third.dy, first.dy);
+        expect(second.dx, greaterThan(first.dx));
+        expect(third.dx, greaterThan(second.dx));
+      }
+
       await tester.enterText(find.byType(TextField), 'missing');
       await tester.pumpAndSettle();
       expect(find.text('BR-100'), findsNothing);
@@ -204,8 +365,23 @@ void main() {
       await tester.tap(clear);
       await tester.pumpAndSettle();
 
-      orders.detailState.value = OrderDetailsState.failed;
+      final orderActions = find.byTooltip('Order actions');
+      orders.isLoading.value = true;
+      await tester.pump();
+      expect(orderActions, findsNothing);
+      expect(find.text('PAY'), findsNothing);
+      orders.isLoading.value = false;
+      await tester.pump();
+      expect(orderActions, findsWidgets);
+
+      orders.detailState.value = OrderDetailsState.loading;
       await tester.tap(find.text('BR-100'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byIcon(Icons.edit_outlined), findsNothing);
+      expect(find.text('Bill preview'), findsNothing);
+      expect(find.text('SETTLE ORDER'), findsNothing);
+      orders.detailState.value = OrderDetailsState.failed;
       await tester.pumpAndSettle();
       expect(find.byType(Dialog), size.width > 680 ? findsOneWidget : findsNothing);
       expect(find.text('Order Details'), findsOneWidget);
@@ -261,6 +437,11 @@ void main() {
         await tester.tap(find.text('BR-300'));
         await tester.pumpAndSettle();
         expect(find.byTooltip('Print Receipt'), findsNothing);
+        orders.detailState.value = OrderDetailsState.loading;
+        await tester.pump();
+        expect(find.text('Receipt preview'), findsNothing);
+        orders.detailState.value = OrderDetailsState.loaded;
+        await tester.pumpAndSettle();
         await tester.tap(find.text('Receipt preview'));
         await tester.pumpAndSettle();
         expect(

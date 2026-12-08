@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get_core/src/get_main.dart';
 import 'package:get/get_instance/src/extension_instance.dart';
@@ -9,12 +10,15 @@ import 'package:get/get_navigation/src/extension_navigation.dart';
 import 'package:get/get_navigation/src/snackbar/snackbar.dart';
 import 'package:get/get_rx/src/rx_types/rx_types.dart';
 import 'package:get/get_state_manager/src/rx_flutter/rx_disposable.dart';
+import 'package:get/get_utils/src/extensions/internacionalization.dart';
 import 'package:get_storage/get_storage.dart';
 import '../../modules/cart/controller/cart_controller.dart';
+import '../../modules/home/controller/dashboard_controller.dart';
 import '../../modules/home/controller/order_controller.dart';
 import '../../modules/home/controller/printer_controller.dart';
 import '../../modules/home/controller/table_controller.dart';
 import '../Device_Roles/device_roles.dart';
+import '../models/order_type.dart';
 import '../utils/AppState.dart';
 import 'api_endpoints.dart';
 import 'api_services.dart';
@@ -26,14 +30,33 @@ typedef OrderSyncIssue = ({
   String reference,
   String table,
   int seats,
+  bool canChangeTable,
   String reason,
 });
+
+extension OrderSyncIssueLocalization on OrderSyncIssue {
+  String get localizedReason {
+    if (Get.locale?.languageCode != 'ar' ||
+        RegExp(r'[\u0600-\u06FF]').hasMatch(reason)) {
+      return reason;
+    }
+    if (reason == 'Table updated. Upload is pending.') {
+      return 'settings_sync_table_updated'.tr;
+    }
+    if (RegExp(r'\bseats?\s+(?:not\s+available|unavailable)\b',
+        caseSensitive: false).hasMatch(reason)) {
+      return 'settings_sync_seats_unavailable'.tr;
+    }
+    return 'settings_sync_order_rejected'.tr;
+  }
+}
 
 class SyncService extends GetxService with WidgetsBindingObserver {
   final ApiService _apiService = Get.find<ApiService>();
   final DatabaseHelper _dbHelper = DatabaseHelper.instance;
   final isSyncing = false.obs;
   final isMasterSyncing = false.obs;
+  final masterCatalogRevision = 0.obs;
   final masterSyncProgress = 0.0.obs;
   final isHubSyncing = false.obs;
   final orderSyncIssues = <String, OrderSyncIssue>{}.obs;
@@ -168,13 +191,13 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     String createStr,
   ) async {
     final String uuid = order['uuid'];
+    if (await _dbHelper.isRecoveredOrderHeld(uuid)) return null;
     final create = Map<String, dynamic>.from(jsonDecode(createStr));
     create['is_pos_edit'] = false;
     create['client_uuid'] = uuid;
     log(
       "SyncService: [STEP 1] add_sales_order for $uuid (branch_ref_no: ${create['branch_ref_no']})",
     );
-
     final res = await _apiService.post(
       ApiEndpoints.createSalesOrder,
       data: create,
@@ -183,9 +206,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     dynamic d = res.data;
     if (d is String) d = jsonDecode(d);
     final msg = d is Map ? d['message'] : null;
-    if (msg is Map && msg['status'] == 0) {
+    if (msg is Map && msg['status'] != null && _safeInt(msg['status']) == 0) {
       log("SyncService: ❌ Step 1 rejected: ${msg['msg']}");
-      await _reportOrderRejection(order, create, msg);
+      await _reportOrderRejection(order, create, msg, creating: true);
       return null;
     }
     final preview =
@@ -269,6 +292,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       log('SyncService: ${pending.length} order(s) pending hub sync, retrying...');
       for (var order in pending) {
         final String uuid = order['uuid'];
+        if (await _dbHelper.isRecoveredOrderHeld(uuid)) continue;
         final String? payloadStr = order['payload'];
         if (payloadStr == null || payloadStr.isEmpty) continue;
 
@@ -490,8 +514,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   Future<void> _reportOrderRejection(
     Map<String, dynamic> order,
     Map<String, dynamic> payload,
-    Map message,
-  ) async {
+    Map message, {
+    bool creating = false,
+  }) async {
     final uuid = order['uuid'] as String;
     final reference = [order['branch_inv'], order['inv_no'], uuid]
         .map((value) => value?.toString().trim() ?? '')
@@ -501,11 +526,19 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     final tableName = (table is Map ? table['rt_name'] : null) ??
         payload['table_name'] ?? '';
     final reason = message['msg']?.toString() ?? 'The server rejected the order.';
+    final seats = _safeInt(payload['no_seats']);
+    final seatRejected = RegExp(
+      r'\bseats?\s+(?:not\s+available|unavailable)\b',
+      caseSensitive: false,
+    ).hasMatch(reason);
     orderSyncIssues[uuid] = (
       uuid: uuid,
       reference: reference,
       table: tableName.toString().trim(),
-      seats: _safeInt(payload['no_seats']),
+      seats: seats,
+      canChangeTable: creating && seatRejected && seats > 0 &&
+          _safeInt(payload['pos_odr_type']) == OrderType.dineIn.id &&
+          table is Map && _safeInt(table['rt_id']) > 0,
       reason: reason,
     );
 
@@ -519,6 +552,89 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
   }
 
+  /// Corrects the table on the pending upload. The saved receipt and payment
+  /// stay intact, and both stages use the same table for offline KOT-first sales.
+  Future<void> changePaidOrderSyncTable(
+    OrderSyncIssue issue,
+    Map<String, dynamic> order,
+    AreaModel area,
+    TableModel table,
+  ) async {
+    if (!AppState.isLoggedIn || AppState.isChangingUser || isSyncing.value ||
+        (DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client) ||
+        _inFlight.contains(issue.uuid) ||
+        orderSyncIssues[issue.uuid] != issue || !issue.canChangeTable) {
+      throw StateError('The order changed or sync is busy. Reopen the issue and try again.');
+    }
+    isSyncing.value = true;
+    try {
+      final serverId = order['server_id']?.toString() ?? '';
+      final savedStep = await _dbHelper.getSetting('sync_step1_${issue.uuid}');
+      if ((serverId.isNotEmpty && !serverId.startsWith('ORD-')) ||
+          (savedStep?.isNotEmpty ?? false) ||
+          await _dbHelper.isRecoveredOrderHeld(issue.uuid)) {
+        throw StateError('This upload requires reconciliation on the server.');
+      }
+
+      String reassign(String encoded) {
+        final payload = Map<String, dynamic>.from(jsonDecode(encoded));
+        final original = Map<String, dynamic>.from(payload['res_table'] as Map);
+        final seats = _safeInt(payload['no_seats']);
+        if (table.id == _safeInt(original['rt_id']) ||
+            seats <= 0 || seats > table.availableSeatCount ||
+            area.priceGroupID != _safeInt(original['prcgrp_id'])) {
+          throw StateError('Choose another table with enough seats in the same price group.');
+        }
+        payload['table_name'] = table.name;
+        payload['res_table'] = {
+          ...original,
+          'rt_id': table.id,
+          'rt_area_id': area.id,
+          'rt_name': table.name,
+          'rt_seat_count': seats,
+          'rt_avl_seat': seats,
+          if (original.containsKey('processing_table')) 'processing_table': [],
+        };
+        return jsonEncode(payload);
+      }
+
+      final create = order['create_payload'] as String?;
+      final db = await _dbHelper.database;
+      final updated = await db.update(
+        'orders',
+        {
+          'payload': reassign(order['payload'] as String),
+          if (create != null && create.isNotEmpty) 'create_payload': reassign(create),
+        },
+        where: 'uuid = ? AND local_id = ? AND is_synced = 0 '
+            "AND COALESCE(status, '') = ? AND COALESCE(server_id, '') = ? "
+            "AND payload = ? AND COALESCE(create_payload, '') = ? "
+            "AND COALESCE(updated_at, '') = ?",
+        whereArgs: [
+          issue.uuid,
+          order['local_id'],
+          order['status'] ?? '',
+          serverId,
+          order['payload'] as String,
+          create ?? '',
+          order['updated_at'] ?? '',
+        ],
+      );
+      if (updated == 0) throw StateError('The order changed. Reopen the sync issue.');
+      orderSyncIssues[issue.uuid] = (
+        uuid: issue.uuid,
+        reference: issue.reference,
+        table: table.name,
+        seats: issue.seats,
+        canChangeTable: false,
+        reason: 'Table updated. Upload is pending.',
+      );
+    } finally {
+      isSyncing.value = false;
+    }
+    await syncPendingOrders();
+  }
+
   int _safeInt(dynamic value) {
     if (value == null) return 0;
     if (value is num) return value.toInt();
@@ -526,61 +642,21 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     return 0;
   }
 
-  Future<void> _fetchAddonsPaginated(DatabaseHelper staging, int userId) async {
-    const int pageLimit = 1000;
-    int partNo = 0;
-    bool isFirstPage = true;
-    int totalFetched = 0;
-    log("SyncService: Starting paginated addon fetch (limit: $pageLimit)...");
-    while (true) {
-      log("SyncService: Fetching addons page — part_no: $partNo");
-      final response = await _apiService.postForMasterSync(
+  Future<void> _fetchAddonsPaginated(DatabaseHelper staging, int userId) =>
+      downloadMasterPages(
+        staging,
         ApiEndpoints.getProductUnitsAndAddons,
-        data: {
-          "usr_id": userId,
-          "part_no": partNo,
-          "limit": pageLimit,
-          "sync_time": "",
-        },
-        options: Options(
-          sendTimeout: const Duration(minutes: 2),
-          receiveTimeout: const Duration(minutes: 2),
+        'bulk_product_units',
+        (path, {required data}) => _apiService.postForMasterSync(
+          path,
+          data: {'usr_id': userId, ...data},
+          options: Options(
+            sendTimeout: const Duration(minutes: 2),
+            receiveTimeout: const Duration(minutes: 2),
+          ),
         ),
+        (page, _) => staging.insertBulkProductUnits(page),
       );
-
-      final List<dynamic> pageData = response.data['data'] ?? [];
-
-      if (pageData.isEmpty && !isFirstPage) {
-        log(
-          "SyncService: Addon page part_no=$partNo returned empty, stopping.",
-        );
-        break;
-      }
-
-      // Clear only on the first page so we don't wipe data mid-fetch
-      if (isFirstPage) {
-        isFirstPage = false;
-      }
-
-      await staging.insertBulkProductUnits(pageData);
-      totalFetched += pageData.length;
-      log(
-        "SyncService: Fetched ${pageData.length} addon records (part_no=$partNo), total so far: $totalFetched",
-      );
-
-      // If the server returned fewer records than the page size, we're done
-      if (pageData.length < pageLimit) {
-        log(
-          "SyncService: Last addon page reached (${pageData.length} < $pageLimit). Done.",
-        );
-        break;
-      }
-
-      partNo++;
-    }
-
-    log("SyncService: Addon fetch complete — $totalFetched total records.");
-  }
 
   /// Clears the current cart and table selection to ensure new master data
   /// doesn't conflict with existing session state.
@@ -604,6 +680,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       await _dbHelper.archiveCompletedOrderDays(
         openingMinutes: openingMinutes,
         now: DateTime.now(),
+        debugFiveMinuteWindows: kDebugMode,
       );
     } catch (error, stackTrace) {
       log('Daily order archive failed', error: error, stackTrace: stackTrace);
@@ -641,6 +718,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         throw StateError('Session changed during master sync');
       }
       await AppState.markMasterSyncComplete(userId);
+      if (Get.isRegistered<CartController>()) {
+        await Get.find<CartController>().loadCaptains();
+      }
     } finally {
       isMasterSyncing.value = false;
     }
@@ -649,10 +729,6 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   Future<void> syncMasterData() async {
     await runMasterSync(_downloadMasterCatalog);
     masterSyncProgress.value = 1.0;
-
-    if (Get.isRegistered<CartController>()) {
-      Get.find<CartController>().loadCaptains();
-    }
   }
 
   Future<void> refreshMasterCatalog(
@@ -677,6 +753,11 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       checkSession: checkSession,
     );
     checkSession();
+    masterCatalogRevision.value++;
+    if (Get.isRegistered<DashboardController>()) {
+      await Get.find<DashboardController>().fetchFavorites();
+      checkSession();
+    }
     final upiId = await _dbHelper.getSetting('as_upi_id');
     final upiEnabled = await _dbHelper.getSetting('as_upi_enable');
     checkSession();
@@ -687,65 +768,255 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
   }
 
+  static String _masterSyncScope() {
+    final account = jsonEncode([
+      AppState.serverUrl,
+      AppState.companyCode,
+      AppState.branchName,
+      AppState.userId,
+    ]);
+    return '$account\n';
+  }
+
+  static Future<String> _readMasterSyncTime(String key, String scope) async {
+    final saved = AppState.isLoggedIn
+        ? await DatabaseHelper.instance.getSetting(key)
+        : null;
+    return saved != null && saved.startsWith(scope)
+        ? saved.substring(scope.length)
+        : '';
+  }
+
+  static String? _responseSyncTime(Response response) {
+    final value = response.data['sync_time'];
+    if (value is num || (value is String && value.trim().isNotEmpty)) {
+      return value.toString();
+    }
+    return null;
+  }
+
+  static Future<Response> downloadMasterProductList(
+    DatabaseHelper staging,
+    Map<String, dynamic> request,
+    Future<Response> Function(String, {required Map<String, dynamic> data})
+    post,
+  ) async {
+    final priceGroup = request['price_group_id'];
+    final category = request['category_id'];
+    final favorite = request['fav_id'];
+    // Adding an existing product to a favorite can leave the product's sync
+    // timestamp unchanged. Download the full membership on every sync.
+    if (favorite != null) {
+      final response = await post(
+        ApiEndpoints.getProducts,
+        data: {...request, 'sync_time': ''},
+      );
+      masterRows(response);
+      return response;
+    }
+
+    final filter = jsonEncode([priceGroup, category, favorite]);
+    final key = '${DatabaseHelper.productSyncCheckpointPrefix}$filter';
+    final scope = _masterSyncScope();
+    final previous = await _readMasterSyncTime(key, scope);
+
+    if (previous.isNotEmpty && category == null) {
+      await staging.seedMasterTable(
+        'products',
+        where: 'price_group_id = ?',
+        whereArgs: [priceGroup],
+      );
+    }
+
+    final startedAt = DateTime.now().toUtc().toIso8601String();
+    final response = await post(
+      ApiEndpoints.getProducts,
+      data: {...request, 'sync_time': previous},
+    );
+    masterRows(response);
+    final checkpoint = _responseSyncTime(response) ?? startedAt;
+    await staging.saveSetting(key, '$scope$checkpoint');
+    return response;
+  }
+
+  static Future<void> downloadMasterPages(
+    DatabaseHelper staging,
+    String path,
+    String? table,
+    Future<Response> Function(String, {required Map<String, dynamic> data})
+    post,
+    Future<void> Function(List<dynamic> page, int partNo) applyPage, {
+    void Function(int partNo)? onPage,
+    bool requireServerCheckpoint = false,
+  }) async {
+    const limit = 1000;
+    final key = 'master_sync_time:$path';
+    final accountScope = _masterSyncScope();
+    // Invalidate legacy device-generated timestamps for server-only cursors.
+    final scope = requireServerCheckpoint
+        ? 'server-category-v2:$accountScope'
+        : accountScope;
+    final previous = await _readMasterSyncTime(key, scope);
+    if (previous.isNotEmpty && table != null) {
+      await staging.seedMasterTable(table);
+    }
+
+    // Fall back to the start of the fetch so changes made during paging can
+    // be requested again on the next run.
+    final startedAt = DateTime.now().toUtc().toIso8601String();
+    String? serverTime;
+    BigInt? latestCategoryTime;
+    for (var partNo = 0; ; partNo++) {
+      onPage?.call(partNo);
+      final response = await post(
+        path,
+        data: {'part_no': partNo, 'limit': limit, 'sync_time': previous},
+      );
+      final page = masterRows(response);
+      serverTime = _responseSyncTime(response) ?? serverTime;
+      if (requireServerCheckpoint) {
+        for (final row in page) {
+          final value = row['server_sync_time'];
+          final time = BigInt.tryParse(value?.toString() ?? '');
+          if (time != null &&
+              time > BigInt.zero &&
+              (latestCategoryTime == null || time > latestCategoryTime)) {
+            latestCategoryTime = time;
+          }
+        }
+      }
+
+      if (page.isNotEmpty) await applyPage(page, partNo);
+      if (page.length < limit) {
+        // Settings publish in the same transaction as the staged catalog.
+        final checkpoint = serverTime ??
+            latestCategoryTime?.toString() ??
+            (requireServerCheckpoint ? '' : startedAt);
+        await staging.saveSetting(key, '$scope$checkpoint');
+        return;
+      }
+    }
+  }
+
+  static Future<void> downloadMasterCategories(
+    DatabaseHelper staging,
+    Future<Response> Function(String, {required Map<String, dynamic> data})
+    post,
+  ) {
+    final sortOrders = <String, int>{};
+    var nextSortOrder = 0;
+    return downloadMasterPages(
+      staging,
+      ApiEndpoints.downloadCategories,
+      'categories',
+      post,
+      (page, partNo) async {
+        if (partNo == 0) {
+          for (final category in await staging.getCategories()) {
+            final sortOrder = category['sort_order'] as int? ?? 0;
+            sortOrders[category['id'] as String] = sortOrder;
+            if (sortOrder >= nextSortOrder) nextSortOrder = sortOrder + 1;
+          }
+        }
+        final categories = page.map((row) {
+          final id = (row['cat_id'] ?? '').toString().trim();
+          return <String, dynamic>{
+            'id': id,
+            'name': (row['cat_name'] ?? '').toString(),
+            'cat_pos': (row['cat_pos'] ?? '').toString(),
+            'token_printer_id': row['cat_token_printer'] is num
+                ? (row['cat_token_printer'] as num).toInt()
+                : int.tryParse(row['cat_token_printer']?.toString() ?? '') ?? 0,
+            'sort_order': sortOrders.putIfAbsent(id, () => nextSortOrder++),
+          };
+        }).toList();
+        await staging.insertCategories(categories);
+      },
+      requireServerCheckpoint: true,
+    );
+  }
+
+  static Future<void> downloadMasterCustomers(
+    DatabaseHelper staging,
+    Future<Response> Function(String, {required Map<String, dynamic> data})
+    post, {
+    bool replaceCustomers = false,
+  }) => downloadMasterPages(
+    staging,
+    ApiEndpoints.downloadCustomers,
+    replaceCustomers ? 'customers' : null,
+    post,
+    (page, _) => staging.insertCustomers(page.cast<Map<String, dynamic>>()),
+  );
+
+  static List<dynamic> masterRows(Response response) {
+    final body = response.data as Map;
+    if (!body.containsKey('data')) {
+      throw StateError(
+        'Missing catalog data from ${response.requestOptions.path}',
+      );
+    }
+    return body['data'] as List<dynamic>? ?? [];
+  }
+
   Future<void> _downloadMasterCatalog() => refreshMasterCatalog((staging) async {
       _clearCartState();
       masterSyncProgress.value = 0.0;
       log("SyncService: Starting manual master data sync...");
       final int userId = int.tryParse(AppState.userId) ?? 0;
 
-      final apiResults = await Future.wait([
-        _apiService.postForMasterSync(
-          ApiEndpoints.downloadCategories,
-          data: {"part_no": 0, "limit": 1000, "sync_time": ""},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.getTables,
-          data: {"usr_id": userId},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.listFavorites,
-          data: {"usr_id": userId},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.getVatType,
-          data: {"part_no": 0, "limit": 500, "sync_time": ""},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.getBranchCashAccounts,
-          data: {"usr_id": userId},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.getBranchBankAccounts,
-          data: {"usr_id": userId},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.getCaptains,
-          data: {"usr_id": userId},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.getUpiSettings,
-          data: {"usr_id": userId},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.downloadUnits,
-          data: {"part_no": 0, "limit": "", "sync_time": ""},
-        ),
-        _apiService.postForMasterSync(
-          ApiEndpoints.downloadStockUnitRates,
-          data: {"part_no": 0, "limit": "", "sync_time": ""},
-        ),
-      ]);
+      final (_, _, apiResults) = await (
+        downloadMasterCategories(staging, _apiService.postForMasterSync),
+        downloadMasterCustomers(staging, _apiService.postForMasterSync),
+        Future.wait([
+          _apiService.postForMasterSync(
+            ApiEndpoints.getTables,
+            data: {"usr_id": userId},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.listFavorites,
+            data: {"usr_id": userId},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.getVatType,
+            data: {"part_no": 0, "limit": 500, "sync_time": ""},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.getBranchCashAccounts,
+            data: {"usr_id": userId},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.getBranchBankAccounts,
+            data: {"usr_id": userId},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.getCaptains,
+            data: {"usr_id": userId},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.getUpiSettings,
+            data: {"usr_id": userId},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.downloadUnits,
+            data: {"part_no": 0, "limit": "", "sync_time": ""},
+          ),
+          _apiService.postForMasterSync(
+            ApiEndpoints.downloadStockUnitRates,
+            data: {"part_no": 0, "limit": "", "sync_time": ""},
+          ),
+        ]),
+      ).wait;
 
       masterSyncProgress.value = 0.1;
 
-      final categoryResponse = apiResults[0];
-      final tablesResponse = apiResults[1];
-      final favoritesResponse = apiResults[2];
-      final vatResponse = apiResults[3];
-      final cashAccResponse = apiResults[4];
-      final bankAccResponse = apiResults[5];
-      final captainsResponse = apiResults[6];
-      final upiResponse = apiResults[7];
+      final tablesResponse = apiResults[0];
+      final favoritesResponse = apiResults[1];
+      final vatResponse = apiResults[2];
+      final cashAccResponse = apiResults[3];
+      final bankAccResponse = apiResults[4];
+      final captainsResponse = apiResults[5];
+      final upiResponse = apiResults[6];
 
       // Save UPI Settings
       if (upiResponse.statusCode == 200) {
@@ -797,29 +1068,14 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
       // Save Captains
       if (captainsResponse.statusCode == 200) {
-        final List<dynamic> captainsData = captainsResponse.data['data'] ?? [];
+        final captainsData = masterRows(captainsResponse);
         await staging.insertCaptains(
           captainsData.cast<Map<String, dynamic>>(),
         );
         log("SyncService: Cached ${captainsData.length} captains.");
       }
 
-      // 3. Process Categories
-      final List<Map<String, dynamic>> categoriesList = [];
-      if (categoryResponse.statusCode == 200) {
-        final List<dynamic> data = categoryResponse.data['data'] ?? [];
-        for (int i = 0; i < data.length; i++) {
-          final json = data[i];
-          categoriesList.add({
-            'id': (json['cat_id'] ?? '').toString().trim(),
-            'name': (json['cat_name'] ?? '').toString(),
-            'cat_pos': (json['cat_pos'] ?? '').toString(),
-            'token_printer_id': (json['cat_token_printer'] as num? ?? 0)
-                .toInt(),
-            'sort_order': i,
-          });
-        }
-      }
+      final categoriesList = await staging.getCategories();
 
       // 4. Process Tables & Areas
       Set<int> priceGroupIds = {0};
@@ -855,14 +1111,13 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
       // Store basic master data
       await Future.wait([
-        staging.insertCategories(categoriesList),
         staging.insertAreas(areasData.cast<Map<String, dynamic>>()),
         staging.insertFavorites(favoritesData),
       ]);
 
       masterSyncProgress.value = 0.2;
 
-      final List<dynamic> unitsData = apiResults[8].data['data'] ?? [];
+      final unitsData = masterRows(apiResults[7]);
       await staging.insertUnits(unitsData);
 
       final posCategories = categoriesList
@@ -877,7 +1132,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         favoritesData,
       );
 
-      final List<dynamic> ratesData = apiResults[9].data['data'] ?? [];
+      final ratesData = masterRows(apiResults[8]);
       await staging.insertStockUnitRates(ratesData);
 
       masterSyncProgress.value = 0.9;
@@ -1012,12 +1267,13 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     if (catId != null) requestData["category_id"] = int.tryParse(catId) ?? 0;
     if (favId != null) requestData["fav_id"] = favId;
     log("_fetchAndInsertProducts called: pgId=$pgId catId=$catId favId=$favId");
-    final res = await _apiService.postForMasterSync(
-      ApiEndpoints.getProducts,
-      data: requestData,
+    final res = await downloadMasterProductList(
+      staging,
+      requestData,
+      _apiService.postForMasterSync,
     );
 
-    final List<dynamic> rawData = res.data['data'] ?? [];
+    final rawData = masterRows(res);
     if (rawData.isEmpty) return;
 
     final String baseUrl = res.data['url']?.toString() ?? "";
@@ -1071,7 +1327,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       }
     }
 
-    await staging.insertProducts(products);
+    await staging.insertProducts(products, insertMissing: favId != null);
 
     if (basicUnits.isNotEmpty) {
       await staging.insertBasicProductUnits(basicUnits);
@@ -1217,6 +1473,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
   Future<void> _syncOrder(Map<String, dynamic> order) async {
     final String uuid = order['uuid'];
+    if (await _dbHelper.isRecoveredOrderHeld(uuid)) return;
     if (!_inFlight.add(uuid)) return; // already syncing this order
 
     try {
@@ -1364,7 +1621,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           final msg = data['message'] as Map;
           if (msg['status'] != null && _safeInt(msg['status']) == 0) {
             log("SyncService: ❌ Server rejected $uuid: ${msg['msg']}");
-            await _reportOrderRejection(order, payload, msg);
+            await _reportOrderRejection(order, payload, msg, creating: !isEdit);
             return;
           }
         }
@@ -1428,6 +1685,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   Future<void> _syncPayment(Map<String, dynamic> payment) async {
     final String orderUuid = payment['order_uuid'];
     final int localPaymentId = payment['id'];
+    if (await _dbHelper.isRecoveredOrderHeld(orderUuid)) return;
 
     if (!_inFlightPayments.add(localPaymentId))
       return; // already syncing this payment

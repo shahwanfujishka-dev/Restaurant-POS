@@ -43,6 +43,11 @@ class AppTypography {
     fontSize: ScreenType.isMobile() ? 12.sp : 3.sp,
   );
 
+  static TextStyle get deskCardSubtitle => TextStyle(
+    color: AppTheme.subTextColor,
+    fontSize: ScreenType.isMobile() ? 16.sp : 3.sp,
+  );
+
   static TextStyle get cardInfo => TextStyle(
     fontWeight: FontWeight.bold,
     fontSize: ScreenType.isMobile() ? 12.sp : 3.sp,

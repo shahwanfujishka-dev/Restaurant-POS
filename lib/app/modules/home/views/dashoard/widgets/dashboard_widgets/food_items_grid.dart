@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import '../../../../../../theme/app_theme.dart';
 import '../../../../controller/dashboard_controller.dart';
 import 'food_item_card.dart';
+import 'food_item_shimmer.dart';
 
 class FoodItemsGrid extends GetView<DashboardController> {
   const FoodItemsGrid({super.key, this.header});
@@ -16,13 +17,21 @@ class FoodItemsGrid extends GetView<DashboardController> {
     return LayoutBuilder(
       builder: (context, viewport) {
         final textScaler = MediaQuery.textScalerOf(context);
-        final minTileWidth = 140 + (textScaler.scale(14) - 14).clamp(0, 42);
-        final columns = ((viewport.maxWidth - 14) / (minTileWidth + 10))
+        final extraText = (textScaler.scale(14) - 14).clamp(0.0, double.infinity);
+        final width = viewport.maxWidth;
+        final minTileWidth = 140 + extraText.clamp(0, 42);
+        final standardColumns = ((width - 14) / (minTileWidth + 10))
             .floor()
             .clamp(1, 6);
+        // Four compact cards need 24 px of padding and three 10 px gaps.
+        final compactFour =
+            header != null &&
+            standardColumns == 3 &&
+            width >= 4 * (118 + extraText) + 54;
+        final columns = compactFour ? 4 : standardColumns;
         final tileHeight =
-            (columns > 2 ? 202.0 : 190.0) +
-            (textScaler.scale(14) - 14).clamp(0, double.infinity) * 3;
+            (compactFour ? 174.0 : (columns > 2 ? 202.0 : 190.0)) +
+            extraText * 3;
 
         return Obx(() {
           final diet = controller.selectedDiet.value;
@@ -36,7 +45,7 @@ class FoodItemsGrid extends GetView<DashboardController> {
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             slivers: [
               if (header != null) SliverToBoxAdapter(child: header),
-              if (loading)
+              if (loading && visibleItems.isNotEmpty)
                 const SliverToBoxAdapter(
                   child: LinearProgressIndicator(minHeight: 2),
                 ),
@@ -76,7 +85,17 @@ class FoodItemsGrid extends GetView<DashboardController> {
                     },
                   ),
                 ),
-              ] else if (!loading)
+              ] else if (loading)
+                SliverToBoxAdapter(
+                  child: FoodItemShimmer(
+                    columns: columns,
+                    tileHeight: tileHeight,
+                    rows: (viewport.maxHeight / (tileHeight + 10))
+                        .ceil()
+                        .clamp(1, 4),
+                  ),
+                )
+              else
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(

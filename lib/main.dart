@@ -5,11 +5,15 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
+import 'package:path/path.dart' show join;
 import 'package:sqflite/sqflite.dart' as mobile_sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'app/data/services/api_debug_log.dart';
 import 'app/data/services/api_endpoints.dart';
 import 'app/data/services/api_services.dart';
 import 'app/data/services/database_helper.dart';
@@ -17,6 +21,8 @@ import 'app/data/services/local_hub_server.dart';
 import 'app/data/services/sync_service.dart';
 import 'app/data/translations/app_translations.dart';
 import 'app/data/utils/AppState.dart';
+import 'app/modules/home/views/dashoard/widgets/dashboard_widgets/food_item_shimmer.dart';
+import 'app/widgets/content_shimmer.dart';
 import 'app/widgets/database_recovery_app.dart';
 import 'app/routes/app_pages.dart';
 import 'app/theme/app_theme.dart';
@@ -32,12 +38,32 @@ void _markStartup(String phase) {
 void main() async {
   _markStartup('begin');
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const MaterialApp(
-    debugShowCheckedModeBanner: false,
-    home: Scaffold(body: Center(child: CircularProgressIndicator())),
-  ));
-
   final crashReporting = _initializeCrashReporting();
+  await GetStorage.init();
+  runApp(
+    MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: AppTheme.lightTheme,
+      darkTheme: AppTheme.darkTheme,
+      themeMode: ThemeController.savedThemeMode,
+      builder: (context, child) {
+        final dark = Theme.of(context).brightness == Brightness.dark;
+        final overlay = dark
+            ? SystemUiOverlayStyle.light
+            : SystemUiOverlayStyle.dark;
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: overlay.copyWith(
+            statusBarColor: Colors.transparent,
+            systemNavigationBarColor: AppColors.of(context).bg,
+            systemNavigationBarIconBrightness:
+                dark ? Brightness.light : Brightness.dark,
+          ),
+          child: child!,
+        );
+      },
+      home: const _StartupWorkspace(),
+    ),
+  );
 
 // GetStorage().erase();
   // Capture the existing native database directory on mobile before switching
@@ -49,24 +75,30 @@ void main() async {
 
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
+  final databasesPath =
+      legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath();
+  const inspectPlaintext = kDebugMode &&
+      bool.fromEnvironment('POS_INSPECT_PLAINTEXT_DB', defaultValue: true);
   DatabaseHelper.configureDatabasesDirectory(
-    legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath(),
-    inspectPlaintextInDebug: true,
+    kDebugMode && !inspectPlaintext
+        ? join(databasesPath, 'debug-encrypted')
+        : databasesPath,
+    inspectPlaintextInDebug: inspectPlaintext,
   );
 
-  await GetStorage.init();
-  if (!kDebugMode && AppState.databaseRecoveryRequested) {
-    await crashReporting;
-    runApp(DatabaseRecoveryApp(
-      allowContinue: true,
-      onRestored: () async {
-        await AppState.clearDatabaseRecoveryRequest();
-        await _startNormalApp();
-      },
-    ));
-    return;
-  }
   try {
+    await DatabaseHelper.instance.rollbackInterruptedRecovery();
+    if (DatabaseHelper.supportsRecovery && AppState.databaseRecoveryRequested) {
+      await crashReporting;
+      runApp(DatabaseRecoveryApp(
+        allowContinue: true,
+        onRestored: () async {
+          await AppState.clearDatabaseRecoveryRequest();
+          await _startNormalApp();
+        },
+      ));
+      return;
+    }
     await DatabaseHelper.instance.verifyStartupDatabase();
     _markStartup('database');
   } catch (error, stackTrace) {
@@ -127,6 +159,7 @@ Future<void> _startNormalApp() async {
           receiveTimeout: const Duration(seconds: 10),
         ),
       );
+      ApiDebugLog.attachTo(tempDio);
       final response = await tempDio.post(
         ApiEndpoints.checkActiveApp,
         data: {'usr_id': int.tryParse(AppState.userId) ?? AppState.userId},
@@ -171,6 +204,81 @@ Future<void> _startNormalApp() async {
   runApp(MyApp(initialRoute: initialRoute, themeController: themeController, initialLocale: initialLocale));
 }
 
+class _StartupWorkspace extends StatelessWidget {
+  const _StartupWorkspace();
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    return Scaffold(
+      backgroundColor: colors.bg,
+      body: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, viewport) => Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (viewport.maxWidth >= 700)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: colors.card,
+                    border: BorderDirectional(end: BorderSide(color: colors.border)),
+                  ),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+                    child: Column(
+                      spacing: 18,
+                      children: [
+                        SkeletonBlock(width: 40, height: 40, radius: 12),
+                        SkeletonBlock(width: 24, height: 24, radius: 8),
+                        SkeletonBlock(width: 24, height: 24, radius: 8),
+                        SkeletonBlock(width: 24, height: 24, radius: 8),
+                      ],
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: colors.card,
+                        border: Border(bottom: BorderSide(color: colors.border)),
+                      ),
+                      child: const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: 14,
+                          children: [
+                            SkeletonBlock(width: 136, height: 22),
+                            SkeletonBlock(height: 42, radius: 10),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        physics: const NeverScrollableScrollPhysics(),
+                        child: FoodItemShimmer(
+                          label: 'Loading Restaurant POS',
+                          columns: (viewport.maxWidth ~/ 190).clamp(2, 6),
+                          tileHeight: viewport.maxWidth < 600 ? 152 : 188,
+                          rows: viewport.maxHeight < 440 ? 1 : 2,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class MyApp extends StatelessWidget {
   final String initialRoute;
   final ThemeController themeController;
@@ -202,6 +310,8 @@ class MyApp extends StatelessWidget {
                 ? ThemeMode.dark
                 : ThemeMode.light,
             translations: AppTranslations(),
+            localizationsDelegates: GlobalMaterialLocalizations.delegates,
+            supportedLocales: const [Locale('en', 'US'), Locale('ar', 'AR')],
             locale: initialLocale,
             fallbackLocale: const Locale('en', 'US'),
             defaultTransition: Transition.fade,

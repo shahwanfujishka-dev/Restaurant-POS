@@ -6,6 +6,7 @@ import '../../../../data/models/order_model.dart';
 import '../../../../data/models/order_type.dart';
 import '../../../../data/utils/AppState.dart';
 import '../../../../theme/app_theme.dart';
+import '../../../../widgets/content_shimmer.dart';
 import '../../../../widgets/navigation_rail.dart';
 import '../../controller/dashboard_controller.dart';
 import '../../controller/order_controller.dart';
@@ -91,6 +92,43 @@ class _OrdersPageState extends State<OrdersPage> {
         child: LayoutBuilder(
           builder: (context, viewport) {
             final compact = viewport.maxWidth < 620;
+            final inline = !captain &&
+                viewport.maxWidth >= 720 &&
+                MediaQuery.textScalerOf(context).scale(14) <= 18;
+            final tabs = TabBar(
+                isScrollable: compact,
+                tabAlignment: compact
+                    ? TabAlignment.start
+                    : TabAlignment.fill,
+                labelColor: posNavigationAccent(context),
+                unselectedLabelColor: colors.subtext,
+                indicatorColor: posNavigationAccent(context),
+                dividerColor: Colors.transparent,
+                tabs: [
+                  for (final tab in _OrderTab.values)
+                    Tab(
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            tab.icon,
+                            size: 19,
+                            color: tab.accent(context),
+                          ),
+                          const SizedBox(width: 7),
+                          Flexible(
+                            child: Text(
+                              tab.label.tr,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              );
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -99,45 +137,23 @@ class _OrdersPageState extends State<OrdersPage> {
                     color: colors.card,
                     border: Border(bottom: BorderSide(color: colors.border)),
                   ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                  child: Flex(
+                    direction: inline ? Axis.horizontal : Axis.vertical,
+                    crossAxisAlignment: inline
+                        ? CrossAxisAlignment.center
+                        : CrossAxisAlignment.stretch,
                     children: [
                       if (!captain)
-                        TabBar(
-                          isScrollable: compact,
-                          tabAlignment: compact
-                              ? TabAlignment.start
-                              : TabAlignment.fill,
-                          labelColor: posNavigationAccent(context),
-                          unselectedLabelColor: colors.subtext,
-                          indicatorColor: posNavigationAccent(context),
-                          dividerColor: colors.border,
-                          tabs: [
-                            for (final tab in _OrderTab.values)
-                              Tab(
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(
-                                      tab.icon,
-                                      size: 19,
-                                      color: tab.accent(context),
-                                    ),
-                                    const SizedBox(width: 7),
-                                    Flexible(
-                                      child: Text(
-                                        tab.label.tr,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                          ],
+                        Flexible(
+                          flex: inline ? 3 : 0,
+                          fit: FlexFit.tight,
+                          child: tabs,
                         ),
-                      _searchBar(context),
+                      Flexible(
+                        flex: inline ? 2 : 0,
+                        fit: FlexFit.tight,
+                        child: _searchBar(context),
+                      ),
                     ],
                   ),
                 ),
@@ -166,7 +182,7 @@ class _OrdersPageState extends State<OrdersPage> {
       borderSide: BorderSide(color: colors.border),
     );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+      padding: const EdgeInsets.fromLTRB(14, 3, 8, 3),
       child: Row(
         children: [
           Expanded(
@@ -191,7 +207,8 @@ class _OrdersPageState extends State<OrdersPage> {
                 ),
                 filled: true,
                 fillColor: colors.textField,
-                contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 8),
                 border: border,
                 enabledBorder: border,
                 focusedBorder: border.copyWith(
@@ -225,7 +242,8 @@ class _OrdersPageState extends State<OrdersPage> {
   Widget _results(BuildContext context, _OrderTab tab) {
     return Obx(() {
       final orders = tab.orders(_controller);
-      final loading = _controller.isLoading.value;
+      final loading = _controller.isLoading.value ||
+          (tab == _OrderTab.paid && _controller.isLoadingPaidOrders.value);
       final date = tab == _OrderTab.paid
           ? _controller.selectedSoldDate.value
           : null;
@@ -251,22 +269,28 @@ class _OrdersPageState extends State<OrdersPage> {
             },
             child: LayoutBuilder(
               builder: (context, viewport) {
+                final width = viewport.maxWidth;
+                final standardColumns = (width / 300).floor().clamp(1, 5);
+                // The tablet workspace is measured after the navigation rail.
+                final tabletColumns = width >= 680 && standardColumns == 2
+                    ? 3
+                    : standardColumns;
                 final columns = MediaQuery.textScalerOf(context).scale(14) > 20
                     ? 1
-                    : (viewport.maxWidth / 300).floor().clamp(1, 5);
+                    : tabletColumns;
                 final rowCount = (shown.length + columns - 1) ~/ columns;
                 return ListView.builder(
                   key: PageStorageKey(tab),
                   physics: const AlwaysScrollableScrollPhysics(),
                   keyboardDismissBehavior:
                       ScrollViewKeyboardDismissBehavior.onDrag,
-                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 18),
+                  padding: const EdgeInsets.fromLTRB(14, 8, 14, 18),
                   itemCount: 1 + (shown.isEmpty ? 1 : rowCount),
                   itemBuilder: (context, index) {
                     final colors = AppColors.of(context);
                     if (index == 0) {
                       return Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
+                        padding: const EdgeInsets.only(bottom: 8),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
@@ -308,40 +332,44 @@ class _OrdersPageState extends State<OrdersPage> {
                         ),
                       );
                     }
+                    if (shown.isEmpty && loading) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        child: ContentRowsShimmer(label: 'please_wait'.tr),
+                      );
+                    }
                     if (shown.isEmpty) {
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 32),
                         child: Center(
-                          child: loading
-                              ? const CircularProgressIndicator()
-                              : Column(
-                                  children: [
-                                    Icon(
-                                      query.isEmpty
-                                          ? Icons.receipt_long_outlined
-                                          : Icons.search_off,
-                                      size: 36,
-                                      color: colors.subtext,
-                                    ),
-                                    const SizedBox(height: 10),
-                                    Text(
-                                      (query.isEmpty
-                                              ? 'no_orders'
-                                              : 'no_matching_orders')
-                                          .tr,
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                        color: colors.text,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                    if (query.isNotEmpty)
-                                      TextButton(
-                                        onPressed: _search.clear,
-                                        child: Text('clear_order_search'.tr),
-                                      ),
-                                  ],
+                          child: Column(
+                              children: [
+                                Icon(
+                                  query.isEmpty
+                                      ? Icons.receipt_long_outlined
+                                      : Icons.search_off,
+                                  size: 36,
+                                  color: colors.subtext,
                                 ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  (query.isEmpty
+                                          ? 'no_orders'
+                                          : 'no_matching_orders')
+                                      .tr,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: colors.text,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                if (query.isNotEmpty)
+                                  TextButton(
+                                    onPressed: _search.clear,
+                                    child: Text('clear_order_search'.tr),
+                                  ),
+                              ],
+                            ),
                         ),
                       );
                     }
@@ -427,18 +455,31 @@ class _OrderCard extends StatelessWidget {
     final colors = AppColors.of(context);
     return Obx(() {
       final status = order.status.value;
-      final accent = _OrderTab.forOrder(order).accent(context);
+      final isHeld = status == OrderStatus.draft;
+      final accent = isHeld
+          ? colors.subtext
+          : _OrderTab.forOrder(order).accent(context);
       final time = MaterialLocalizations.of(
         context,
       ).formatTimeOfDay(TimeOfDay.fromDateTime(order.createdAt));
       final canEdit = _canEdit(status);
       final canPay = _canPay(status);
-      final busy = canPay && controller.isLoading.value;
+      bool actionsLoading() =>
+          controller.isLoading.value ||
+          (status == OrderStatus.paid && controller.isLoadingPaidOrders.value) ||
+          controller.loadingOrderDetailsIds.contains(order.id) ||
+          controller.loadingOrderDetailsIds.contains(order.invNo);
+      final busy = actionsLoading();
       return Material(
-        color: colors.card,
+        color: isHeld
+            ? Color.alphaBlend(accent.withValues(alpha: .18), colors.card)
+            : colors.card,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: accent.withValues(alpha: .42)),
+          side: BorderSide(
+            color: accent.withValues(alpha: isHeld ? .85 : .42),
+            width: isHeld ? 2 : 1,
+          ),
         ),
         clipBehavior: Clip.antiAlias,
         child: Column(
@@ -516,20 +557,21 @@ class _OrderCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (!kDebugMode)
+                  if (!busy && !kDebugMode)
                     PrintIssueBadge(orderId: order.id, compact: true),
-                  if (canPay)
+                  if (!busy && canPay)
                     FilledButton(
                       style: _primaryStyle(context, accent),
-                      onPressed: busy
-                          ? null
-                          : () => controller.goToCashier(order),
+                      onPressed: () {
+                        if (!actionsLoading()) controller.goToCashier(order);
+                      },
                       child: Text('pay'.tr),
                     ),
-                  if (canEdit)
+                  if (!busy && canEdit)
                     PopupMenuButton<_OrderAction>(
                       tooltip: 'orders_actions'.tr,
                       onSelected: (action) {
+                        if (actionsLoading()) return;
                         switch (action) {
                           case _OrderAction.edit:
                             controller.editOrder(order);
@@ -613,6 +655,11 @@ class _OrderDetails extends StatelessWidget {
       final current = controller.resolveOrder(order);
       final state = controller.detailsState(order);
       final status = current.status.value;
+      bool actionsReady() =>
+          !controller.isLoading.value &&
+          (status != OrderStatus.paid || !controller.isLoadingPaidOrders.value) &&
+          controller.detailsState(order) == OrderDetailsState.loaded;
+      final showActions = actionsReady();
       final type = _OrderTab.forOrder(current);
       final accent = type.accent(context);
       final vatDisabled = dashboard.vatType.value == 1;
@@ -688,40 +735,43 @@ class _OrderDetails extends StatelessWidget {
                           _Age(controller: controller, order: current),
                         if (current.isUnsynced)
                           _Chip('pending_sync'.tr, color: _warning(context)),
-                        if (!kDebugMode) PrintIssueBadge(orderId: current.id),
+                        if (showActions && !kDebugMode)
+                          PrintIssueBadge(orderId: current.id),
                       ],
                     ),
-                    Wrap(
-                      spacing: 4,
-                      children: [
-                        if (state == OrderDetailsState.loaded)
+                    if (showActions)
+                      Wrap(
+                        spacing: 4,
+                        children: [
                           ..._printButtons(context, current),
-                        if (_canEdit(status)) ...[
-                          IconButton(
-                            tooltip: 'edit'.tr,
-                            icon: const Icon(Icons.edit_outlined),
-                            onPressed: () {
-                              Navigator.of(context).pop();
-                              controller.editOrder(current);
-                            },
-                          ),
-                          IconButton(
-                            tooltip: 'cancel_order'.tr,
-                            color: Theme.of(context).colorScheme.error,
-                            icon: const Icon(Icons.delete_outline),
-                            onPressed: () {
-                              Navigator.of(context).pop();
-                              controller.cancelOrder(current);
-                            },
-                          ),
+                          if (_canEdit(status)) ...[
+                            IconButton(
+                              tooltip: 'edit'.tr,
+                              icon: const Icon(Icons.edit_outlined),
+                              onPressed: () {
+                                if (!actionsReady()) return;
+                                Navigator.of(context).pop();
+                                controller.editOrder(current);
+                              },
+                            ),
+                            IconButton(
+                              tooltip: 'cancel_order'.tr,
+                              color: Theme.of(context).colorScheme.error,
+                              icon: const Icon(Icons.delete_outline),
+                              onPressed: () {
+                                if (!actionsReady()) return;
+                                Navigator.of(context).pop();
+                                controller.cancelOrder(current);
+                              },
+                            ),
+                          ],
                         ],
-                      ],
-                    ),
+                      ),
                     Divider(color: colors.border),
                     if (state == OrderDetailsState.loading)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 22),
-                        child: Center(child: CircularProgressIndicator()),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: ContentRowsShimmer(label: 'please_wait'.tr, rows: 2),
                       )
                     else if (state == OrderDetailsState.failed)
                       Column(
@@ -748,12 +798,13 @@ class _OrderDetails extends StatelessWidget {
                 ),
               ),
             ),
-            if (canPay && state == OrderDetailsState.loaded)
+            if (canPay && showActions)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
                 child: FilledButton(
                   style: _primaryStyle(context, accent),
                   onPressed: () {
+                    if (!actionsReady()) return;
                     Navigator.of(context).pop();
                     controller.goToCashier(current);
                   },
@@ -767,6 +818,7 @@ class _OrderDetails extends StatelessWidget {
   }
 
   List<Widget> _printButtons(BuildContext context, OrderModel current) {
+    if (current.items.isEmpty) return const [];
     if (kDebugMode) {
       final paid = current.status.value == OrderStatus.paid;
       return [
@@ -836,9 +888,18 @@ void _openPrintPreview(
   String title, {
   required bool kitchen,
 }) {
+  final controller = Get.find<OrdersController>();
+  final current = controller.resolveOrder(order);
+  if (controller.isLoading.value ||
+      (current.status.value == OrderStatus.paid &&
+          controller.isLoadingPaidOrders.value) ||
+      controller.detailsState(current) != OrderDetailsState.loaded ||
+      current.items.isEmpty) {
+    return;
+  }
   final colors = AppColors.of(context);
   final preview = Get.find<PrinterController>()
-      .buildOrderPrintPreview(order, kitchen: kitchen)
+      .buildOrderPrintPreview(current, kitchen: kitchen)
       .then((pages) => [
         for (final page in pages)
           (
@@ -892,7 +953,7 @@ void _openPrintPreview(
                           return Text('orders_preview_unavailable'.tr);
                         }
                         if (pages == null) {
-                          return const Center(child: CircularProgressIndicator());
+                          return ContentRowsShimmer(label: 'please_wait'.tr, rows: 2);
                         }
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1086,7 +1147,9 @@ class _Age extends StatelessWidget {
         message: 'orders_elapsed'.tr,
         child: _Chip(
           controller.getElapsedTime(order.createdAt),
-          color: _warning(context),
+          color: order.status.value == OrderStatus.draft
+              ? AppColors.of(context).subtext
+              : _warning(context),
           icon: Icons.timer_outlined,
         ),
       ),
@@ -1108,22 +1171,30 @@ class _Status extends StatelessWidget {
       OrderStatus.paid => _OrderTab.paid.accent(context),
       _ => posNavigationAccent(context),
     };
-    return _Chip(status.name.tr, color: color);
+    final isHeld = status == OrderStatus.draft;
+    return _Chip(
+      isHeld ? 'on_hold'.tr : status.name.tr,
+      color: color,
+      icon: isHeld ? Icons.pause_circle_outline : null,
+      filled: isHeld,
+    );
   }
 }
 
 class _Chip extends StatelessWidget {
-  const _Chip(this.label, {required this.color, this.icon});
+  const _Chip(this.label, {required this.color, this.icon, this.filled = false});
 
   final String label;
   final Color color;
   final IconData? icon;
+  final bool filled;
 
   @override
   Widget build(BuildContext context) {
+    final foreground = filled ? AppColors.of(context).card : color;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: color.withValues(alpha: .12),
+        color: filled ? color : color.withValues(alpha: .12),
         borderRadius: BorderRadius.circular(6),
       ),
       child: Padding(
@@ -1132,11 +1203,11 @@ class _Chip extends StatelessWidget {
           crossAxisAlignment: WrapCrossAlignment.center,
           spacing: 4,
           children: [
-            if (icon != null) Icon(icon, size: 13, color: color),
+            if (icon != null) Icon(icon, size: 13, color: foreground),
             Text(
               label,
               style: TextStyle(
-                color: color,
+                color: foreground,
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
               ),
@@ -1155,9 +1226,12 @@ bool _canPay(OrderStatus status) =>
 String _invoice(OrderModel order) =>
     order.displayInvNo.isEmpty ? order.id : order.displayInvNo;
 String _identifier(OrderModel order) {
-  if (order.tableName.trim().isNotEmpty &&
-      order.status.value != OrderStatus.paid) {
-    return order.tableName.trim();
+  if (order.status.value != OrderStatus.paid) {
+    final captain = order.captainName?.trim() ?? '';
+    if (order.sales_odr_order_type != OrderType.dineIn.id && captain.isNotEmpty) {
+      return captain;
+    }
+    if (order.tableName.trim().isNotEmpty) return order.tableName.trim();
   }
   return OrderType.values
       .firstWhere(

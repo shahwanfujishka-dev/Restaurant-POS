@@ -1,13 +1,14 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart';
 import 'package:get/get_state_manager/src/rx_flutter/rx_disposable.dart';
 import 'package:get_storage/get_storage.dart';
 
 import '../utils/AppState.dart';
+import 'api_debug_log.dart';
 import 'api_endpoints.dart';
 
 class ApiService extends GetxService {
   static const _sessionVersionKey = 'posSessionVersion';
+  static const _branchVerificationUrlKey = 'branchVerificationUrl';
   late Dio _dio;
   final storage = GetStorage();
 
@@ -46,8 +47,12 @@ class ApiService extends GetxService {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) {
-          options.baseUrl = baseUrl;
-          options.headers['mobileapptoken'] = AppState.token;
+          final currentUrl = baseUrl;
+          final verificationUrl =
+              options.extra[_branchVerificationUrlKey] as String?;
+          options.baseUrl = verificationUrl ?? currentUrl;
+          options.headers['mobileapptoken'] =
+              options.baseUrl == currentUrl ? AppState.token : '';
           if (AppState.isChangingUser) {
             return handler.reject(_sessionChanged(options));
           }
@@ -58,11 +63,6 @@ class ApiService extends GetxService {
             _addUserId(options);
           }
 
-          if (kDebugMode) {
-            print(
-              '🚀 [API] REQUEST: ${options.method} ${options.baseUrl}${options.path}',
-            );
-          }
           return handler.next(options);
         },
         onResponse: (response, handler) {
@@ -71,19 +71,11 @@ class ApiService extends GetxService {
           if (version != null && version != AppState.sessionVersion) {
             return handler.reject(_sessionChanged(options));
           }
-          if (kDebugMode) {
-            print(
-              '✅ [API] RESPONSE [${response.statusCode}] ${response.requestOptions.path}',
-            );
-          }
           return handler.next(response);
-        },
-        onError: (DioException e, handler) {
-          _logError(e);
-          return handler.next(e);
         },
       ),
     );
+    ApiDebugLog.attachTo(_dio);
   }
 
   DioException _sessionChanged(RequestOptions options) => DioException(
@@ -134,6 +126,22 @@ class ApiService extends GetxService {
     return _dio.post(path, data: data, options: options, cancelToken: cancelToken);
   }
 
+  Future<Response> verifyBranch(
+    String serverUrl, {
+    required Map<String, dynamic> data,
+  }) {
+    return post(
+      ApiEndpoints.branchToken,
+      data: data,
+      options: Options(
+        extra: {
+          _branchVerificationUrlKey:
+              serverUrl.endsWith('/') ? serverUrl : '$serverUrl/',
+        },
+      ),
+    );
+  }
+
   Future<Response> postForMasterSync(
     String path, {
     required Map<String, dynamic> data,
@@ -173,41 +181,6 @@ class ApiService extends GetxService {
       return await _dio.delete(path);
     } catch (e) {
       rethrow;
-    }
-  }
-
-  void _logError(DioException error) {
-    String errorDescription = "";
-    switch (error.type) {
-      case DioExceptionType.connectionTimeout:
-        errorDescription = "Connection timeout";
-        break;
-      case DioExceptionType.sendTimeout:
-        errorDescription = "Send timeout";
-        break;
-      case DioExceptionType.receiveTimeout:
-        errorDescription = "Receive timeout";
-        break;
-      case DioExceptionType.badResponse:
-        errorDescription = "Server Error: ${error.response?.statusCode}";
-        break;
-      case DioExceptionType.cancel:
-        return;
-      case DioExceptionType.connectionError:
-        errorDescription = "No Internet Connection";
-        break;
-      default:
-        errorDescription = "Network error occurred";
-    }
-
-    if (kDebugMode) {
-      print(
-        '❌ [API ERROR] ${error.requestOptions.method} ${error.requestOptions.path}',
-      );
-      print('❌ DESCRIPTION: $errorDescription');
-      if (error.response != null) {
-        print('❌ RESPONSE DATA: ${error.response?.data}');
-      }
     }
   }
 }

@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:restaurant_pos/app/modules/home/controller/cashier_controller.dart';
 import 'package:restaurant_pos/app/modules/home/views/cashier/widgets/cashier_widgets.dart';
 import 'package:restaurant_pos/app/theme/app_theme.dart';
+import 'package:restaurant_pos/app/theme/app_typography.dart';
 
 import '../../../../data/utils/AppState.dart';
 
@@ -25,7 +26,7 @@ class _CashierViewState extends State<CashierView> {
   }
 
   static const _lightColors = AppColors(
-    bg: Color(0xFFF1F5F3),
+    bg: Color(0xFFF0F3F0),
     card: Color(0xFFFFFEFE),
     border: Color(0xFFD9E5DE),
     text: Color(0xFF172E26),
@@ -33,7 +34,7 @@ class _CashierViewState extends State<CashierView> {
     textField: Color(0xFFF4F8F6),
     isDark: false,
   );
-  static const _header = Color(0xFF14241F);
+  static const _header = Color(0xFF132B23);
   static const _maxWidth = 1440.0;
 
   @override
@@ -72,11 +73,11 @@ class _CashierViewState extends State<CashierView> {
             foregroundColor: headerText,
             surfaceTintColor: Colors.transparent,
             systemOverlayStyle: SystemUiOverlayStyle.light,
-            toolbarHeight: mobile ? 64 : 84,
+            toolbarHeight: mobile ? 64 : 88,
             titleSpacing: 0,
             title: _bounded(
               Padding(
-                padding: EdgeInsets.symmetric(horizontal: mobile ? 12 : 24),
+                padding: EdgeInsets.symmetric(horizontal: mobile ? 12 : 32),
                 child: Row(
                   children: [
                     if (showingBill || Navigator.of(context).canPop()) ...[
@@ -108,7 +109,7 @@ class _CashierViewState extends State<CashierView> {
                             (showingBill ? 'checkout_bill_customer' : 'checkout').tr,
                             style: TextStyle(
                               color: headerText,
-                              fontSize: mobile ? 20 : 24,
+                              fontSize: 24,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
@@ -116,7 +117,7 @@ class _CashierViewState extends State<CashierView> {
                             'checkout_review_bill'.tr,
                             style: TextStyle(
                               color: isDark ? colors.subtext : const Color(0xFFBBCDC3),
-                              fontSize: 13,
+                              fontSize: AppTypography.smallText,
                             ),
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
@@ -124,6 +125,8 @@ class _CashierViewState extends State<CashierView> {
                         ],
                       ),
                     ),
+                    if (MediaQuery.sizeOf(context).width >= 960)
+                      CashierWidgets.checkoutProgress(headerText),
                   ],
                 ),
               ),
@@ -135,10 +138,7 @@ class _CashierViewState extends State<CashierView> {
             child: mobile ? _mobileBody(colors, showingBill) : LayoutBuilder(
               builder: (context, constraints) {
                 final wide = constraints.maxWidth >= 900;
-                final padding = wide ? 24.0 : 16.0;
-                final minHeight = wide && constraints.maxHeight > 48
-                    ? constraints.maxHeight - 48
-                    : 0.0;
+                final padding = wide ? 16.0 : 20.0;
                 return SingleChildScrollView(
                   controller: controller.scrollController,
                   padding: EdgeInsets.all(padding),
@@ -148,34 +148,18 @@ class _CashierViewState extends State<CashierView> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Expanded(
-                                flex: 4,
-                                child: Column(
-                                  children: [
-                                    _summary(colors, minHeight: minHeight * .53),
-                                    const SizedBox(height: 20),
-                                    _customer(
-                                      colors,
-                                      minHeight: minHeight > 43
-                                          ? minHeight * .47 - 20
-                                          : 0,
-                                    ),
-                                  ],
-                                ),
+                                flex: 7,
+                                child: _payment(colors),
                               ),
                               const SizedBox(width: 24),
-                              Expanded(
-                                flex: 9,
-                                child: _payment(colors, minHeight: minHeight),
-                              ),
+                              Expanded(flex: 3, child: _summary(colors)),
                             ],
                           )
                         : Column(
                             children: [
-                              _summary(colors),
-                              const SizedBox(height: 16),
                               _payment(colors),
                               const SizedBox(height: 16),
-                              _customer(colors),
+                              _summary(colors),
                             ],
                           ),
                   ),
@@ -339,23 +323,20 @@ class _CashierViewState extends State<CashierView> {
 
   Widget _bounded(Widget child) => Center(
     heightFactor: 1,
-    child: child,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: _maxWidth),
+      child: child,
+    ),
   );
 
-  Widget _summary(AppColors colors, {double minHeight = 0}) => CashierWidgets.panel(
+  Widget _summary(AppColors colors) => CashierWidgets.panel(
     title: 'bill_summary'.tr,
-    trailing: Text(
-      'checkout_unpaid'.tr,
-      style: TextStyle(
-        color: CashierWidgets.warning(colors),
-        fontSize: 12,
-      ),
-    ),
+    icon: Icons.receipt_long_outlined,
+    trailing: CashierWidgets.badge('checkout_unpaid'.tr, colors, warning: true),
     colors: colors,
-    minHeight: minHeight,
     children: [
       Divider(height: 1, color: colors.border),
-      const SizedBox(height: 16),
+      const SizedBox(height: 14),
       Obx(
         () => Column(
           children: [
@@ -364,7 +345,7 @@ class _CashierViewState extends State<CashierView> {
               controller.subtotal.toStringAsFixed(2),
               colors,
             ),
-            SizedBox(height: 8),
+            SizedBox(height: 5),
             if (AppState.cmpTaxType == 1) ...[
               CashierWidgets.summaryRow(
                 "tax",
@@ -384,32 +365,135 @@ class _CashierViewState extends State<CashierView> {
                 colors,
               ),
             ],
-            SizedBox(height: 8),
-            CashierWidgets.minimalDiscountInput(
-              controller.discountController,
-              controller.updateDiscountAmount,
-              colors,
-            ),
-            SizedBox(height: 8),
-            CashierWidgets.minimalRoundOffInput(
-              controller.roundOffController,
-              controller.updateRoundOffAmount,
-              controller.roundOffIsNegative,
-              controller.setRoundOffSign,
-              colors,
-            ),
+            const SizedBox(height: 16),
+            if (MediaQuery.sizeOf(context).width >= 600) ...[
+              _tabletAdjustment(
+                'discount',
+                controller.discountController,
+                controller.updateDiscountAmount,
+                colors,
+                Icon(Icons.remove, size: 18, color: colors.subtext),
+              ),
+              const SizedBox(height: 8),
+              _tabletAdjustment(
+                'round_off',
+                controller.roundOffController,
+                controller.updateRoundOffAmount,
+                colors,
+                IconButton.filledTonal(
+                  tooltip: (controller.roundOffIsNegative.value
+                          ? 'checkout_make_positive'
+                          : 'checkout_make_negative')
+                      .tr,
+                  onPressed: () => controller.setRoundOffSign(
+                    !controller.roundOffIsNegative.value,
+                  ),
+                  icon: Icon(
+                    controller.roundOffIsNegative.value ? Icons.remove : Icons.add,
+                    color: CashierWidgets.accent(colors),
+                    size: 18,
+                  ),
+                ),
+              ),
+            ] else ...[
+              CashierWidgets.minimalDiscountInput(
+                controller.discountController,
+                controller.updateDiscountAmount,
+                colors,
+              ),
+              SizedBox(height: 8),
+              CashierWidgets.minimalRoundOffInput(
+                controller.roundOffController,
+                controller.updateRoundOffAmount,
+                controller.roundOffIsNegative,
+                controller.setRoundOffSign,
+                colors,
+              ),
+            ],
             Padding(
               padding: EdgeInsets.symmetric(vertical: 8),
               child: Divider(height: 1, color: colors.border),
             ),
             CashierWidgets.grandTotalCard(controller.totalToPay, colors),
+            // const SizedBox(height: 12),
+            // CashierWidgets.paymentSummary(
+            //   controller.paymentMethod.value,
+            //   controller.totalToPay,
+            //   cash: controller.multiCashAmount.value,
+            //   bank: controller.multiBankAmount.value,
+            //   colors: colors,
+            // ),
           ],
         ),
       ),
     ],
   );
 
-  Widget _customer(AppColors colors, {double minHeight = 0}) => CashierWidgets.customerSection(
+  Widget _tabletAdjustment(
+    String label,
+    TextEditingController editingController,
+    ValueChanged<String> onChanged,
+    AppColors colors,
+    Widget sign,
+  ) {
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: BorderSide(color: colors.border),
+    );
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label.tr,
+            style: TextStyle(
+              color: colors.text,
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 200),
+              child: TextField(
+                controller: editingController,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                inputFormatters: [
+                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                ],
+                textAlign: TextAlign.end,
+                selectAllOnFocus: true,
+                onChanged: onChanged,
+                style: TextStyle(
+                  color: colors.text,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+                decoration: InputDecoration(
+                  hintText: '0.00',
+                  hintStyle: TextStyle(color: colors.subtext),
+                  prefixIcon: Center(widthFactor: 1, heightFactor: 1, child: sign),
+                  filled: true,
+                  fillColor: colors.textField,
+                  enabledBorder: border,
+                  border: border,
+                  focusedBorder: border.copyWith(
+                    borderSide: BorderSide(color: CashierWidgets.accent(colors), width: 2),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _customer(AppColors colors, {bool bare = false}) =>
+      CashierWidgets.customerSection(
     controller.paymentMethod,
     controller.isCustomerSelectEnabled,
     controller.selectedCustomer,
@@ -420,23 +504,97 @@ class _CashierViewState extends State<CashierView> {
     controller.customers,
     controller.onCustomerSelected,
     colors,
-    minHeight: minHeight,
+    bare: bare,
   );
 
-  Widget _payment(AppColors colors, {double minHeight = 0, bool compact = false}) =>
+  Future<void> _showCustomerInfo(BuildContext context, AppColors colors) {
+    FocusScope.of(context).unfocus();
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => Dialog(
+        backgroundColor: colors.card,
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _customer(colors, bare: true),
+              const SizedBox(height: 20),
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: FilledButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: Text(
+                    MaterialLocalizations.of(dialogContext).closeButtonLabel,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _payment(AppColors colors, {bool compact = false}) =>
       CashierWidgets.panel(
     title: 'checkout_payment_method'.tr,
     colors: colors,
     bare: compact,
-    minHeight: minHeight,
+    description: compact ? null : 'checkout_choose_method'.tr,
+    trailing: compact
+        ? null
+        : Builder(
+            builder: (context) => OutlinedButton.icon(
+              onPressed: () => _showCustomerInfo(context, colors),
+              icon: Icon(Icons.person_outline, size: 18),
+              label: Text('customer_info'.tr),
+              style: OutlinedButton.styleFrom(
+                side: BorderSide(color: colors.border),
+              ),
+            ),
+          ),
     children: [
-      CashierWidgets.paymentMethods(
-        controller.paymentMethods,
-        controller.paymentMethod,
-        colors,
-        controller.setPaymentMethod,
-        compact: compact,
-      ),
+      if (compact || MediaQuery.sizeOf(context).width >= 1100)
+        CashierWidgets.paymentMethods(
+          controller.paymentMethods,
+          controller.paymentMethod,
+          colors,
+          controller.setPaymentMethod,
+          compact: compact,
+        )
+      else
+        Obx(() {
+          final currentMethod = controller.paymentMethod.value;
+          final accent = CashierWidgets.accent(colors);
+          return Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (final method in controller.paymentMethods)
+                ChoiceChip(
+                  label: Text(method.tr),
+                  labelStyle: TextStyle(
+                    color: method == currentMethod ? accent : colors.text,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                  selected: method == currentMethod,
+                  showCheckmark: false,
+                  backgroundColor: colors.card,
+                  selectedColor: CashierWidgets.tint(colors),
+                  side: BorderSide(
+                    color: method == currentMethod ? accent : colors.border,
+                  ),
+                  onSelected: (selected) {
+                    if (selected) controller.setPaymentMethod(method);
+                  },
+                ),
+            ],
+          );
+        }),
       const SizedBox(height: 16),
       Obx(() {
         final method = controller.paymentMethod.value;
@@ -444,81 +602,94 @@ class _CashierViewState extends State<CashierView> {
         final showBank =
             method == 'Card' || method == 'Bank' || method == 'Multiple';
         final showDropdowns = showCash || showBank;
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (showDropdowns) ...[
-              if (showCash)
-                CashierWidgets.minimalDropdown(
-                  "cash_account",
-                  controller.cashAccounts,
-                  controller.selectedCashLedgerId.value,
-                  (val) {
-                    if (val != null) {
-                      controller.selectedCashLedgerId.value = val;
-                    }
-                  },
-                  colors,
-                ),
-              if (showCash && showBank) SizedBox(height: 8),
-              if (showBank)
-                CashierWidgets.minimalDropdown(
-                  method == 'Multiple' ? "bank_account" : "select_acc",
-                  controller.bankAccounts,
-                  controller.selectedBankLedgerId.value,
-                  (val) {
-                    if (val != null) {
-                      controller.selectedBankLedgerId.value = val;
-                    }
-                  },
-                  colors,
-                ),
-              SizedBox(height: 10),
-            ],
-
-            if (method == 'Multiple') ...[
-              CashierWidgets.inlineAmountField(
-                "cash_amount",
-                controller.multiCashController,
-                controller.updateMultiCashAmount,
-                colors,
-                highlightColor: CashierWidgets.accent(colors),
-                readOnly: false,
-              ),
-              SizedBox(height: 8),
-              CashierWidgets.inlineAmountField(
-                "bank_amount",
-                controller.multiBankController,
-                controller.updateMultiBankAmount,
-                colors,
-                highlightColor: colors.isDark ? Colors.lightBlue.shade200 : Colors.blue,
-                readOnly: false,
-              ),
-              SizedBox(height: 8),
-              CashierWidgets.multiTotalRow(
-                controller.multiCashAmount,
-                controller.multiBankAmount,
-                controller.totalToPay,
-                colors,
-              ),
-              SizedBox(height: 10),
-            ],
-
-            if (method == 'Cash') ...[
-              if (!compact) ...[
-                Divider(height: 1, color: colors.border),
-                const SizedBox(height: 16),
+        return AnimatedSize(
+          duration: CashierWidgets.motion(context),
+          alignment: Alignment.topCenter,
+          curve: Curves.easeOutCubic,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (showDropdowns) ...[
+                if (showCash)
+                  CashierWidgets.minimalDropdown(
+                    "cash_account",
+                    controller.cashAccounts,
+                    controller.selectedCashLedgerId.value,
+                    (val) {
+                      if (val != null) {
+                        controller.selectedCashLedgerId.value = val;
+                      }
+                    },
+                    colors,
+                  ),
+                if (showCash && showBank) SizedBox(height: 8),
+                if (showBank)
+                  CashierWidgets.minimalDropdown(
+                    method == 'Multiple' ? "bank_account" : "select_acc",
+                    controller.bankAccounts,
+                    controller.selectedBankLedgerId.value,
+                    (val) {
+                      if (val != null) {
+                        controller.selectedBankLedgerId.value = val;
+                      }
+                    },
+                    colors,
+                  ),
+                SizedBox(height: 10),
               ],
-              CashierWidgets.cashEntry(
-                controller.amountController,
-                controller.updateReceivedAmount,
-                controller.receivedAmount,
-                controller.totalToPay,
-                colors,
-                compact: compact,
-              ),
+
+              if (method == 'Multiple') ...[
+                CashierWidgets.inlineAmountField(
+                  "cash_amount",
+                  controller.multiCashController,
+                  controller.updateMultiCashAmount,
+                  colors,
+                  highlightColor: CashierWidgets.accent(colors),
+                  readOnly: false,
+                ),
+                SizedBox(height: 8),
+                CashierWidgets.inlineAmountField(
+                  "bank_amount",
+                  controller.multiBankController,
+                  controller.updateMultiBankAmount,
+                  colors,
+                  highlightColor: colors.isDark ? Colors.lightBlue.shade200 : Colors.blue,
+                  readOnly: false,
+                ),
+                SizedBox(height: 8),
+                CashierWidgets.multiTotalRow(
+                  controller.multiCashAmount,
+                  controller.multiBankAmount,
+                  controller.totalToPay,
+                  colors,
+                ),
+                SizedBox(height: 10),
+              ],
+
+              if (method == 'Cash')
+                if (compact)
+                  _cashEntry(colors, compact: true)
+                else
+                  ExpansionTile(
+                    key: const PageStorageKey('checkout_cash_received'),
+                    tilePadding: EdgeInsets.zero,
+                    shape: const Border(),
+                    collapsedShape: const Border(),
+                    expansionAnimationStyle: AnimationStyle(
+                      duration: CashierWidgets.motion(context),
+                      curve: Curves.easeOutCubic,
+                    ),
+                    title: Text('cash_received'.tr),
+                    children: [
+                      // Give scroll offset and expansion state distinct storage keys.
+                      KeyedSubtree(
+                        key: const PageStorageKey('checkout_cash_entry_scroll'),
+                        child: _cashEntry(colors),
+                      ),
+                    ],
+                  ),
             ],
-          ],
+          ),
         );
       }),
       if (!compact) Obx(() {
@@ -534,6 +705,16 @@ class _CashierViewState extends State<CashierView> {
       }),
     ],
   );
+
+  Widget _cashEntry(AppColors colors, {bool compact = false}) =>
+      CashierWidgets.cashEntry(
+        controller.amountController,
+        controller.updateReceivedAmount,
+        controller.receivedAmount,
+        controller.totalToPay,
+        colors,
+        compact: compact,
+      );
 
   Widget _splitDetails(AppColors colors) => Obx(
     () => Column(
@@ -589,23 +770,33 @@ class _CashierViewState extends State<CashierView> {
             builder: (context, constraints) => Obx(() {
               final busy = controller.isProcessing.value;
               final split = controller.isSplit.value;
-              final compact = constraints.maxWidth < 700;
+              final compact = constraints.maxWidth < 760;
+              final actionStyle = OutlinedButton.styleFrom(
+                side: BorderSide(color: colors.border),
+                minimumSize: const Size(0, 48),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              );
               final actions = Wrap(
                 spacing: 10,
                 runSpacing: 6,
                 children: [
-                  OutlinedButton(
+                  OutlinedButton.icon(
                     onPressed: busy ? null : controller.handleCompliment,
-                    child: Text('checkout_complimentary'.tr),
+                    style: actionStyle,
+                    icon: const Icon(Icons.card_giftcard_outlined, size: 18),
+                    label: Text('checkout_complimentary'.tr),
                   ),
-                  OutlinedButton(
+                  OutlinedButton.icon(
                     onPressed: busy
                         ? null
                         : () => controller.toggleSplit(!split),
-                    style: OutlinedButton.styleFrom(
-                      backgroundColor: split ? CashierWidgets.tint(colors) : null,
-                    ),
-                    child: Text('split_amount'.tr),
+                    style: split
+                        ? actionStyle.copyWith(
+                            backgroundColor: WidgetStatePropertyAll(CashierWidgets.tint(colors)),
+                          )
+                        : actionStyle,
+                    icon: const Icon(Icons.call_split, size: 18),
+                    label: Text('split_amount'.tr),
                   ),
                 ],
               );
@@ -637,7 +828,7 @@ class _CashierViewState extends State<CashierView> {
                   if (compact)
                     Expanded(flex: 3, child: _settleButton(context, busy))
                   else
-                    SizedBox(width: 320, child: _settleButton(context, busy)),
+                    SizedBox(width: 280, child: _settleButton(context, busy)),
                 ],
               );
               return compact

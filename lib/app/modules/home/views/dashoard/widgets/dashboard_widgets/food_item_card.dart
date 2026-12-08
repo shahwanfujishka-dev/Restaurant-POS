@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -18,10 +20,6 @@ class FoodItemCard extends StatelessWidget {
     final colors = AppColors.of(context);
     final accent = posNavigationAccent(context);
     final radius = BorderRadius.circular(12);
-    final duration = MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : const Duration(milliseconds: 150);
-
     final placeholder = ColoredBox(
       color: colors.textField,
       child: Center(
@@ -51,36 +49,40 @@ class FoodItemCard extends StatelessWidget {
                       imageUrl: item.image,
                       fit: BoxFit.cover,
                       memCacheWidth: 480,
-                      fadeInDuration: duration,
-                      fadeOutDuration: duration,
+                      fadeInDuration: Duration.zero,
+                      fadeOutDuration: Duration.zero,
                       placeholder: (_, _) => placeholder,
                       errorWidget: (_, _, _) => placeholder,
                     ),
                   if (item.isVeg == 1 || item.isVeg == 2)
-                    PositionedDirectional(
-                      top: 8,
-                      start: 8,
-                      child: Tooltip(
-                        message:
-                            (item.isVeg == 1
-                                    ? 'dashboard_veg'
-                                    : 'dashboard_non_veg')
-                                .tr,
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: colors.card,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
+                    Positioned(
+                      top: 17,
+                      left: -25,
+                      width: 104,
+                      height: 20,
+                      child: Transform.rotate(
+                        angle: -math.pi / 4,
+                        child: ColoredBox(
+                          color: item.isVeg == 1
+                              ? const Color(0xFF246238)
+                              : Theme.of(context).colorScheme.error,
                           child: Padding(
-                            padding: const EdgeInsets.all(5),
-                            child: Icon(
-                              item.isVeg == 1
-                                  ? Icons.eco_outlined
-                                  : Icons.restaurant_outlined,
-                              size: 15,
-                              color: item.isVeg == 1
-                                  ? accent
-                                  : Theme.of(context).colorScheme.error,
+                            padding: const EdgeInsets.symmetric(horizontal: 17),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                (item.isVeg == 1
+                                        ? 'dashboard_veg'
+                                        : 'dashboard_non_veg')
+                                    .tr,
+                                style: TextStyle(
+                                  color: item.isVeg == 1
+                                      ? Colors.white
+                                      : Theme.of(context).colorScheme.onError,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
                             ),
                           ),
                         ),

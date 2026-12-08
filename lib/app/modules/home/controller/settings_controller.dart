@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:developer';
 import 'dart:io';
 import 'dart:math' as math;
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
@@ -27,9 +28,7 @@ class HubIdentityMismatch implements Exception {
 class SettingsController extends GetxController {
   final SyncService _syncService = Get.find<SyncService>();
   List<OrderSyncIssue> get syncIssues => _syncService.orderSyncIssues.values.toList();
-
-  Future<void> viewSyncIssue(OrderSyncIssue issue) =>
-      Get.find<OrdersController>().openSyncIssue(issue);
+  Future<void> viewSyncIssue(OrderSyncIssue issue) => Get.find<OrdersController>().openSyncIssue(issue);
   final isBackgroundSync = AppState.isBackgroundSyncEnabled.obs;
   RxBool get isMasterSyncing => _syncService.isMasterSyncing;
   RxDouble get masterSyncProgress => _syncService.masterSyncProgress;
@@ -131,7 +130,7 @@ class SettingsController extends GetxController {
     final ip = hostIp.value;
     if (isTestingHubConnection.value) return false;
     final port = hostPort.value;
-    if (ip == null || ip.isEmpty || !DeviceConfig.hasAuthToken) {
+    if (ip == null || !isValidHostIp(ip) || !DeviceConfig.hasAuthToken) {
       isHubConnected.value = false;
       return false;
     }
@@ -194,51 +193,206 @@ class SettingsController extends GetxController {
   }
 
   Future<void> changeOperationMode(bool local) async {
-    if (isChangingRole.value || isTestingHubConnection.value) return;
     final newMode = local ? OperationMode.local : OperationMode.online;
-    if (!local && isLocalMode && isHost && connectedDevices.isNotEmpty) {
-      final confirm = await Get.dialog<bool>(
-        AlertDialog(
-          title: const Text("Switch to Online Mode?"),
-          content: Text(
-            "${connectedDevices.length} device(s) are currently connected to this host. "
-            "Switching to Online Mode will stop the local server and disconnect them immediately.",
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Get.back(result: false),
-              child: const Text("Cancel"),
-            ),
-            TextButton(
-              onPressed: () => Get.back(result: true),
-              child: const Text(
-                "Switch Anyway",
-                style: TextStyle(color: Colors.red),
-              ),
-            ),
-          ],
-        ),
-      );
-      if (confirm != true) return;
+    if (isChangingRole.value ||
+        isTestingHubConnection.value ||
+        newMode == operationMode.value) {
+      return;
     }
 
-    operationMode.value = newMode;
-    await DeviceConfig.setOperationMode(newMode);
-
-    if (newMode == OperationMode.local) {
-      if (isHost) {
-        await startLocalServer();
-      } else {
-        toggleBackgroundSync(false);
-        await verifyConnection();
+    isChangingRole.value = true;
+    try {
+      if (!local && isHost && connectedDevices.isNotEmpty) {
+        final confirm = await Get.dialog<bool>(
+          AlertDialog(
+            title: Text('settings_switch_online_title'.tr),
+            content: Text(
+              'settings_online_disconnect'.trParams({'count': '${connectedDevices.length}'}),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Get.back(result: false),
+                child: Text('cancel'.tr),
+              ),
+              TextButton(
+                onPressed: () => Get.back(result: true),
+                child: Text('settings_switch_anyway'.tr),
+              ),
+            ],
+          ),
+        );
+        if (confirm != true) return;
       }
-    } else {
-      if (LocalHubServer.instance.isRunning) {
+
+      var localMessage = 'local_mode_enabled'.tr;
+      if (local && isHost && Get.isRegistered<OrdersController>()) {
+        final result = await _offerActiveOrderDownload();
+        if (result == null) return;
+        localMessage = '$localMessage $result';
+      }
+
+      await DeviceConfig.setOperationMode(newMode);
+      operationMode.value = newMode;
+
+      if (local) {
+        if (isHost) {
+          await startLocalServer();
+        } else {
+          toggleBackgroundSync(false);
+          await verifyConnection();
+        }
+      } else if (LocalHubServer.instance.isRunning) {
         await LocalHubServer.instance.stop();
         isHubServerRunning.value = false;
       }
+      await _refreshControllers();
+      if (local) {
+        if (isHost && !isHubServerRunning.value) {
+          localMessage = '$localMessage\n${'local_mode_hub_unavailable'.tr}';
+        }
+        showSafeSnackbar('local_hub_mode'.tr, localMessage);
+      }
+    } catch (error) {
+      debugPrint('Could not complete the mode switch: $error');
+      showSafeSnackbar('error'.tr, 'operation_mode_switch_failed'.tr);
+    } finally {
+      isChangingRole.value = false;
     }
-    _refreshControllers();
+  }
+
+  Future<String?> _offerActiveOrderDownload() async {
+    final download = await Get.dialog<bool>(
+      AlertDialog(
+        icon: const Icon(Icons.cloud_download_outlined),
+        title: Text('local_mode_download_prompt_title'.tr),
+        content: Text('local_mode_download_prompt'.tr),
+        scrollable: true,
+        actions: [
+          TextButton(
+            onPressed: () => Get.back(),
+            child: Text('cancel'.tr),
+          ),
+          TextButton(
+            onPressed: () => Get.back(result: false),
+            child: Text('local_mode_skip_download'.tr),
+          ),
+          FilledButton(
+            onPressed: () => Get.back(result: true),
+            child: Text('local_mode_download_and_switch'.tr),
+          ),
+        ],
+      ),
+    );
+    if (download == null) return null;
+    if (!download) return 'local_mode_download_skipped'.tr;
+    return _downloadActiveOrders(
+      Get.find<OrdersController>(),
+      switchingToLocal: true,
+    );
+  }
+
+  Future<void> retryLocalOrderDownload() async {
+    if (!isLocalMode ||
+        !isHost ||
+        isChangingRole.value ||
+        isTestingHubConnection.value ||
+        !Get.isRegistered<OrdersController>()) {
+      return;
+    }
+
+    isChangingRole.value = true;
+    try {
+      final orders = Get.find<OrdersController>();
+      final message = await _downloadActiveOrders(orders);
+      await orders.fetchOrders();
+      showSafeSnackbar('local_hub_mode'.tr, message);
+    } finally {
+      isChangingRole.value = false;
+    }
+  }
+
+  Future<String> _downloadActiveOrders(
+    OrdersController orders, {
+    bool switchingToLocal = false,
+  }) async {
+    final cancellation = CancelToken();
+    final progress = Rxn<({int checked, int total})>();
+    final stopping = false.obs;
+    final navigator = Get.key.currentState!;
+    final route = DialogRoute<void>(
+      context: navigator.context,
+      barrierDismissible: false,
+      builder: (context) => PopScope(
+        canPop: false,
+        child: Obx(() {
+          final current = progress.value;
+          final isStopping = stopping.value;
+          return AlertDialog(
+            title: Text('local_mode_downloading_orders'.tr),
+            scrollable: true,
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                LinearProgressIndicator(
+                  value: current == null
+                      ? null
+                      : current.total == 0
+                      ? 1
+                      : current.checked / current.total,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  isStopping
+                      ? 'local_mode_stopping_download'.tr
+                      : current == null
+                      ? 'local_mode_fetching_order_list'.tr
+                      : 'local_mode_order_download_progress'.trParams({
+                          'checked': '${current.checked}',
+                          'total': '${current.total}',
+                        }),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: isStopping
+                    ? null
+                    : () {
+                        stopping.value = true;
+                        cancellation.cancel();
+                      },
+                child: Text(
+                  (switchingToLocal
+                          ? 'local_mode_stop_download'
+                          : 'local_mode_stop_retry')
+                      .tr,
+                ),
+              ),
+            ],
+          );
+        }),
+      ),
+    );
+    final dialog = navigator.push(route);
+    try {
+      final missing = await orders.cacheActiveOrdersForHost(
+        cancelToken: cancellation,
+        onProgress: (checked, total) {
+          progress.value = (checked: checked, total: total);
+        },
+      );
+      if (cancellation.isCancelled) return 'local_mode_download_stopped'.tr;
+      if (missing == 0) return 'local_mode_download_complete'.tr;
+      return 'local_mode_download_incomplete'.trParams({'count': '$missing'});
+    } catch (error) {
+      if (cancellation.isCancelled) return 'local_mode_download_stopped'.tr;
+      debugPrint('Could not download active orders for Local mode: $error');
+      return 'local_mode_download_failed'.tr;
+    } finally {
+      if (route.isActive) navigator.removeRoute(route);
+      await dialog;
+    }
   }
 
   Future<Map<String, String>?> _scanSubnetForHost({
@@ -310,22 +464,30 @@ class SettingsController extends GetxController {
       }
       if (conflictIp != null) {
         Get.snackbar(
-          'Host Already Running',
-          'Another device is already acting as the Main Cashier at $conflictIp on this network. Only one host is allowed.',
+          'settings_host_already_running'.tr,
+          'settings_host_conflict'.trParams({'ip': conflictIp}),
         );
         return;
       }
+      String? downloadMessage;
+      if (isLocalMode && Get.isRegistered<OrdersController>()) {
+        downloadMessage = await _offerActiveOrderDownload();
+        if (downloadMessage == null) return;
+      }
+
       await DeviceConfig.setRole(DeviceRole.server);
       deviceRoleRx.value = DeviceRole.server;
       if (isLocalMode) {
         await startLocalServer();
         _startConnectedDevicesPolling();
       }
-      _refreshControllers();
-      Get.snackbar(
-        'Host Mode Enabled',
-        'This device is now the Main Cashier.',
-        snackPosition: SnackPosition.BOTTOM,
+      await _refreshControllers();
+      final hostMessage = isLocalMode && !isHubServerRunning.value
+          ? 'local_mode_hub_unavailable'.tr
+          : 'settings_host_enabled_desc'.tr;
+      showSafeSnackbar(
+        'settings_host_enabled'.tr,
+        downloadMessage == null ? hostMessage : '$hostMessage\n$downloadMessage',
       );
     } finally {
       isChangingRole.value = false;
@@ -337,20 +499,20 @@ class SettingsController extends GetxController {
     if (isHost && connectedDevices.isNotEmpty) {
       final confirm = await Get.dialog<bool>(
         AlertDialog(
-          title: const Text("Switch to Client?"),
+          title: Text('settings_switch_client_title'.tr),
           content: Text(
-            "${connectedDevices.length} device(s) are currently connected to this host. Switching roles will disconnect them immediately.",
+            'settings_client_disconnect'.trParams({'count': '${connectedDevices.length}'}),
           ),
           actions: [
             TextButton(
               onPressed: () => Get.back(result: false),
-              child: const Text("Cancel"),
+              child: Text('cancel'.tr),
             ),
             TextButton(
               onPressed: () => Get.back(result: true),
-              child: const Text(
-                "Switch Anyway",
-                style: TextStyle(color: Colors.red),
+              child: Text(
+                'settings_switch_anyway'.tr,
+                style: const TextStyle(color: Colors.red),
               ),
             ),
           ],
@@ -371,8 +533,8 @@ class SettingsController extends GetxController {
       if (isLocalMode) toggleBackgroundSync(false);
       _refreshControllers();
       Get.snackbar(
-        'Client Mode Enabled',
-        'Enter the Main Cashier IP below to connect.',
+        'settings_client_enabled'.tr,
+        'settings_client_enabled_desc'.tr,
         snackPosition: SnackPosition.BOTTOM,
       );
     } finally {
@@ -396,8 +558,8 @@ class SettingsController extends GetxController {
               respondingDeviceId.isNotEmpty &&
               respondingDeviceId != myDeviceId) {
             Get.snackbar(
-              'Host Already Running',
-              'Another device is already acting as the Main Cashier on this network ($probeIp). Only one host is allowed.',
+              'settings_host_already_running'.tr,
+              'settings_host_conflict'.trParams({'ip': probeIp}),
             );
             return;
           }
@@ -416,9 +578,16 @@ class SettingsController extends GetxController {
     }
   }
 
+  static bool isValidHostIp(String value) =>
+      InternetAddress.tryParse(value.trim())?.type == InternetAddressType.IPv4;
+
   Future<void> setHostIp(String ip) async {
     final address = ip.trim();
-    if (isTestingHubConnection.value || address == hostIp.value) return;
+    if (isTestingHubConnection.value ||
+        address == hostIp.value ||
+        (address.isNotEmpty && !isValidHostIp(address))) {
+      return;
+    }
     isHubConnected.value = false;
     await DeviceConfig.clearAuthToken();
     await DeviceConfig.setHostDeviceId(null);
@@ -446,24 +615,32 @@ class SettingsController extends GetxController {
     final ip = hostIp.value?.trim();
     if (ip == null || ip.isEmpty) {
       Get.snackbar(
-        'Host IP Required',
-        'Please enter the IP of the Main Cashier.',
+        'settings_host_ip_required'.tr,
+        'settings_enter_host_ip'.tr,
         snackPosition: SnackPosition.BOTTOM,
+      );
+      return;
+    }
+    if (!isValidHostIp(ip)) {
+      isHubConnected.value = false;
+      showSafeSnackbar(
+        'settings_connection_failed'.tr,
+        'settings_invalid_host_ip'.tr,
       );
       return;
     }
     try {
       await _connectHub(ip);
       Get.snackbar(
-        'Success',
-        'Connected to Main Cashier',
+        'success'.tr,
+        'settings_hub_connected'.tr,
         snackPosition: SnackPosition.BOTTOM,
       );
     } catch (_) {
       isHubConnected.value = false;
       Get.snackbar(
-        'Connection Failed',
-        'Could not reach Main Cashier.',
+        'settings_connection_failed'.tr,
+        'settings_hub_unreachable'.tr,
         snackPosition: SnackPosition.BOTTOM,
       );
     }
@@ -472,7 +649,7 @@ class SettingsController extends GetxController {
   Future<void> reconnectToHub(String ip) => _connectHub(ip);
 
   Future<void> _connectHub(String ip) async {
-    if (!isLocalMode || !isClient || isTestingHubConnection.value) {
+    if (!isValidHostIp(ip) || !isLocalMode || !isClient || isTestingHubConnection.value) {
       throw StateError('Main Cashier connection unavailable');
     }
 
@@ -519,13 +696,15 @@ class SettingsController extends GetxController {
     }
   }
 
-  void _refreshControllers() {
-    if (Get.isRegistered<DashboardController>())
-      Get.find<DashboardController>().refreshDashboardData();
-    if (Get.isRegistered<TablesController>())
-      Get.find<TablesController>().fetchTables();
-    if (Get.isRegistered<OrdersController>())
-      Get.find<OrdersController>().fetchOrders();
+  Future<void> _refreshControllers() async {
+    await Future.wait([
+      if (Get.isRegistered<DashboardController>())
+        Get.find<DashboardController>().refreshDashboardData(),
+      if (Get.isRegistered<TablesController>())
+        Get.find<TablesController>().fetchTables(),
+      if (Get.isRegistered<OrdersController>())
+        Get.find<OrdersController>().fetchOrders(),
+    ]);
   }
 
   Future<String> _getOrCreateDeviceId() async {
@@ -552,16 +731,17 @@ class SettingsController extends GetxController {
     if (isLocalMode && isClient) return;
     try {
       await _syncService.syncMasterData();
-      _refreshControllers();
+      await _refreshControllers();
       Get.snackbar(
-        'Success',
-        'Data synced successfully',
+        'success'.tr,
+        'settings_data_synced'.tr,
         snackPosition: SnackPosition.BOTTOM,
       );
     } catch (e) {
+      debugPrint('Failed to sync data: $e');
       Get.snackbar(
-        'Error',
-        'Failed to sync data: $e',
+        'error'.tr,
+        'settings_data_sync_failed'.tr,
         snackPosition: SnackPosition.BOTTOM,
       );
     }
@@ -577,22 +757,26 @@ class SettingsController extends GetxController {
       if (isClosed) return;
       await Get.dialog<void>(
         AlertDialog(
-          title: const Text('Order backup check'),
+          title: Text('settings_backup_check_title'.tr),
           content: SingleChildScrollView(
             child: Text(
               report == null
-                  ? 'No order backup file is available yet.'
-                  : '${report.fileName}\n\n'
-                    'Orders marked synced: ${report.acknowledgedOrders}\n'
-                    'Orders to verify on server: ${report.ordersToVerify}\n'
-                    'Payments marked synced: ${report.acknowledgedPayments}\n'
-                    'Payments to verify on server: ${report.paymentsToVerify}\n'
-                    'Orders marked pending on local hub: ${report.ordersPendingHub}\n\n'
-                    'These flags were recorded when the file was created.',
+                  ? 'settings_backup_unavailable'.tr
+                  : [
+                    report.fileName,
+                    '',
+                    'settings_backup_orders_synced'.trParams({'count': '${report.acknowledgedOrders}'}),
+                    'settings_backup_orders_verify'.trParams({'count': '${report.ordersToVerify}'}),
+                    'settings_backup_payments_synced'.trParams({'count': '${report.acknowledgedPayments}'}),
+                    'settings_backup_payments_verify'.trParams({'count': '${report.paymentsToVerify}'}),
+                    'settings_backup_orders_hub_pending'.trParams({'count': '${report.ordersPendingHub}'}),
+                    '',
+                    'settings_backup_flag_note'.tr,
+                  ].join('\n'),
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Get.back(), child: const Text('Close')),
+            TextButton(onPressed: () => Get.back(), child: Text('close'.tr)),
           ],
         ),
       );
@@ -600,8 +784,8 @@ class SettingsController extends GetxController {
       log('Order backup check failed', error: error, stackTrace: stackTrace);
       if (!isClosed) {
         showSafeSnackbar(
-          'Order backup check failed',
-          'Check that the archive and its original encryption key are available.',
+          'settings_backup_check_failed'.tr,
+          'settings_backup_check_failed_desc'.tr,
         );
       }
     } finally {
@@ -627,7 +811,7 @@ class SettingsController extends GetxController {
             'Payments: ${restored.payments}',
           ),
           actions: [
-            TextButton(onPressed: () => Get.back(), child: const Text('Close')),
+            TextButton(onPressed: () => Get.back(), child: Text('close'.tr)),
           ],
         ),
       );
@@ -658,7 +842,7 @@ class SettingsController extends GetxController {
             'After relaunch, open this test again to check recovery.',
           ),
           actions: [
-            TextButton(onPressed: () => Get.back(), child: const Text('Cancel')),
+            TextButton(onPressed: () => Get.back(), child: Text('cancel'.tr)),
             TextButton(
               onPressed: () => Get.back(result: true),
               child: const Text('Run or check test'),
@@ -679,7 +863,7 @@ class SettingsController extends GetxController {
             'Payments: ${recovered.payments}',
           ),
           actions: [
-            TextButton(onPressed: () => Get.back(), child: const Text('Close')),
+            TextButton(onPressed: () => Get.back(), child: Text('close'.tr)),
           ],
         ),
       );
@@ -702,8 +886,8 @@ class SettingsController extends GetxController {
     if (isSyncingOrders.value) return;
     if (_syncService.isSyncing.value) {
       showSafeSnackbar(
-        "Sync In Progress",
-        "Orders are already syncing. Please wait.",
+        'sync_in_progress'.tr,
+        'settings_orders_syncing_wait'.tr,
       );
       return;
     }
@@ -726,31 +910,32 @@ class SettingsController extends GetxController {
       _refreshControllers();
       if (pendingCount.value == 0) {
         showSafeSnackbar(
-          "Sync Complete",
-          "All data has been synced to the live server.",
+          'sync_complete'.tr,
+          'settings_sales_synced'.tr,
         );
       } else if (syncIssues.isNotEmpty) {
         final issue = syncIssues.first;
         final table = issue.table.isEmpty ? '' : ' · ${issue.table}';
         showSafeSnackbar(
-          'Order #${issue.reference}$table',
+          '${'settings_order_reference'.trParams({'ref': issue.reference})}$table',
           syncIssues.length == 1
-              ? issue.reason
-              : '${issue.reason} See Sync issues for all ${syncIssues.length} orders.',
+              ? issue.localizedReason
+              : '${issue.localizedReason} ${'settings_review_all_sync_issues'.trParams({'count': '${syncIssues.length}'})}',
           duration: const Duration(seconds: 5),
           mainButton: TextButton(
             onPressed: () {
               Get.closeAllSnackbars();
               unawaited(viewSyncIssue(issue));
             },
-            child: const Text('Open order'),
+            child: Text('settings_review_order'.tr),
           ),
         );
       } else {
-        showSafeSnackbar('Sync Partial', 'Some orders or payments are still pending.');
+        showSafeSnackbar('settings_sync_partial'.tr, 'settings_sales_pending'.tr);
       }
     } catch (e) {
-      showSafeSnackbar("Sync Error", "An error occurred: $e");
+      debugPrint('Order sync failed: $e');
+      showSafeSnackbar('error'.tr, 'settings_order_sync_failed'.tr);
     } finally {
       isSyncingOrders.value = false;
       await refreshPendingCount();

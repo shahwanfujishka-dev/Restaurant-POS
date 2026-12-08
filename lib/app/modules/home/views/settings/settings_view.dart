@@ -1,9 +1,11 @@
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart' hide ScreenType;
+import 'package:package_info_plus/package_info_plus.dart';
 import '../../../../../helper/screen_type.dart';
+import '../../../../data/services/database_helper.dart';
+import '../../../../data/services/sync_service.dart';
 import '../../../../data/utils/AppState.dart';
 import '../../../../theme/app_theme.dart';
 import '../../../../theme/app_typography.dart';
@@ -12,176 +14,266 @@ import '../../controller/settings_controller.dart';
 class SettingsView extends GetView<SettingsController> {
   const SettingsView({super.key});
 
+  static final _packageInfo = PackageInfo.fromPlatform();
+
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     final isCaptain = AppState.isCaptain;
+    final isMobile = ScreenType.isMobile();
     return Scaffold(
       backgroundColor: colors.bg,
-      appBar: ScreenType.isMobile()
+      appBar: isMobile
           ? AppBar(
               title: Text('settings'.tr),
-              backgroundColor: colors.isDark ? Colors.black : Colors.white,
+              backgroundColor: colors.bg,
+              foregroundColor: colors.text,
             )
           : null,
-      body: Padding(
-        padding: const EdgeInsets.all(8.0),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-          children: [
-            Text(
-              'operation_mode'.tr,
-              style: AppTypography.cardTitle.copyWith(
-                fontWeight: FontWeight.bold,
-                color: colors.text,
-              ),
-            ),
-            SizedBox(height: 12.h),
-            _buildOperationModeCard(context),
-            Obx(() {
-              if (!controller.isLocalMode) {
-                return const SizedBox.shrink();
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(height: 24.h),
-                  Text(
-                    (isCaptain ? 'main_cashier_connection' : 'local_hub').tr,
-                    style: AppTypography.cardTitle.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: colors.text,
-                    ),
-                  ),
-                  SizedBox(height: 12.h),
-                  _buildLocalHubCard(context),
-                ],
-              );
-            }),
-            Obx(() {
-              if (!controller.isLocalMode) {
-                return const SizedBox.shrink();
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SizedBox(height: 24.h),
-                  Text(
-                    'order_visibility'.tr,
-                    style: AppTypography.cardTitle.copyWith(
-                      fontWeight: FontWeight.bold,
-                      color: colors.text,
-                    ),
-                  ),
-                  SizedBox(height: 12.h),
-                  _buildOrderVisibilityCard(context),
-                ],
-              );
-            }),
-            if (!isCaptain)
+      body: SafeArea(
+        top: !isMobile,
+        child: Align(
+          alignment: Alignment.topCenter,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+            children: [
+              _section(context, 'operation_mode'.tr, _buildOperationModeCard(context)),
               Obx(() {
                 if (!controller.isLocalMode) return const SizedBox.shrink();
                 return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SizedBox(height: 24.h),
-                    Text(
-                      'token_reset'.tr,
-                      style: AppTypography.cardTitle.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: colors.text,
-                      ),
+                    _section(
+                      context,
+                      (isCaptain ? 'main_cashier_connection' : 'local_hub').tr,
+                      _buildLocalHubCard(context),
                     ),
-                    SizedBox(height: 12.h),
-                    _buildOpeningTimeCard(context),
+                    _section(context, 'order_visibility'.tr, _buildOrderVisibilityCard(context)),
+                    if (!isCaptain)
+                      _section(context, 'token_reset'.tr, _buildOpeningTimeCard(context)),
                   ],
                 );
               }),
-            if (!isCaptain)
-              Obx(() {
-                if (controller.isLocalMode && controller.isClient ||
-                    controller.isOnlineMode) {
-                  return const SizedBox.shrink();
-                }
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(height: 24.h),
-                    Text(
-                      'sync_preferences'.tr,
-                      style: AppTypography.cardTitle.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: colors.text,
-                      ),
-                    ),
-                    SizedBox(height: 12.h),
+              if (!isCaptain)
+                Obx(() {
+                  if (controller.isLocalMode && controller.isClient ||
+                      controller.isOnlineMode) {
+                    return const SizedBox.shrink();
+                  }
+                  return _section(
+                    context,
+                    'sync_preferences'.tr,
                     _buildSyncPreferencesCard(context),
+                  );
+                }),
+              if (!isCaptain)
+                _section(context, 'settings_backup_recovery'.tr, _buildBackupCard(context)),
+              _section(
+                context,
+                'about_app'.tr,
+                _settingsCard(
+                  context,
+                  [
+                    FutureBuilder<PackageInfo>(
+                      future: _packageInfo,
+                      builder: (context, snapshot) {
+                        final info = snapshot.data;
+                        final version = info == null
+                            ? '—'
+                            : info.buildNumber.isEmpty
+                            ? info.version
+                            : '${info.version}';
+                        return _buildInfoTile(
+                          context,
+                          Icons.info_outline,
+                          'version'.tr,
+                          version,
+                        );
+                      },
+                    ),
+                    Divider(height: 1, color: colors.border),
+                    _buildInfoTile(
+                      context,
+                      Icons.storefront_outlined,
+                      'branch'.tr,
+                      AppState.branchDisName.toUpperCase(),
+                    ),
                   ],
-                );
-              }),
-            SizedBox(height: 24.h),
-            Text(
-              'about_app'.tr,
-              style: AppTypography.cardTitle.copyWith(
-                fontWeight: FontWeight.bold,
-                color: colors.text,
+                ),
               ),
-            ),
-            SizedBox(height: 12.h),
-            _buildInfoTile(context, Icons.info_outline, 'version'.tr, "1.0.1"),
-            _buildInfoTile(
-              context,
-              Icons.business_outlined,
-              'branch'.tr,
-              AppState.branchDisName.toUpperCase(),
-            ),
-            if (!isCaptain)
-              Obx(() => ListTile(
-                leading: const Icon(Icons.fact_check_outlined),
-                title: const Text('Check latest order backup'),
-                onTap: controller.isCheckingOrderBackup.value
-                    ? null
-                    : controller.checkOrderBackup,
-              )),
-            if (!isCaptain)
-              ListTile(
-                leading: const Icon(Icons.restore),
-                title: const Text('Restore from backup'),
-                onTap: () => _requestDatabaseRecovery(context),
-              ),
-            SizedBox(height: 24.h),
-            Text(
-              'account'.tr,
-              style: AppTypography.cardTitle.copyWith(
-                fontWeight: FontWeight.bold,
-                color: colors.text,
-              ),
-            ),
-            SizedBox(height: 12.h),
-            _buildAccountCard(context),
-          ],
+              _section(context, 'account'.tr, _buildAccountCard(context)),
+            ],
+          ),
         ),
       ),
     );
   }
 
+  Widget _section(BuildContext context, String title, Widget content) {
+    final colors = AppColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            title,
+            style: AppTypography.cardTitle.copyWith(
+              color: colors.text,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 10),
+          content,
+        ],
+      ),
+    );
+  }
+
+  Widget _settingsCard(BuildContext context, List<Widget> children) {
+    final colors = AppColors.of(context);
+    return Material(
+      color: colors.card,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: colors.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(children: children),
+    );
+  }
+
+  Widget _buildBackupCard(BuildContext context) {
+    final colors = AppColors.of(context);
+    return _settingsCard(context, [
+      Obx(() {
+        final checking = controller.isCheckingOrderBackup.value;
+        return ListTile(
+          leading: checking
+              ? const SizedBox.square(
+                  dimension: 24,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Icon(Icons.verified_outlined, color: colors.subtext),
+          title: Text('settings_check_backup'.tr),
+          subtitle: Text(checking ? 'settings_checking_backup'.tr : 'settings_view_archive'.tr),
+          trailing: checking ? null : const Icon(Icons.chevron_right),
+          onTap: checking ? null : controller.checkOrderBackup,
+        );
+      }),
+      if (DatabaseHelper.supportsRecovery) ...[
+        Divider(height: 1, color: colors.border),
+        ListTile(
+          leading: Icon(Icons.settings_backup_restore, color: colors.subtext),
+          title: Text('settings_restore_backup'.tr),
+          subtitle: Text('settings_restore_backup_desc'.tr),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _requestDatabaseRecovery(context),
+        ),
+        Divider(height: 1, color: colors.border),
+        ListTile(
+          leading: Icon(Icons.fact_check_outlined, color: colors.subtext),
+          title: Text('settings_review_recovered_sales'.tr),
+          subtitle: Text('settings_review_recovered_sales_desc'.tr),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _reviewRecoveredSales(context),
+        ),
+      ],
+    ]);
+  }
+
+  Future<void> _reviewRecoveredSales(BuildContext context) async {
+    final database = DatabaseHelper.instance;
+    try {
+      final sales = await database.getRecoveredOrdersForReview();
+      if (!context.mounted) return;
+      final selected = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('settings_review_recovered_sales'.tr),
+          constraints: const BoxConstraints(maxWidth: 560),
+          scrollable: true,
+          content: sales.isEmpty
+              ? Text('settings_no_recovered_sales'.tr)
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text('settings_review_sales_instructions'.tr),
+                    for (final sale in sales)
+                      ListTile(
+                        title: Text(_recoveredSaleReference(sale)),
+                        subtitle: Text([
+                          'settings_sale_local_id'.trParams({'id': '${sale['uuid']}'}),
+                          if (sale['server_id'] != null) 'settings_sale_server_id'.trParams({'id': '${sale['server_id']}'}),
+                          if (sale['created_at'] != null) '${sale['created_at']}',
+                          'settings_pending_payments'.trParams({'count': '${sale['pending_payments']}'}),
+                        ].join('\n')),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.pop(dialogContext, sale),
+                      ),
+                  ],
+                ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text('close'.tr),
+            ),
+          ],
+        ),
+      );
+      if (selected == null || !context.mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          constraints: const BoxConstraints(maxWidth: 560),
+          title: Text('settings_release_sale'.trParams({'ref': _recoveredSaleReference(selected)})),
+          content: Text('settings_release_sale_instructions'.tr),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: Text('settings_keep_sale_on_hold'.tr),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text('settings_confirm_sale_sync'.tr),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+      await database.releaseRecoveredOrderForSync(selected['uuid'] as String);
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('settings_sale_released'.tr)),
+      );
+    } catch (error) {
+      debugPrint('Could not review recovered sales: $error');
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('settings_recovered_sales_failed'.tr)),
+      );
+    }
+  }
+
+  String _recoveredSaleReference(Map<String, Object?> sale) =>
+      [sale['branch_inv'], sale['inv_no'], sale['uuid']]
+          .whereType<String>()
+          .firstWhere((value) => value.isNotEmpty && value != '0');
+
   Future<void> _requestDatabaseRecovery(BuildContext context) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Restore from backup'),
-        content: const Text(
-          'Save any open carts before quitting. The next time you open the app, '
-          'you can select a backup or continue with your current database.',
-        ),
+        title: Text('settings_restore_backup'.tr),
+        content: Text('settings_restore_next_launch_instructions'.tr),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
+            child: Text('cancel'.tr),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Open recovery on next launch'),
+            child: Text('settings_recovery_next_launch'.tr),
           ),
         ],
       ),
@@ -190,12 +282,12 @@ class SettingsView extends GetView<SettingsController> {
     final messenger = ScaffoldMessenger.of(context);
     try {
       await AppState.requestDatabaseRecovery();
-      messenger.showSnackBar(const SnackBar(
-        content: Text('Quit and reopen the app to choose a backup file.'),
+      messenger.showSnackBar(SnackBar(
+        content: Text('settings_reopen_for_recovery'.tr),
       ));
     } catch (_) {
-      messenger.showSnackBar(const SnackBar(
-        content: Text('Could not schedule database recovery.'),
+      messenger.showSnackBar(SnackBar(
+        content: Text('settings_schedule_recovery_failed'.tr),
       ));
     }
   }
@@ -214,11 +306,13 @@ class SettingsView extends GetView<SettingsController> {
           ),
         ],
       ),
-      child: Obx(
-        () => Column(
+      child: Obx(() {
+        final switching = controller.isChangingRole.value;
+        return Column(
           children: [
+            if (switching) const LinearProgressIndicator(),
             ListTile(
-              onTap: () => controller.changeOperationMode(false),
+              onTap: switching ? null : () => controller.changeOperationMode(false),
               leading: CircleAvatar(
                 backgroundColor: !controller.isLocalMode
                     ? AppTheme.primaryGreen.withValues(alpha:0.1)
@@ -244,13 +338,13 @@ class SettingsView extends GetView<SettingsController> {
               trailing: Radio<bool>(
                 value: false,
                 groupValue: controller.isLocalMode,
-                onChanged: (_) => controller.changeOperationMode(false),
+                onChanged: switching ? null : (_) => controller.changeOperationMode(false),
                 activeColor: AppTheme.primaryGreen,
               ),
             ),
             Divider(height: 1, color: colors.border),
             ListTile(
-              onTap: () => controller.changeOperationMode(true),
+              onTap: switching ? null : () => controller.changeOperationMode(true),
               leading: CircleAvatar(
                 backgroundColor: controller.isLocalMode
                     ? AppTheme.primaryGreen.withOpacity(0.1)
@@ -276,10 +370,22 @@ class SettingsView extends GetView<SettingsController> {
               trailing: Radio<bool>(
                 value: true,
                 groupValue: controller.isLocalMode,
-                onChanged: (_) => controller.changeOperationMode(true),
+                onChanged: switching ? null : (_) => controller.changeOperationMode(true),
                 activeColor: AppTheme.primaryGreen,
               ),
             ),
+            if (controller.isLocalMode && controller.isHost) ...[
+              Divider(height: 1, color: colors.border),
+              ListTile(
+                leading: Icon(
+                  Icons.cloud_download_outlined,
+                  color: colors.subtext,
+                ),
+                title: Text('local_mode_retry_orders'.tr),
+                subtitle: Text('local_mode_retry_orders_desc'.tr),
+                onTap: switching ? null : controller.retryLocalOrderDownload,
+              ),
+            ],
             Divider(height: 1, color: colors.border),
             SwitchListTile(
               secondary: CircleAvatar(
@@ -304,8 +410,8 @@ class SettingsView extends GetView<SettingsController> {
               onChanged: controller.setRequireOrderPrinting,
             ),
           ],
-        ),
-      ),
+        );
+      }),
     );
   }
 
@@ -355,7 +461,7 @@ class SettingsView extends GetView<SettingsController> {
         subtitle: Text(
           devices.isEmpty
               ? 'no_clients_connected'.tr
-              : "${devices.length} client(s) connected",
+              : 'settings_clients_connected'.trParams({'count': '${devices.length}'}),
         style: TextStyle(color: colors.subtext),
         ),
         children: devices.isEmpty
@@ -509,7 +615,9 @@ class SettingsView extends GetView<SettingsController> {
                   style: TextStyle(color: colors.text),
                 ),
                 subtitle: Text(
-                  controller.hubUrl,
+                  controller.hostIp.value?.isNotEmpty == true
+                    ? controller.hubUrl
+                    : 'settings_not_configured'.tr,
                   style: TextStyle(
                     color: colors.subtext,
                     fontWeight: FontWeight.w500,
@@ -768,13 +876,13 @@ class SettingsView extends GetView<SettingsController> {
             if (issues.isEmpty) return const SizedBox.shrink();
             return ListTile(
               leading: const Icon(Icons.error_outline),
-              title: const Text('Sync issues'),
-              subtitle: Text('${issues.length} orders need attention'),
+              title: Text('settings_sync_issues'.tr),
+              subtitle: Text('settings_sync_issues_count'.trParams({'count': '${issues.length}'})),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => showDialog<void>(
                 context: context,
                 builder: (dialogContext) => AlertDialog(
-                  title: const Text('Sync issues'),
+                  title: Text('settings_sync_issues'.tr),
                   content: SizedBox(
                     width: 440,
                     child: ListView(
@@ -783,11 +891,13 @@ class SettingsView extends GetView<SettingsController> {
                         for (final issue in issues)
                           ListTile(
                             title: Text(
-                              'Order #${issue.reference}'
-                              '${issue.table.isEmpty ? '' : ' · ${issue.table}'}',
+                              [
+                                'settings_order_reference'.trParams({'ref': issue.reference}),
+                                if (issue.table.isNotEmpty) issue.table,
+                              ].join(' · '),
                             ),
-                            subtitle: Text(issue.reason),
-                            trailing: const Text('Open order'),
+                            subtitle: Text(issue.localizedReason),
+                            trailing: Text('settings_review_order'.tr),
                             onTap: () {
                               Navigator.of(dialogContext).pop();
                               controller.viewSyncIssue(issue);
@@ -799,7 +909,7 @@ class SettingsView extends GetView<SettingsController> {
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.of(dialogContext).pop(),
-                      child: const Text('Close'),
+                      child: Text('close'.tr),
                     ),
                   ],
                 ),
@@ -843,71 +953,91 @@ class SettingsView extends GetView<SettingsController> {
     );
   }
 
-  void _showHostIpDialog(BuildContext context) {
-    final colors = AppColors.of(context);
-    final textController = TextEditingController(
-      text: controller.hostIp.value ?? '',
+  Future<void> _showHostIpDialog(BuildContext context) async {
+    final address = await _showHubInputDialog(
+      context,
+      title: 'main_cashier_ip'.tr,
+      label: 'host_ip'.tr,
+      initialValue: controller.hostIp.value ?? '',
+      hint: '192.168.x.x',
+      keyboardType: TextInputType.url,
+      validate: (value) => value.isEmpty || SettingsController.isValidHostIp(value)
+          ? null
+          : 'settings_invalid_host_ip'.tr,
     );
-    Get.dialog(
-      AlertDialog(
-        title: Text('main_cashier_ip'.tr),
-        content: TextField(
-          controller: textController,
-          keyboardType: TextInputType.url,
-          decoration: InputDecoration(
-            hintText: "192.168.x.x",
-            labelText: 'host_ip'.tr,
-            filled: true,
-            fillColor: colors.textField,
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Get.back(), child: Text('cancel'.tr)),
-          ElevatedButton(
-            onPressed: () {
-              controller.setHostIp(textController.text);
-              Get.back();
-            },
-            child: Text('save'.tr),
-          ),
-        ],
-      ),
-    ).then((_) => textController.dispose());
+    if (address != null && context.mounted) {
+      await controller.setHostIp(address);
+    }
   }
 
-  void _showHostPortDialog(BuildContext context) {
-    final colors = AppColors.of(context);
-    final textController = TextEditingController(
-      text: controller.hostPort.value.toString(),
+  Future<void> _showHostPortDialog(BuildContext context) async {
+    final value = await _showHubInputDialog(
+      context,
+      title: 'hub_port'.tr,
+      label: 'port'.tr,
+      initialValue: controller.hostPort.value.toString(),
+      hint: '8080',
+      keyboardType: TextInputType.number,
+      validate: (value) {
+        final port = int.tryParse(value);
+        return port != null && port >= 1 && port <= 65535
+            ? null
+            : 'settings_invalid_hub_port'.tr;
+      },
     );
-    Get.dialog(
-      AlertDialog(
-        title: Text('hub_port'.tr),
-        content: TextField(
-          controller: textController,
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(
-            hintText: "8080",
-            labelText: 'port'.tr,
-            filled: true,
-            fillColor: colors.textField,
+    if (value != null && context.mounted) {
+      await controller.setHostPort(int.parse(value));
+    }
+  }
+
+  Future<String?> _showHubInputDialog(
+    BuildContext context, {
+    required String title,
+    required String label,
+    required String initialValue,
+    required String hint,
+    required TextInputType keyboardType,
+    required String? Function(String) validate,
+  }) {
+    final colors = AppColors.of(context);
+    final form = GlobalKey<FormState>();
+    var value = initialValue.trim();
+    return showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(title),
+        scrollable: true,
+        content: Form(
+          key: form,
+          child: TextFormField(
+            initialValue: initialValue,
+            keyboardType: keyboardType,
+            onChanged: (text) => value = text.trim(),
+            validator: (text) => validate(text?.trim() ?? ''),
+            decoration: InputDecoration(
+              hintText: hint,
+              labelText: label,
+              filled: true,
+              fillColor: colors.textField,
+            ),
           ),
         ),
         actions: [
-          TextButton(onPressed: () => Get.back(), child: Text('cancel'.tr)),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text('cancel'.tr),
+          ),
           ElevatedButton(
             onPressed: () {
-              final port = int.tryParse(textController.text.trim());
-              if (port != null && port >= 1 && port <= 65535) {
-                controller.setHostPort(port);
-                Get.back();
+              if (form.currentState?.validate() == true) {
+                Navigator.of(dialogContext).pop(value);
               }
             },
             child: Text('save'.tr),
           ),
         ],
       ),
-    ).then((_) => textController.dispose());
+    );
   }
 
   Widget _buildInfoTile(
@@ -917,45 +1047,24 @@ class SettingsView extends GetView<SettingsController> {
     String value,
   ) {
     final colors = AppColors.of(context);
-    return Container(
-      margin: EdgeInsets.only(bottom: 8.h),
-      decoration: BoxDecoration(
-        color: colors.card,
-        borderRadius: BorderRadius.circular(12.r),
-      ),
-      child: ListTile(
-        leading: Icon(icon, color: colors.subtext),
-        title: Text(title, style: TextStyle(color: colors.text)),
-        trailing: Text(
-          value,
-          style: TextStyle(fontWeight: FontWeight.bold, color: colors.subtext),
-        ),
-      ),
+    return ListTile(
+      leading: Icon(icon, color: colors.subtext),
+      title: Text(title, style: TextStyle(color: colors.text)),
+      subtitle: Text(value, style: TextStyle(color: colors.subtext)),
     );
   }
 
-  Widget _buildAccountCard(BuildContext context) {
-    final colors = AppColors.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.card,
-        borderRadius: BorderRadius.circular(12.r),
+  Widget _buildAccountCard(BuildContext context) => _settingsCard(context, [
+    _logoutTile('logout', Icons.logout, AppState.logout),
+    if (!AppState.isCaptain && AppState.branchToken.isNotEmpty) ...[
+      Divider(height: 1, color: AppColors.of(context).border),
+      _logoutTile(
+        'branch_logout',
+        Icons.storefront_outlined,
+        AppState.logoutBranch,
       ),
-      child: Column(
-        children: [
-          _logoutTile('logout', Icons.logout, AppState.logout),
-          if (!AppState.isCaptain && AppState.branchToken.isNotEmpty)...[
-            SizedBox(height: AppTypography.smallText,),
-            _logoutTile(
-              'branch_logout',
-              Icons.storefront_outlined,
-              AppState.logoutBranch,
-            ),
-          ],
-        ],
-      ),
-    );
-  }
+    ],
+  ]);
 
   Widget _logoutTile(
     String label,
@@ -968,26 +1077,7 @@ class SettingsView extends GetView<SettingsController> {
         child: Icon(icon, color: Colors.red),
       ),
       title: Text(label.tr, style: const TextStyle(color: Colors.red)),
-      onTap: () async {
-        final confirmed = await Get.dialog<bool>(
-          CupertinoAlertDialog(
-            title: Text(label.tr),
-            content: Text('${label}_msg'.tr),
-            actions: [
-              CupertinoDialogAction(
-                child: Text('cancel'.tr),
-                onPressed: () => Get.back(result: false),
-              ),
-              CupertinoDialogAction(
-                isDestructiveAction: true,
-                onPressed: () => Get.back(result: true),
-                child: Text(label.tr),
-              ),
-            ],
-          ),
-        );
-        if (confirmed == true) await logout();
-      },
+      onTap: logout,
     );
   }
 }
