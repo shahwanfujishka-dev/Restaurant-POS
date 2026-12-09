@@ -267,8 +267,13 @@ void main() {
     await tester.pumpAndSettle(const Duration(seconds: 7));
   });
 
-  testWidgets('held delivery shows its captain and On hold badge', (tester) async {
+  testWidgets('held delivery shows its status without payment actions', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
     addTearDown(Get.reset);
+    Get.put<DashboardController>(_Dashboard());
     final orders = Get.put<OrdersController>(_Orders()) as _Orders;
     orders._active.assignAll([
       _Orders._order('1', 'BR-100', 1, status: OrderStatus.draft).copyWith(
@@ -290,6 +295,17 @@ void main() {
     expect(find.text('Captain Raj'), findsOneWidget);
     expect(find.text('On hold'), findsOneWidget);
     expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
+    expect(find.text('PAY'), findsNothing);
+
+    await tester.tap(find.text('BR-100'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget);
+    expect(find.text('Rice bowl'), findsOneWidget);
+    expect(find.text('SETTLE ORDER'), findsNothing);
+
+    orders._active.single.status.value = OrderStatus.pending;
+    await tester.pumpAndSettle();
+    expect(find.text('SETTLE ORDER'), findsOneWidget);
   });
 
   for (final (size, textScale) in [

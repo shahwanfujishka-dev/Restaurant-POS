@@ -1,10 +1,26 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:restaurant_pos/app/modules/home/views/cashier/widgets/cashier_widgets.dart';
 import 'package:restaurant_pos/app/theme/app_theme.dart';
 
 void main() {
+  test('Round off accepts only fractional amounts up to 0.99', () {
+    final formatter = CashierWidgets.roundOffFormatter;
+    const previous = TextEditingValue(text: '0.35');
+
+    for (final text in ['', '0', '.', '0.', '.35', '0.65', '.99', '0.99']) {
+      final input = TextEditingValue(text: text);
+      expect(formatter.formatEditUpdate(previous, input), input);
+    }
+
+    for (final text in ['1', '1.00', '50', '.999', '0.350', '0..5', '-.35']) {
+      final input = TextEditingValue(text: text);
+      expect(formatter.formatEditUpdate(previous, input), previous);
+    }
+  });
+
   for (final width in [320.0, 800.0]) {
     testWidgets('Cash keypad updates change at width $width', (tester) async {
       final amount = TextEditingController(text: '215.00');

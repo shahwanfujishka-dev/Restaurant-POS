@@ -608,11 +608,7 @@ void _openDetails(
   FocusScope.of(context).unfocus();
   controller.fetchOrderDetails(order);
   final compact = MediaQuery.sizeOf(context).width < 680;
-  final details = _OrderDetails(
-    controller: controller,
-    order: order,
-    compact: compact,
-  );
+  final details = _OrderDetails(controller: controller, order: order);
   if (compact) {
     showModalBottomSheet<void>(
       context: context,
@@ -637,15 +633,10 @@ void _openDetails(
 }
 
 class _OrderDetails extends StatelessWidget {
-  const _OrderDetails({
-    required this.controller,
-    required this.order,
-    required this.compact,
-  });
+  const _OrderDetails({required this.controller, required this.order});
 
   final OrdersController controller;
   final OrderModel order;
-  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -663,9 +654,7 @@ class _OrderDetails extends StatelessWidget {
       final type = _OrderTab.forOrder(current);
       final accent = type.accent(context);
       final vatDisabled = dashboard.vatType.value == 1;
-      final canPay =
-          _canPay(status) ||
-          (compact && !AppState.isCaptain && status == OrderStatus.draft);
+      final canPay = _canPay(status);
       return SafeArea(
         top: false,
         child: Column(

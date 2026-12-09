@@ -29,6 +29,7 @@ class DatabaseRecoveryApp extends StatefulWidget {
 class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
   final _database = DatabaseHelper.instance;
   late final _snapshots = _loadBackups();
+  late final _backupDirectory = _database.recoveryBackupDirectoryPath();
 
   Future<List<_RecoveryBackup>> _loadBackups() async {
     final backups = <_RecoveryBackup>[];
@@ -55,8 +56,12 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
     final time = strings.formatTimeOfDay(TimeOfDay.fromDateTime(savedAt));
     return 'recovery_saved_date_time'.trParams({'date': date, 'time': time});
   }
+
   bool _busy = false;
+  bool _databaseReady = false;
+  String? _progress;
   String? _status;
+  ({DateTime savedAt, _RecoverySummary summary})? _restoredBackup;
 
   Future<void> _recover(BuildContext context, {File? backup}) async {
     if (_busy) return;
@@ -64,7 +69,6 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
       _busy = true;
       _status = null;
     });
-    var restored = false;
     try {
       if (backup == null) {
         final selection = await openFile();
@@ -119,13 +123,19 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
           ],
         ),
       );
-      if (confirmed != true) return;
+      if (confirmed != true || !mounted) return;
+      setState(() => _progress = 'recovery_restoring');
       await _database.restoreRecoverySnapshot(
         backup,
         allowUnverifiedCurrent: pendingCurrent == null,
         holdPendingSalesForReview: needsReview,
       );
-      restored = true;
+      if (mounted) {
+        setState(() {
+          _restoredBackup = (savedAt: modified, summary: summary);
+          _databaseReady = true;
+        });
+      }
     } catch (error, stackTrace) {
       log('Database recovery failed', error: error, stackTrace: stackTrace);
       if (mounted) {
@@ -136,9 +146,14 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
         });
       }
     } finally {
-      if (mounted && !restored) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _progress = null;
+        });
+      }
     }
-    if (restored) await widget.onRestored();
+    if (_databaseReady) await _openPos();
   }
 
   Future<void> _continueWithoutRestoring() async {
@@ -159,7 +174,32 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
       }
       return;
     }
-    await widget.onRestored();
+    if (!mounted) return;
+    setState(() {
+      _databaseReady = true;
+      _busy = false;
+    });
+    await _openPos();
+  }
+
+  Future<void> _openPos() async {
+    if (!mounted || _busy) return;
+    setState(() {
+      _busy = true;
+      _progress = 'recovery_opening_pos';
+      _status = null;
+    });
+    try {
+      await widget.onRestored();
+    } catch (error, stackTrace) {
+      log('POS startup after recovery failed', error: error, stackTrace: stackTrace);
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _progress = null;
+        _status = 'recovery_pos_start_failed'.tr;
+      });
+    }
   }
 
   @override
@@ -180,6 +220,8 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
           child: FutureBuilder<List<_RecoveryBackup>>(
             future: _snapshots,
             builder: (context, snapshot) {
+              if (_databaseReady) return _buildStartupStatus(context);
+
               final theme = Theme.of(context);
               final backups = snapshot.data ?? [];
               final cleanBackup = backups.indexWhere(
@@ -219,9 +261,35 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
                               : 'recovery_database_unavailable'.tr,
                           style: theme.textTheme.bodyLarge,
                         ),
+                        if (DatabaseHelper.supportsRecovery)
+                          FutureBuilder<String>(
+                            future: _backupDirectory,
+                            builder: (context, snapshot) {
+                              final directory = snapshot.data;
+                              if (directory == null) return const SizedBox.shrink();
+                              return Padding(
+                                padding: const EdgeInsets.only(top: 12),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('recovery_backup_folder'.tr),
+                                    SelectableText(
+                                      directory,
+                                      textDirection: TextDirection.ltr,
+                                      style: theme.textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
                         const SizedBox(height: 24),
                         if (_busy || snapshot.connectionState != ConnectionState.done)
                           const LinearProgressIndicator(),
+                        if (_progress case final progress?) ...[
+                          const SizedBox(height: 8),
+                          Text(progress.tr),
+                        ],
                         if (snapshot.hasError)
                           Text('recovery_list_failed'.tr)
                         else if (snapshot.connectionState == ConnectionState.done && backups.isEmpty)
@@ -279,6 +347,57 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
     );
   }
 
+  Widget _buildStartupStatus(BuildContext context) {
+    final theme = Theme.of(context);
+    final backup = _restoredBackup;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 40),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (backup != null) ...[
+                Text('recovery_backup_restored'.tr, style: theme.textTheme.headlineMedium),
+                const SizedBox(height: 16),
+                Text('recovery_backup_summary'.trParams({
+                  'time': _formatSavedAt(context, backup.savedAt),
+                  'orders': '${backup.summary.orders}',
+                  'payments': '${backup.summary.payments}',
+                })),
+                if (backup.summary.pending > 0) ...[
+                  const SizedBox(height: 8),
+                  Text('recovery_held_records'.trParams({
+                    'count': '${backup.summary.pending}',
+                  })),
+                  Text('settings_review_recovered_sales_desc'.tr),
+                ],
+                const SizedBox(height: 24),
+              ],
+              if (_busy) ...[
+                const LinearProgressIndicator(),
+                const SizedBox(height: 8),
+                Text('recovery_opening_pos'.tr),
+              ],
+              if (_status case final status?) ...[
+                Text(status, style: TextStyle(color: theme.colorScheme.error)),
+                const SizedBox(height: 16),
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: FilledButton(
+                    onPressed: _openPos,
+                    child: Text('recovery_retry_open_pos'.tr),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildBackupCard(
     BuildContext context,
     _RecoveryBackup backup,
@@ -312,6 +431,12 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
             if (summary != null)
               Text('recovery_sale_counts'.trParams({'orders': '${summary.orders}', 'payments': '${summary.payments}'})),
             Text(status),
+            const SizedBox(height: 6),
+            SelectableText(
+              backup.file.absolute.path,
+              textDirection: TextDirection.ltr,
+              style: theme.textTheme.bodySmall,
+            ),
             if (summary != null) ...[
               const SizedBox(height: 12),
               if (summary.pending == 0)
