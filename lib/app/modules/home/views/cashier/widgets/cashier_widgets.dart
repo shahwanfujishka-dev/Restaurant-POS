@@ -551,6 +551,14 @@ class CashierWidgets {
     sign: Icon(Icons.remove, size: AppTypography.smallText),
   );
 
+  static final _roundOffPattern = RegExp(r'^0?(?:\.[0-9]{0,2})?$');
+
+  static final roundOffFormatter = TextInputFormatter.withFunction(
+    (oldValue, newValue) => _roundOffPattern.hasMatch(newValue.text)
+        ? newValue
+        : oldValue,
+  );
+
   static Widget minimalRoundOffInput(
     TextEditingController controller,
     ValueChanged<String> onChanged,
@@ -564,6 +572,7 @@ class CashierWidgets {
       controller,
       onChanged,
       colors,
+      inputFormatter: roundOffFormatter,
       sign: IconButton.filledTonal(
         tooltip:
             (negative ? 'checkout_make_positive' : 'checkout_make_negative').tr,
@@ -586,6 +595,7 @@ class CashierWidgets {
     ValueChanged<String> onChanged,
     AppColors colors, {
     required Widget sign,
+    TextInputFormatter? inputFormatter,
   }) => Row(
     children: [
       Expanded(
@@ -606,11 +616,10 @@ class CashierWidgets {
             ),
             child: TextField(
               controller: controller,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
               inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                inputFormatter ??
+                    FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
               ],
               textAlign: TextAlign.end,
               selectAllOnFocus: true,

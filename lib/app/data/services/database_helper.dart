@@ -222,8 +222,7 @@ class DatabaseHelper {
 
     await _recoverInterruptedEncryption(path);
     if (!await File(path).exists() &&
-        (await File('$path.backup-1').exists() ||
-            await File('$path.backup-2').exists())) {
+        (await findRecoverySnapshots()).isNotEmpty) {
       throw StateError(
         'The local database is missing. Encrypted backups are available for recovery.',
       );
@@ -264,6 +263,16 @@ class DatabaseHelper {
     await _runBackupOperation(() => _backupLocalDatabase(force: force));
   }
 
+  Future<void> _backupCommittedSale() async {
+    try {
+      await backupLocalDatabase(force: true);
+    } catch (error, stackTrace) {
+      // The sale has already committed. A backup failure must not trigger a retry
+      // of the sale itself.
+      log('Backup after saving a local sale failed', error: error, stackTrace: stackTrace);
+    }
+  }
+
   Future<void> _runBackupOperation(Future<void> Function() operation) async {
     final previous = _backupInProgress;
     final pending = () async {
@@ -297,9 +306,11 @@ class DatabaseHelper {
   }
 
   Future<void> _backupLocalDatabase({required bool force}) async {
-    final path = (await database).path;
-    final first = File('$path.backup-1');
-    final second = File('$path.backup-2');
+    final source = await database;
+    final path = source.path;
+    final directory = Directory(_recoveryBackupDirectory(path));
+    final first = File(join(directory.path, '${basename(path)}.backup-1'));
+    final second = File(join(directory.path, '${basename(path)}.backup-2'));
     final firstStat = await first.stat();
     final secondStat = await second.stat();
     final firstIsOlder = firstStat.type == FileSystemEntityType.notFound ||
@@ -314,11 +325,11 @@ class DatabaseHelper {
     }
 
     final key = await _loadOrCreateEncryptionKey(path);
-    final temporaryDirectory = await Directory(dirname(path))
-        .createTemp('.pos-backup-');
+    await directory.create(recursive: true);
+    final temporaryDirectory = await directory.createTemp('.pos-backup-');
     try {
       final snapshot = join(temporaryDirectory.path, 'snapshot.db');
-      await _exportVerifiedSnapshot(path, key, snapshot);
+      await _exportVerifiedSnapshot(path, key, snapshot, liveDatabase: source);
       await File(snapshot).rename(destination.path);
     } finally {
       await temporaryDirectory.delete(recursive: true);
@@ -516,7 +527,8 @@ class DatabaseHelper {
     }
   }
 
-  /// Clears verified backups whose sales are all acknowledged locally.
+  /// Clears verified order archives whose sales are all acknowledged locally.
+  /// Full recovery snapshots are retained until replaced by a verified snapshot.
   Future<void> clearAcknowledgedOrderBackups() async {
     if (_isMasterStaging || _inspectPlaintextDatabase) return;
     final cutoff = DateTime.now();
@@ -525,7 +537,6 @@ class DatabaseHelper {
 
   Future<void> _clearAcknowledgedOrderBackups(DateTime cutoff) async {
     final path = await _recoveryLivePath();
-    final snapshots = await findRecoverySnapshots();
     final archives = <File>[];
     final patterns = {
       'daily-order-backups': RegExp(r'^orders-\d{4}-\d{2}-\d{2}_open-\d+\.db$'),
@@ -540,7 +551,7 @@ class DatabaseHelper {
         }
       }
     }
-    if (snapshots.isEmpty && archives.isEmpty) return;
+    if (archives.isEmpty) return;
 
     final key = await _loadOrCreateEncryptionKey(path);
     final source = await _openBackupConnection(path, key);
@@ -553,7 +564,7 @@ class DatabaseHelper {
         return;
       }
 
-      for (final entry in [...snapshots, ...archives]) {
+      for (final entry in archives) {
         if (await FileSystemEntity.type(entry.path, followLinks: false) !=
                 FileSystemEntityType.file ||
             (await entry.lastModified()).isAfter(cutoff)) {
@@ -572,13 +583,11 @@ class DatabaseHelper {
           if (integrity.length != 1 || integrity.single.values.single != 'ok') {
             continue;
           }
-          if (archives.contains(entry)) {
-            final metadata = await source.rawQuery(
-              'SELECT format_version FROM archived_orders.archive_metadata',
-            );
-            if (metadata.length != 1 || metadata.single['format_version'] != 1) {
-              continue;
-            }
+          final metadata = await source.rawQuery(
+            'SELECT format_version FROM archived_orders.archive_metadata',
+          );
+          if (metadata.length != 1 || metadata.single['format_version'] != 1) {
+            continue;
           }
           final unresolved = await source.rawQuery('''
             SELECT 1 FROM archived_orders.orders a
@@ -650,13 +659,21 @@ class DatabaseHelper {
     'pos_app.db',
   );
 
+  String _recoveryBackupDirectory(String livePath) =>
+      join(dirname(livePath), 'recovery-backups');
+
+  Future<String> recoveryBackupDirectoryPath() async =>
+      absolute(_recoveryBackupDirectory(await _recoveryLivePath()));
+
   Future<List<File>> findRecoverySnapshots() async {
     if (_inspectPlaintextDatabase) return [];
     final path = await _recoveryLivePath();
     final files = <File>[];
-    for (final slot in [1, 2]) {
-      final file = File('$path.backup-$slot');
-      if (await file.exists()) files.add(file);
+    for (final directory in [_recoveryBackupDirectory(path), dirname(path)]) {
+      for (final slot in [1, 2]) {
+        final file = File(join(directory, '${basename(path)}.backup-$slot'));
+        if (await file.exists()) files.add(file);
+      }
     }
     return files;
   }
@@ -1143,13 +1160,20 @@ class DatabaseHelper {
     }
   }
 
-  Future<void> _exportVerifiedSnapshot(String path, String key, String snapshot) async {
-    final source = await _openBackupConnection(path, key);
+  Future<void> _exportVerifiedSnapshot(
+    String path,
+    String key,
+    String snapshot, {
+    Database? liveDatabase,
+  }) async {
+    final source = liveDatabase ?? await _openBackupConnection(path, key);
+    var attached = false;
     try {
       await source.execute(
         "ATTACH DATABASE ? AS snapshot KEY \"x'$key'\"",
         [snapshot],
       );
+      attached = true;
       await source.execute('PRAGMA snapshot.synchronous = EXTRA');
       await source.transaction((txn) async {
         final versionRows = await txn.rawQuery('PRAGMA main.user_version');
@@ -1158,7 +1182,11 @@ class DatabaseHelper {
         await txn.execute('PRAGMA snapshot.user_version = $version');
       });
     } finally {
-      await source.close();
+      if (liveDatabase == null) {
+        await source.close();
+      } else if (attached) {
+        await source.execute('DETACH DATABASE snapshot');
+      }
     }
 
     final verification = await _openBackupConnection(
@@ -2092,6 +2120,7 @@ CREATE TABLE orders (
       await txn.insert('payments', {...payment, 'order_uuid': uuid});
       await txn.update('orders', values, where: 'uuid = ?', whereArgs: [uuid]);
     });
+    await _backupCommittedSale();
   }
 
   Future<List<Map<String, dynamic>>> getUnsyncedPayments() async {
@@ -2578,7 +2607,7 @@ CREATE TABLE orders (
     List<Map<String, dynamic>> items,
   ) async {
     final db = await database;
-    return db.transaction((txn) async {
+    final result = await db.transaction((txn) async {
       final uuid = order['uuid'] as String;
       final existing = await txn.query(
         'orders',
@@ -2587,7 +2616,7 @@ CREATE TABLE orders (
         limit: 1,
       );
       if (existing.isNotEmpty) {
-        return (order: existing.single, created: false);
+        return (order: Map<String, Object?>.of(existing.single), created: false);
       }
 
       final saved = <String, Object?>{
@@ -2599,6 +2628,8 @@ CREATE TABLE orders (
       await _insertOrderItems(txn, uuid, items);
       return (order: saved, created: true);
     });
+    if (result.created) await _backupCommittedSale();
+    return result;
   }
 
   Future<void> _insertOrderItems(
@@ -2665,6 +2696,7 @@ CREATE TABLE orders (
       );
       await _insertOrderItems(txn, targetUuid, itemValues);
     });
+    await _backupCommittedSale();
   }
 
   Future<void> deleteOrder(String id, {String? invNo}) async {

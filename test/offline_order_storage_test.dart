@@ -29,6 +29,8 @@ void main() {
       ),
     );
     expect(submissions.where((result) => result.created), hasLength(1));
+    final initialSnapshot = (await storage.findRecoverySnapshots()).single;
+    expect((await storage.verifyRecoverySnapshot(initialSnapshot)).orders, 1);
     expect(
       submissions.map((result) => result.order['offline_seq']).toSet(),
       {1},
@@ -118,9 +120,16 @@ void main() {
     expect((await db.query('orders')).single['total_amount'], 35.0);
     expect((await db.query('payments')).single['amount'], 35.0);
 
-    await storage.backupLocalDatabase(force: true);
+    final backupDirectory = join(directory.path, 'recovery-backups');
+    expect(await storage.recoveryBackupDirectoryPath(), backupDirectory);
+    final firstSnapshot = File(join(backupDirectory, 'pos_app.db.backup-1'));
+    final secondSnapshot = File(join(backupDirectory, 'pos_app.db.backup-2'));
+    final snapshots = await storage.findRecoverySnapshots();
+    expect(snapshots, hasLength(2));
+    final summaries = await Future.wait(snapshots.map(storage.verifyRecoverySnapshot));
+    final paymentSnapshot = snapshots[summaries.indexWhere((summary) => summary.payments == 1)];
     final backup = await databaseFactoryFfi.openDatabase(
-      join(directory.path, 'pos_app.db.backup-1'),
+      paymentSnapshot.path,
       options: OpenDatabaseOptions(
         singleInstance: false,
         readOnly: true,
@@ -136,13 +145,9 @@ void main() {
       await backup.close();
     }
 
-    final firstSnapshot = File(join(directory.path, 'pos_app.db.backup-1'));
-    final secondSnapshot = File(join(directory.path, 'pos_app.db.backup-2'));
+    final savedTimes = await Future.wait(snapshots.map((file) => file.lastModified()));
     await storage.backupLocalDatabase();
-    expect(await secondSnapshot.exists(), isFalse);
-
-    await storage.backupLocalDatabase(force: true);
-    expect(await secondSnapshot.exists(), isTrue);
+    expect(await Future.wait(snapshots.map((file) => file.lastModified())), savedTimes);
     await firstSnapshot.setLastModified(DateTime(2000));
     final firstModified = await firstSnapshot.lastModified();
     final secondModified = await secondSnapshot.lastModified();
@@ -296,7 +301,10 @@ void main() {
     } finally {
       await acknowledged.close();
     }
-    await storage.restoreRecoverySnapshot(firstSnapshot);
+    await storage.restoreRecoverySnapshot(
+      firstSnapshot,
+      allowUnverifiedCurrent: true,
+    );
     await storage.verifyStartupDatabase();
     final recovered = await storage.database;
     expect((await recovered.query('orders')).single['uuid'], 'ORD-local');
@@ -335,14 +343,17 @@ void main() {
     expect(await dailyFile.exists(), isFalse);
 
     await recovered.update('orders', {'created_at': originalCreatedAt});
-    await secondSnapshot.setLastModified(DateTime.now().add(const Duration(minutes: 1)));
     await storage.clearAcknowledgedOrderBackups();
-    expect(await firstSnapshot.exists(), isFalse);
-    expect(await secondSnapshot.exists(), isTrue);
-    await secondSnapshot.setLastModified(DateTime(2000));
-    await storage.clearAcknowledgedOrderBackups();
-    expect(await secondSnapshot.exists(), isFalse);
+    expect((await storage.verifyRecoverySnapshot(firstSnapshot)).orders, 1);
+    expect((await storage.verifyRecoverySnapshot(secondSnapshot)).orders, 1);
+
+    // A missing live database must trigger recovery while snapshots exist.
     await recovered.close();
+    final liveFile = File(recovered.path);
+    await liveFile.rename('${liveFile.path}.test-original');
+    await expectLater(storage.verifyStartupDatabase(), throwsStateError);
+    expect(await liveFile.exists(), isFalse);
+    expect(await storage.findRecoverySnapshots(), hasLength(2));
   });
 
   test('debug inspection opens an isolated plaintext database', () async {

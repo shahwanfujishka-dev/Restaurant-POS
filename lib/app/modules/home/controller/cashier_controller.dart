@@ -330,7 +330,10 @@ class CashierController extends GetxController {
   }
 
   void updateRoundOffAmount(String value) {
-    final double mag = (double.tryParse(value) ?? 0.0).abs();
+    final double mag = double.tryParse(value) ?? 0.0;
+    if (!mag.isFinite || mag < 0 || mag > 0.99 || _minorUnits(mag) / 100 != mag) {
+      return;
+    }
     final double val = roundOffIsNegative.value ? -mag : mag;
     final double netAmount = order.totalAmount - discountAmount.value;
 
@@ -430,8 +433,11 @@ class CashierController extends GetxController {
     await settleOrder(isComp: true);
   }
 
-  Future<void> settleOrder({bool isComp = false}) async {
+  Future<void> settleOrder({bool isComp = false, bool exactCash = false}) async {
     if (isProcessing.value) return;
+    if (exactCash && !isComp && paymentMethod.value == 'Cash') {
+      _recalculatePaymentAmounts();
+    }
     if (!isComp &&
         paymentMethod.value == 'Cash' &&
         receivedAmount.value < totalToPay) {

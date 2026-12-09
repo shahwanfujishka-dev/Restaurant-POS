@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:developer';
 import 'dart:io';
 import 'package:dio/dio.dart';
@@ -77,8 +78,8 @@ void main() async {
   databaseFactory = databaseFactoryFfi;
   final databasesPath =
       legacyMobileDatabasesPath ?? await databaseFactoryFfi.getDatabasesPath();
-  const inspectPlaintext = kDebugMode &&
-      bool.fromEnvironment('POS_INSPECT_PLAINTEXT_DB', defaultValue: true);
+  const inspectPlaintext =
+      kDebugMode && bool.fromEnvironment('POS_INSPECT_PLAINTEXT_DB');
   DatabaseHelper.configureDatabasesDirectory(
     kDebugMode && !inspectPlaintext
         ? join(databasesPath, 'debug-encrypted')
@@ -151,20 +152,20 @@ Future<void> _startNormalApp() async {
     initialRoute = requiresSync ? Routes.SYNC : Routes.HOME;
     _markStartup('master_sync_lookup');
 
+    final tempDio = Dio(
+      BaseOptions(
+        baseUrl: apiService.baseUrl,
+        connectTimeout: const Duration(seconds: 10),
+        receiveTimeout: const Duration(seconds: 10),
+      ),
+    );
     try {
-      final tempDio = Dio(
-        BaseOptions(
-          baseUrl: apiService.baseUrl,
-          connectTimeout: const Duration(seconds: 10),
-          receiveTimeout: const Duration(seconds: 10),
-        ),
-      );
       ApiDebugLog.attachTo(tempDio);
       final response = await tempDio.post(
         ApiEndpoints.checkActiveApp,
         data: {'usr_id': int.tryParse(AppState.userId) ?? AppState.userId},
         options: Options(headers: {'mobileapptoken': AppState.token}),
-      );
+      ).timeout(const Duration(seconds: 12));
       final body = response.data;
       final status = body is Map ? body['status'] : null;
       sessionExpired = status != null && status.toString() != '200';
@@ -172,6 +173,10 @@ Future<void> _startNormalApp() async {
       final status = e.response?.statusCode;
       sessionExpired = status == 401 || status == 403;
       log("Main: Session check failed: ${e.type}");
+    } on TimeoutException {
+      log('Main: Session check reached the startup deadline');
+    } finally {
+      tempDio.close(force: true);
     }
 
     _markStartup('session_check');

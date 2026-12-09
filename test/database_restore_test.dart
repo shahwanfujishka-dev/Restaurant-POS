@@ -26,7 +26,9 @@ void main() {
     final live = File(db.path);
     await helper.saveSetting('restore_test', 'snapshot');
     await helper.backupLocalDatabase(force: true);
-    final snapshot = (await helper.findRecoverySnapshots()).single;
+    final newSnapshot = (await helper.findRecoverySnapshots()).single;
+    final snapshot = await newSnapshot.rename('${live.path}.backup-1');
+    expect((await helper.findRecoverySnapshots()).single.path, snapshot.path);
     await helper.saveSetting('restore_test', 'original');
     await db.insert('orders', {'uuid': 'offline-order', 'is_synced': 0});
     await db.close();

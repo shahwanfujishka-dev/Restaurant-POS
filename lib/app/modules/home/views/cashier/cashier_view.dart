@@ -18,13 +18,6 @@ class CashierView extends StatefulWidget {
 class _CashierViewState extends State<CashierView> {
   CashierController get controller => Get.find<CashierController>();
 
-  bool _showBill = false;
-
-  void _setBillVisible(bool visible) {
-    FocusScope.of(context).unfocus();
-    setState(() => _showBill = visible);
-  }
-
   static const _lightColors = AppColors(
     bg: Color(0xFFF0F3F0),
     card: Color(0xFFFFFEFE),
@@ -44,7 +37,6 @@ class _CashierViewState extends State<CashierView> {
     final colors = isDark ? AppColors.of(context) : _lightColors;
     final headerText = isDark ? colors.text : Colors.white;
     final mobile = MediaQuery.sizeOf(context).width < 600;
-    final showingBill = mobile && _showBill;
     return Theme(
       data: theme.copyWith(
         textTheme: theme.textTheme.apply(
@@ -60,199 +52,125 @@ class _CashierViewState extends State<CashierView> {
           colors,
         ],
       ),
-      child: PopScope(
-        canPop: !showingBill,
-        onPopInvokedWithResult: (didPop, _) {
-          if (!didPop && showingBill) _setBillVisible(false);
-        },
-        child: Scaffold(
-          backgroundColor: colors.bg,
-          appBar: AppBar(
-            automaticallyImplyLeading: false,
-            backgroundColor: isDark ? colors.card : _header,
-            foregroundColor: headerText,
-            surfaceTintColor: Colors.transparent,
-            systemOverlayStyle: SystemUiOverlayStyle.light,
-            toolbarHeight: mobile ? 64 : 88,
-            titleSpacing: 0,
-            title: _bounded(
-              Padding(
-                padding: EdgeInsets.symmetric(horizontal: mobile ? 12 : 32),
-                child: Row(
-                  children: [
-                    if (showingBill || Navigator.of(context).canPop()) ...[
-                      IconButton.outlined(
-                        tooltip: MaterialLocalizations.of(
-                          context,
-                        ).backButtonTooltip,
-                        onPressed: showingBill
-                            ? () => _setBillVisible(false)
-                            : () => Navigator.of(context).maybePop(),
-                        style: IconButton.styleFrom(
-                          foregroundColor: headerText,
-                          side: BorderSide(
-                            color: isDark ? colors.border : const Color(0xFF43584F),
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
+      child: Scaffold(
+        backgroundColor: colors.bg,
+        appBar: AppBar(
+          automaticallyImplyLeading: false,
+          backgroundColor: isDark ? colors.card : _header,
+          foregroundColor: headerText,
+          surfaceTintColor: Colors.transparent,
+          systemOverlayStyle: SystemUiOverlayStyle.light,
+          toolbarHeight: mobile ? 64 : 88,
+          titleSpacing: 0,
+          title: _bounded(
+            Padding(
+              padding: EdgeInsets.symmetric(horizontal: mobile ? 12 : 32),
+              child: Row(
+                children: [
+                  if (Navigator.of(context).canPop()) ...[
+                    IconButton.outlined(
+                      tooltip: MaterialLocalizations.of(
+                        context,
+                      ).backButtonTooltip,
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      style: IconButton.styleFrom(
+                        foregroundColor: headerText,
+                        side: BorderSide(
+                          color: isDark ? colors.border : const Color(0xFF43584F),
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      icon: const BackButtonIcon(),
+                    ),
+                    SizedBox(width: mobile ? 8 : 16),
+                  ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'checkout'.tr,
+                          style: TextStyle(
+                            color: headerText,
+                            fontSize: 24,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
-                        icon: const BackButtonIcon(),
-                      ),
-                      SizedBox(width: mobile ? 8 : 16),
-                    ],
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            (showingBill ? 'checkout_bill_customer' : 'checkout').tr,
-                            style: TextStyle(
-                              color: headerText,
-                              fontSize: 24,
-                              fontWeight: FontWeight.w700,
-                            ),
+                        if (!mobile) Text(
+                          'checkout_review_bill'.tr,
+                          style: TextStyle(
+                            color: isDark ? colors.subtext : const Color(0xFFBBCDC3),
+                            fontSize: AppTypography.smallText,
                           ),
-                          if (!mobile) Text(
-                            'checkout_review_bill'.tr,
-                            style: TextStyle(
-                              color: isDark ? colors.subtext : const Color(0xFFBBCDC3),
-                              fontSize: AppTypography.smallText,
-                            ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ],
-                      ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
                     ),
-                    if (MediaQuery.sizeOf(context).width >= 960)
-                      CashierWidgets.checkoutProgress(headerText),
-                  ],
-                ),
+                  ),
+                  if (MediaQuery.sizeOf(context).width >= 960)
+                    CashierWidgets.checkoutProgress(headerText),
+                ],
               ),
             ),
           ),
-          body: SafeArea(
-            top: false,
-            bottom: false,
-            child: mobile ? _mobileBody(colors, showingBill) : LayoutBuilder(
-              builder: (context, constraints) {
-                final wide = constraints.maxWidth >= 900;
-                final padding = wide ? 16.0 : 20.0;
-                return SingleChildScrollView(
-                  controller: controller.scrollController,
-                  padding: EdgeInsets.all(padding),
-                  child: _bounded(
-                    wide
-                        ? Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Expanded(
-                                flex: 7,
-                                child: _payment(colors),
-                              ),
-                              const SizedBox(width: 24),
-                              Expanded(flex: 3, child: _summary(colors)),
-                            ],
-                          )
-                        : Column(
-                            children: [
-                              _payment(colors),
-                              const SizedBox(height: 16),
-                              _summary(colors),
-                            ],
-                          ),
-                  ),
-                );
-              },
-            ),
-          ),
-          bottomNavigationBar: mobile
-              ? _mobileFooter(colors, showingBill)
-              : _footer(colors),
         ),
+        body: SafeArea(
+          top: false,
+          bottom: false,
+          child: mobile ? _mobileBody(colors) : LayoutBuilder(
+            builder: (context, constraints) {
+              final wide = constraints.maxWidth >= 900;
+              final padding = wide ? 16.0 : 20.0;
+              return SingleChildScrollView(
+                controller: controller.scrollController,
+                padding: EdgeInsets.all(padding),
+                child: _bounded(
+                  wide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              flex: 7,
+                              child: _payment(colors),
+                            ),
+                            const SizedBox(width: 24),
+                            Expanded(flex: 3, child: _summary(colors)),
+                          ],
+                        )
+                      : Column(
+                          children: [
+                            _payment(colors),
+                            const SizedBox(height: 16),
+                            _summary(colors),
+                          ],
+                        ),
+                ),
+              );
+            },
+          ),
+        ),
+        bottomNavigationBar: mobile ? _mobileFooter(colors) : _footer(colors),
       ),
     );
   }
 
-  Widget _mobileBody(AppColors colors, bool showingBill) =>
-      SingleChildScrollView(
-        key: PageStorageKey(showingBill ? 'checkout_bill' : 'checkout_payment'),
-        controller: controller.scrollController,
-        primary: false,
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: showingBill
-              ? [
-                  _summary(colors),
-                  const SizedBox(height: 16),
-                  _customer(colors),
-                  const SizedBox(height: 16),
-                  _mobileBillActions(colors),
-                ]
-              : [
-                  _mobileTotal(colors),
-                  const SizedBox(height: 12),
-                  _payment(colors, compact: true),
-                ],
-        ),
-      );
-
-  Widget _mobileTotal(AppColors colors) => Material(
-    color: colors.card,
-    shape: RoundedRectangleBorder(
-      side: BorderSide(color: colors.border),
-      borderRadius: BorderRadius.circular(12),
-    ),
-    child: Padding(
-      padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 8, 6),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'checkout_total_due'.tr,
-                  style: TextStyle(color: colors.subtext, fontSize: 11),
-                ),
-                Builder(
-                  builder: (context) => Obx(
-                    () => FittedBox(
-                      fit: BoxFit.scaleDown,
-                      alignment: AlignmentDirectional.centerStart,
-                      child: CashierWidgets.amount(
-                        context,
-                        controller.totalToPay,
-                        CashierWidgets.accent(colors),
-                        24,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Flexible(
-            flex: 2,
-            child: Align(
-              alignment: AlignmentDirectional.centerEnd,
-              child: TextButton(
-                onPressed: () => _setBillVisible(true),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(child: Text('checkout_bill_customer'.tr)),
-                    const SizedBox(width: 4),
-                    const Icon(Icons.navigate_next, size: 16),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
+  Widget _mobileBody(AppColors colors) => SingleChildScrollView(
+    controller: controller.scrollController,
+    padding: const EdgeInsets.all(16),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _payment(colors, compact: true),
+        const SizedBox(height: 16),
+        _summary(colors),
+        const SizedBox(height: 16),
+        _customer(colors),
+        const SizedBox(height: 16),
+        _mobileBillActions(colors),
+      ],
     ),
   );
 
@@ -299,25 +217,21 @@ class _CashierViewState extends State<CashierView> {
     );
   });
 
-  Widget _mobileFooter(AppColors colors, bool showingBill) => Material(
+  Widget _mobileFooter(AppColors colors) => Material(
     color: colors.card,
     child: SafeArea(
       top: false,
       minimum: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-      child: Obx(() {
-        final busy = controller.isProcessing.value;
-        final total = controller.totalToPay.toStringAsFixed(2);
-        return SizedBox(
+      child: Obx(
+        () => SizedBox(
           width: double.infinity,
-          child: showingBill
-              ? FilledButton(
-                  style: _settleStyle,
-                  onPressed: () => _setBillVisible(false),
-                  child: Text('${'checkout_back_to_payment'.tr} · $total'),
-                )
-              : _settleButton(context, busy, total: total),
-        );
-      }),
+          child: _settleButton(
+            context,
+            controller.isProcessing.value,
+            total: controller.totalToPay.toStringAsFixed(2),
+          ),
+        ),
+      ),
     ),
   );
 
@@ -394,6 +308,7 @@ class _CashierViewState extends State<CashierView> {
                     size: 18,
                   ),
                 ),
+                inputFormatter: CashierWidgets.roundOffFormatter,
               ),
             ] else ...[
               CashierWidgets.minimalDiscountInput(
@@ -434,8 +349,9 @@ class _CashierViewState extends State<CashierView> {
     TextEditingController editingController,
     ValueChanged<String> onChanged,
     AppColors colors,
-    Widget sign,
-  ) {
+    Widget sign, {
+    TextInputFormatter? inputFormatter,
+  }) {
     final border = OutlineInputBorder(
       borderRadius: BorderRadius.circular(10),
       borderSide: BorderSide(color: colors.border),
@@ -462,7 +378,8 @@ class _CashierViewState extends State<CashierView> {
                 controller: editingController,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
                 inputFormatters: [
-                  FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                  inputFormatter ??
+                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
                 ],
                 textAlign: TextAlign.end,
                 selectAllOnFocus: true,
@@ -666,28 +583,25 @@ class _CashierViewState extends State<CashierView> {
                 SizedBox(height: 10),
               ],
 
-              if (method == 'Cash')
-                if (compact)
-                  _cashEntry(colors, compact: true)
-                else
-                  ExpansionTile(
-                    key: const PageStorageKey('checkout_cash_received'),
-                    tilePadding: EdgeInsets.zero,
-                    shape: const Border(),
-                    collapsedShape: const Border(),
-                    expansionAnimationStyle: AnimationStyle(
-                      duration: CashierWidgets.motion(context),
-                      curve: Curves.easeOutCubic,
-                    ),
-                    title: Text('cash_received'.tr),
-                    children: [
-                      // Give scroll offset and expansion state distinct storage keys.
-                      KeyedSubtree(
-                        key: const PageStorageKey('checkout_cash_entry_scroll'),
-                        child: _cashEntry(colors),
-                      ),
-                    ],
+              if (method == 'Cash' && !compact)
+                ExpansionTile(
+                  key: const PageStorageKey('checkout_cash_received'),
+                  tilePadding: EdgeInsets.zero,
+                  shape: const Border(),
+                  collapsedShape: const Border(),
+                  expansionAnimationStyle: AnimationStyle(
+                    duration: CashierWidgets.motion(context),
+                    curve: Curves.easeOutCubic,
                   ),
+                  title: Text('cash_received'.tr),
+                  children: [
+                    // Give scroll offset and expansion state distinct storage keys.
+                    KeyedSubtree(
+                      key: const PageStorageKey('checkout_cash_entry_scroll'),
+                      child: _cashEntry(colors),
+                    ),
+                  ],
+                ),
             ],
           ),
         );
@@ -706,14 +620,13 @@ class _CashierViewState extends State<CashierView> {
     ],
   );
 
-  Widget _cashEntry(AppColors colors, {bool compact = false}) =>
+  Widget _cashEntry(AppColors colors) =>
       CashierWidgets.cashEntry(
         controller.amountController,
         controller.updateReceivedAmount,
         controller.receivedAmount,
         controller.totalToPay,
         colors,
-        compact: compact,
       );
 
   Widget _splitDetails(AppColors colors) => Obx(
@@ -856,7 +769,7 @@ class _CashierViewState extends State<CashierView> {
   );
 
   Widget _settleButton(BuildContext context, bool busy, {String? total}) => FilledButton(
-    onPressed: busy ? null : controller.settleOrder,
+    onPressed: busy ? null : () => controller.settleOrder(exactCash: total != null),
     style: _settleStyle,
     child: AnimatedSwitcher(
       duration: CashierWidgets.motion(context),
