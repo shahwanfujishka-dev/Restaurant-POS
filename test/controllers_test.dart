@@ -635,7 +635,7 @@ void main() {
 
   testWidgets('macOS discovery can finish after nine seconds and reuse the link',
       (tester) async {
-    const channel = MethodChannel('groons.web.app/print');
+    const channel = MethodChannel('restaurant_pos/macos_printer');
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const address = 'ABCD1234-1234-1234-1234-ABCDEFABCDEF';
@@ -650,10 +650,14 @@ void main() {
         case 'pairedbluetooths':
           scans++;
           await Future<void>.delayed(const Duration(seconds: 5));
-          return ['Kitchen#$address'];
+          return scans == 1
+              ? [{'name': 'Kitchen', 'id': address}]
+              : <Map<String, String>>[];
         case 'connect':
           connects++;
-          if (connects == 1) return false;
+          if (connects.isOdd) {
+            throw PlatformException(code: 'unknown_id', message: 'Saved ID not found.');
+          }
           await Future<void>.delayed(const Duration(seconds: 5));
           connected = true;
           return true;
@@ -689,6 +693,17 @@ void main() {
     expect(scans, 1);
     expect(connects, 2);
     expect(disconnects, 0);
+
+    // A missed advertisement must not prevent another connection attempt to
+    // a Mac printer that was reachable earlier in the session.
+    connected = false;
+    final reconnect = printer.checkPrinterConnection(assignment, forOrder: true);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(seconds: 5));
+    expect(await reconnect, isTrue);
+    expect(scans, 2);
+    expect(connects, 4);
   }, skip: !Platform.isMacOS);
 
   test(

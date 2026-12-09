@@ -181,12 +181,16 @@ class SettingsView extends GetView<SettingsController> {
     ]);
   }
 
-  Future<void> _reviewRecoveredSales(BuildContext context) async {
+  Future<void> _reviewRecoveredSales(
+    BuildContext context, {
+    bool openSingleSale = false,
+  }) async {
     final database = DatabaseHelper.instance;
     try {
       final sales = await database.getRecoveredOrdersForReview();
       if (!context.mounted) return;
-      final selected = await showDialog<Map<String, Object?>>(
+      var selected = openSingleSale && sales.length == 1 ? sales.single : null;
+      selected ??= await showDialog<Map<String, Object?>>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           title: Text('settings_review_recovered_sales'.tr),
@@ -221,12 +225,13 @@ class SettingsView extends GetView<SettingsController> {
           ],
         ),
       );
-      if (selected == null || !context.mounted) return;
+      final sale = selected;
+      if (sale == null || !context.mounted) return;
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (dialogContext) => AlertDialog(
           constraints: const BoxConstraints(maxWidth: 560),
-          title: Text('settings_release_sale'.trParams({'ref': _recoveredSaleReference(selected)})),
+          title: Text('settings_release_sale'.trParams({'ref': _recoveredSaleReference(sale)})),
           content: Text('settings_release_sale_instructions'.tr),
           actions: [
             TextButton(
@@ -241,10 +246,13 @@ class SettingsView extends GetView<SettingsController> {
         ),
       );
       if (confirmed != true) return;
-      await database.releaseRecoveredOrderForSync(selected['uuid'] as String);
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('settings_sale_released'.tr)),
+      await controller.releaseRecoveredSale(
+        sale['uuid'] as String,
+        onReviewRecoveredSales: () {
+          if (context.mounted) {
+            _reviewRecoveredSales(context, openSingleSale: true);
+          }
+        },
       );
     } catch (error) {
       debugPrint('Could not review recovered sales: $error');
@@ -845,7 +853,13 @@ class SettingsView extends GetView<SettingsController> {
             return ListTile(
               onTap: (isSyncing || count == 0)
                   ? null
-                  : () => controller.syncOrdersToLive(),
+                  : () => controller.syncOrdersToLive(
+                        onReviewRecoveredSales: () {
+                          if (context.mounted) {
+                            _reviewRecoveredSales(context, openSingleSale: true);
+                          }
+                        },
+                      ),
               leading: CircleAvatar(
                 backgroundColor: Colors.blue.withOpacity(0.1),
                 child: isSyncing
@@ -871,6 +885,24 @@ class SettingsView extends GetView<SettingsController> {
               ),
             );
           }),
+          if (DatabaseHelper.supportsRecovery)
+            Obx(() {
+              final count = controller.recoveredSalesCount.value;
+              if (count == 0) return const SizedBox.shrink();
+              return ListTile(
+                leading: const Icon(Icons.fact_check_outlined),
+                title: Text('settings_recovered_sales_need_review'.tr),
+                subtitle: Text(
+                  'settings_recovered_sales_sync_count'
+                      .trParams({'count': '$count'}),
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => _reviewRecoveredSales(
+                  context,
+                  openSingleSale: true,
+                ),
+              );
+            }),
           Obx(() {
             final issues = controller.syncIssues;
             if (issues.isEmpty) return const SizedBox.shrink();

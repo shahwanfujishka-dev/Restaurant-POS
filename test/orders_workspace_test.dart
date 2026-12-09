@@ -187,6 +187,44 @@ void main() {
     }
   });
 
+  test('receipts and kitchen tickets rasterize only unsupported text rows', () async {
+    final original = _Orders._order('1', 'BR-100', 0);
+    final item = original.items.single;
+    final order = original.copyWith(
+      items: [
+        item,
+        OrderItem(
+          product: FoodItemModel(
+            id: 'tea',
+            name: 'ചായ',
+            categoryId: '',
+            price: 15,
+            prd_tax: 0,
+            image: '',
+            unitDisplay: '',
+          ),
+          unit: item.unit,
+          quantity: 1,
+          priceAtOrder: 15,
+          tokenPrinterId: item.tokenPrinterId,
+        ),
+      ],
+    );
+    final printer = _Printer();
+    const rasterCommand = '\x1d\x76\x30\x00';
+    for (final kitchen in [false, true]) {
+      final ascii = await printer.buildOrderPrintPreview(original, kitchen: kitchen);
+      final mixed = await printer.buildOrderPrintPreview(order, kitchen: kitchen);
+      final asciiText = String.fromCharCodes(ascii.single.bytes);
+      final mixedText = String.fromCharCodes(mixed.single.bytes);
+
+      expect(asciiText, contains('Rice bowl'));
+      expect(asciiText, isNot(contains(rasterCommand)));
+      expect(mixedText, contains('Rice bowl'));
+      expect(rasterCommand.allMatches(mixedText), hasLength(1));
+    }
+  });
+
   testWidgets('unassigned token does not block the assigned kitchen printers', (
     tester,
   ) async {

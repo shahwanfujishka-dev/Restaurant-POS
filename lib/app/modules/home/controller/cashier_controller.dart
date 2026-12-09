@@ -29,6 +29,12 @@ class CashierController extends GetxController {
   final paymentMethods = ['Cash', 'Card', 'Bank', 'Credit', 'Multiple'];
   final isCustomerSelectEnabled = false.obs;
   final customers = <Map<String, dynamic>>[].obs;
+
+  Iterable<Map<String, dynamic>> get creditCustomers =>
+      customers.where(_hasCustomerLedger);
+
+  bool _hasCustomerLedger(Map<String, dynamic>? customer) =>
+      (int.tryParse(customer?['ledger_id']?.toString() ?? '') ?? 0) > 0;
   Worker? _customerCatalogWorker;
   int _customerCacheRequest = 0;
   final selectedCustomer = Rxn<Map<String, dynamic>>();
@@ -270,6 +276,7 @@ class CashierController extends GetxController {
     paymentMethod.value = method;
 
     if (method == 'Credit') {
+      if (!_hasCustomerLedger(selectedCustomer.value)) onCustomerSelected(null);
       isCustomerSelectEnabled.value = true;
     } else if (method != 'Card') {
       isCustomerSelectEnabled.value = false;
@@ -474,7 +481,7 @@ class CashierController extends GetxController {
     }
     if (!isComp &&
         paymentMethod.value == 'Credit' &&
-        selectedCustomer.value == null) {
+        !_hasCustomerLedger(selectedCustomer.value)) {
       showSafeSnackbar(
         'customer_required'.tr,
         'select_registered_customer'.tr,
@@ -604,7 +611,7 @@ class CashierController extends GetxController {
       );
 
       if (result?['print_blocked'] == true) return;
-      log("settleOrder result: $result");
+      log('Settlement response status: ${result?['status']}');
 
       if (result != null && result['no_change'] != true) {
         final bool isOffline = result['offline'] == true;
@@ -918,6 +925,7 @@ class CashierController extends GetxController {
         netTotalOverride: printTotal,
         isSale: true,
         splitShares: splitShares,
+        trackSettlementReceipt: !beforeSave,
       );
 
       Future<bool> sendWithFeedback() async {
@@ -927,8 +935,8 @@ class CashierController extends GetxController {
         });
         if (!printSuccess && !beforeSave) {
           showSafeSnackbar(
-            "Receipt Print Failed",
-            "Order settled successfully, but receipt printing failed. You can check printer/paper and retry.",
+            "Check receipt",
+            "Sale saved. Check the printer before retrying the receipt.",
           );
           final ctx = Get.overlayContext;
           if (ctx != null && ctx.mounted) {
@@ -936,9 +944,9 @@ class CashierController extends GetxController {
               context: ctx,
               builder: (d) => AlertDialog(
                 icon: const Icon(Icons.print_disabled, color: Colors.red, size: 36),
-                title: const Text("Receipt Print Failed"),
+                title: const Text("Check receipt"),
                 content: const Text(
-                  "Order settled successfully, but the receipt was not printed because the printer is unavailable, disconnected, or out of paper.\n\nPlease check printer connection or paper and retry.",
+                  "The sale is saved. Check whether the receipt came out before retrying. You can also retry from Paid Orders.",
                 ),
                 actions: [
                   TextButton(

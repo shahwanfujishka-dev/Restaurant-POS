@@ -1956,6 +1956,34 @@ CREATE TABLE orders (
     return null;
   }
 
+  static const _receiptJobPrefix = 'receipt_print_job:';
+
+  Future<Map<String, String>> loadUnconfirmedReceiptJobs() async {
+    final db = await database;
+    final rows = await db.query(
+      'app_settings',
+      where: 'key GLOB ?',
+      whereArgs: ['$_receiptJobPrefix*'],
+    );
+    return {
+      for (final row in rows)
+        (row['key'] as String).substring(_receiptJobPrefix.length):
+            row['value'] as String,
+    };
+  }
+
+  Future<void> saveUnconfirmedReceiptJob(String orderId, String payload) =>
+      saveSetting('$_receiptJobPrefix$orderId', payload);
+
+  Future<void> clearUnconfirmedReceiptJob(String orderId) async {
+    final db = await database;
+    await db.delete(
+      'app_settings',
+      where: 'key = ?',
+      whereArgs: ['$_receiptJobPrefix$orderId'],
+    );
+  }
+
   // --- Ledgers (Cash/Bank Accounts) ---
   Future<void> insertLedgers(
     List<Map<String, dynamic>> ledgers,

@@ -42,7 +42,8 @@ class PrintIssue {
   final DateTime at;
   final String? type;
   final String? address;
-  final List<int>? bytes; // null = nothing to resend (no printer assigned)
+  final List<int>? bytes;
+  final bool savedReceipt;
 
   PrintIssue({
     required this.kind,
@@ -52,9 +53,12 @@ class PrintIssue {
     this.type,
     this.address,
     this.bytes,
+    this.savedReceipt = false,
   });
 
-  bool get canRetry => bytes != null && address != null && type != null;
+  bool get canRetry =>
+      (bytes?.isNotEmpty ?? false) &&
+      (savedReceipt || (address != null && type != null));
 }
 
 /// One line to be drawn into an Arabic-capable raster strip.
@@ -173,6 +177,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   /// orderId -> print problems (drives the red "Not printed" badge).
   final printIssues = <String, List<PrintIssue>>{}.obs;
   final isRetryingPrint = false.obs;
+  final _receiptJobsInFlight = <String>{};
+  late final _savedReceiptJobs = _loadUnconfirmedReceiptJobs();
 
   final NetworkInfo _networkInfo = NetworkInfo();
 
@@ -183,6 +189,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
   String? _btConnectedAddress;
   String _btError = "";
+  String? get bluetoothConnectionError => _btError.isEmpty ? null : _btError;
 
   /// old address -> healed address (when a printer's id changed).
   final Map<String, String> _btAlias = {};
@@ -198,9 +205,47 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   final Set<String> _btSeen = {};
   Future<List<BluetoothInfo>>? _bluetoothDiscovery;
 
+  static const _macPrinter = MethodChannel('restaurant_pos/macos_printer');
+
   Future<List<BluetoothInfo>> _discoverBluetoothPrinters() =>
-      _bluetoothDiscovery ??= PrintBluetoothThermal.pairedBluetooths
+      _bluetoothDiscovery ??= _scanBluetooth()
           .whenComplete(() => _bluetoothDiscovery = null);
+
+  Future<List<BluetoothInfo>> _scanBluetooth() async {
+    if (!Platform.isMacOS) return PrintBluetoothThermal.pairedBluetooths;
+    final devices = await _macPrinter.invokeListMethod<Map>('pairedbluetooths') ?? [];
+    return [
+      for (final device in devices)
+        BluetoothInfo(name: device['name'] as String, macAdress: device['id'] as String),
+    ];
+  }
+
+  Future<bool> _bluetoothConnected() async => Platform.isMacOS
+      ? await _macPrinter.invokeMethod<bool>('connectionstatus') ?? false
+      : PrintBluetoothThermal.connectionStatus;
+
+  Future<void> _disconnectBluetooth() async {
+    if (Platform.isMacOS) {
+      await _macPrinter.invokeMethod<bool>('disconnect');
+    } else {
+      await PrintBluetoothThermal.disconnect;
+    }
+  }
+
+  Future<bool> _connectBluetooth(String address) async {
+    if (!Platform.isMacOS) {
+      return PrintBluetoothThermal.connect(macPrinterAddress: address);
+    }
+    try {
+      return await _macPrinter.invokeMethod<bool>('connect', address) ?? false;
+    } on PlatformException catch (error) {
+      debugPrint('Bluetooth connect [${error.code}]: ${error.message}'
+          '${error.details == null ? '' : ' (${error.details})'}');
+      if (error.code == 'permission_denied' || error.code == 'bluetooth_off') rethrow;
+      _btError = error.message ?? 'The Mac could not connect to the printer.';
+      return false;
+    }
+  }
 
   /// KOT de-duplication (must live on the class, not inside printKOT).
   final Map<String, DateTime> _lastKotPrint = {};
@@ -252,6 +297,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     _initWifi();
     _loadPaperSetting();
     unawaited(_initializeSavedPrinters());
+    unawaited(_savedReceiptJobs);
     unawaited(scanBluetoothPrinters());
     unawaited(scanWifiPrinters());
   }
@@ -328,22 +374,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     }
   }
 
-  bool _isPrintableChar(int r) =>
-      r <= 0xFF || // ASCII + Latin-1 (native ESC/POS path)
-          (r >= 0x0600 && r <= 0x06FF) || // Arabic (raster path)
-          (r >= 0x0750 && r <= 0x077F) ||
-          (r >= 0xFB50 && r <= 0xFDFF) ||
-          (r >= 0xFE70 && r <= 0xFEFF) ||
-          r == 0x200E || r == 0x200F; // LRM / RLM
-
-  /// Returns the first text that contains a character the printer can't print.
-  String? firstUnprintableText(Iterable<String> texts) {
-    for (final t in texts) {
-      if (t.runes.any((r) => !_isPrintableChar(r))) return t;
-    }
-    return null;
-  }
-
   // ──────────────────────────────────────────────────────────────────────
   // Print issues (badge / retry)
   // ──────────────────────────────────────────────────────────────────────
@@ -370,25 +400,92 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
   void clearPrintIssues(String orderId) => printIssues.remove(orderId);
 
+  Future<void> dismissPrintIssues(String orderId) async {
+    await _savedReceiptJobs;
+    if (isRetryingPrint.value || !_receiptJobsInFlight.add(orderId)) return;
+    try {
+      if (printIssues[orderId]?.any((issue) => issue.savedReceipt) ?? false) {
+        await _clearSavedReceiptJob(orderId);
+      }
+      clearPrintIssues(orderId);
+    } finally {
+      _receiptJobsInFlight.remove(orderId);
+    }
+  }
+
+  Future<void> _loadUnconfirmedReceiptJobs() async {
+    try {
+      final jobs = await DatabaseHelper.instance.loadUnconfirmedReceiptJobs();
+      for (final entry in jobs.entries) {
+        try {
+          final data = jsonDecode(entry.value) as Map<String, dynamic>;
+          _addIssue(entry.key, PrintIssue(
+            kind: 'RECEIPT',
+            target: data['target'] as String,
+            message: data['message'] as String,
+            at: DateTime.parse(data['at'] as String),
+            type: data['type'] as String,
+            address: data['address'] as String,
+            bytes: base64Decode(data['bytes'] as String),
+            savedReceipt: true,
+          ));
+        } catch (error) {
+          log('Could not read saved receipt job', error: error);
+        }
+      }
+    } catch (error, stackTrace) {
+      log('Could not load receipt jobs', error: error, stackTrace: stackTrace);
+    }
+  }
+
+  Future<void> _saveReceiptJob(String orderId, PrintIssue issue) async {
+    try {
+      await DatabaseHelper.instance.saveUnconfirmedReceiptJob(orderId, jsonEncode({
+        'target': issue.target,
+        'message': issue.message,
+        'at': issue.at.toIso8601String(),
+        'type': issue.type,
+        'address': issue.address,
+        'bytes': base64Encode(issue.bytes!),
+      }));
+    } catch (error, stackTrace) {
+      log('Could not save receipt job', error: error, stackTrace: stackTrace);
+    }
+  }
+
+  Future<void> _clearSavedReceiptJob(String orderId) async {
+    try {
+      await DatabaseHelper.instance.clearUnconfirmedReceiptJob(orderId);
+    } catch (error, stackTrace) {
+      log('Could not clear receipt job', error: error, stackTrace: stackTrace);
+    }
+  }
+
   /// Resends only the failed jobs. Empty list = everything printed.
   Future<List<({String target, String error})>> retryPrintIssues(
       String orderId,
       ) async {
+    if (isRetryingPrint.value || !_receiptJobsInFlight.add(orderId)) {
+      return [(target: 'Printer', error: 'A print is already in progress.')];
+    }
     isRetryingPrint.value = true;
     final failures = <({String target, String error})>[];
     try {
       final remaining = <PrintIssue>[];
+      await _savedReceiptJobs;
       for (final i in List.of(printIssues[orderId] ?? <PrintIssue>[])) {
         if (!i.canRetry) {
           remaining.add(i);
           continue;
         }
-        final r = await _sendBytesDetailed(
-          type: i.type!,
-          address: i.address!,
-          bytes: i.bytes!,
-          tag: 'RETRY ${i.kind}',
-        );
+        final r = i.savedReceipt
+            ? await _sendTrackedReceipt(orderId, i)
+            : await _sendBytesDetailed(
+                type: i.type!,
+                address: i.address!,
+                bytes: i.bytes!,
+                tag: 'RETRY ${i.kind}',
+              );
         if (!r.ok) {
           failures.add((target: i.target, error: r.error));
           // keep the latest reason on the issue itself
@@ -401,6 +498,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
               type: i.type,
               address: i.address,
               bytes: i.bytes,
+              savedReceipt: i.savedReceipt,
             ),
           );
         }
@@ -411,6 +509,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         printIssues[orderId] = remaining;
       }
     } finally {
+      _receiptJobsInFlight.remove(orderId);
       isRetryingPrint.value = false;
     }
     return failures;
@@ -424,13 +523,10 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     required String address,
     required String name,
     required List<int> bytes,
-    bool clearOnSuccess = false,
     String? error,
+    bool savedReceipt = false,
   }) {
-    if (ok) {
-      if (clearOnSuccess) clearPrintIssues(orderId);
-      return;
-    }
+    if (ok) return;
     final target = name.isNotEmpty ? name : address;
     _addIssue(
       orderId,
@@ -442,6 +538,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         type: type,
         address: address,
         bytes: bytes,
+        savedReceipt: savedReceipt,
       ),
     );
   }
@@ -571,15 +668,19 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         _btError = "Allow Nearby devices access in Printers to connect.";
         return false;
       }
-      final connected = await PrintBluetoothThermal.connectionStatus;
+      final discovery = _bluetoothDiscovery;
+      if (Platform.isMacOS && discovery != null) await discovery;
+      final connected = await _bluetoothConnected();
       if (connected &&
           _btConnectedAddress == _bluetoothAddressKey(address) &&
           !reconnect) {
         return true;
       }
       if (connected) {
-        await PrintBluetoothThermal.disconnect;
-        await Future.delayed(const Duration(milliseconds: 200));
+        await _disconnectBluetooth();
+        if (!Platform.isMacOS) {
+          await Future.delayed(const Duration(milliseconds: 200));
+        }
       }
       _btConnectedAddress = null;
 
@@ -599,45 +700,57 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       // Discover only if the lookup fails, or when iOS needs a scan first.
       final needsScan = !Platform.isAndroid &&
           !_btSeen.contains(_bluetoothAddressKey(address));
-      final trySavedAddress = Platform.isMacOS && needsScan;
-      final attempts = trySavedAddress && retries < 2 ? 2 : retries;
+      final trySavedAddress = Platform.isMacOS;
+      final attempts = trySavedAddress ? 2 : retries;
       for (var i = 0; i < attempts; i++) {
-        if (i > 0 || (needsScan && !trySavedAddress)) {
-          final found = await _findBtAddress(address, name);
-          if (found == null) {
+        var candidate = address;
+        if (!Platform.isAndroid && (i > 0 || (needsScan && !trySavedAddress))) {
+          final found = await _findBtAddress(address, name ?? _nameForAddress(address));
+          if (found != null) {
+            candidate = found;
+          } else if (!trySavedAddress) {
             _btError =
-            "Printer not found nearby. Switch it on, keep it close, "
+                "Printer not found nearby. Switch it on, keep it close, "
                 "and make sure no other device is connected to it.";
             await Future.delayed(const Duration(milliseconds: 500));
             continue;
-          }
-          if (found != address) {
-            await _healAddress(address, found);
-            address = found;
+          } else {
+            // A known Mac peripheral can be reachable even when this scan
+            // receives no advertisement from it.
+            debugPrint('Bluetooth scan did not find the printer. Retrying its saved Mac ID.');
           }
         }
 
-        final ok = await PrintBluetoothThermal.connect(
-          macPrinterAddress: address,
-        );
+        final ok = await _connectBluetooth(candidate);
         if (ok) {
-          final connectedKey = _bluetoothAddressKey(address);
+          if (candidate != address) {
+            try {
+              await _healAddress(address, candidate);
+            } catch (error) {
+              log('Could not save updated Bluetooth printer address', error: error);
+            }
+          }
+          final connectedKey = _bluetoothAddressKey(candidate);
           _btConnectedAddress = connectedKey;
+          _btError = '';
           _btSeen.add(connectedKey);
           _btLastUsed = DateTime.now();
           return true;
         }
-        _btError = "Connect failed for ${name ?? address}";
-        if (await PrintBluetoothThermal.connectionStatus) {
-          await PrintBluetoothThermal.disconnect;
+        if (_btError.isEmpty || !Platform.isMacOS) {
+          _btError = 'Connect failed for ${name ?? address}';
+        }
+        if (await _bluetoothConnected()) {
+          await _disconnectBluetooth();
         }
         if (i + 1 < attempts && !trySavedAddress) {
           await Future.delayed(const Duration(milliseconds: 600));
         }
       }
+      _btSeen.remove(_bluetoothAddressKey(address));
       return false;
     } catch (e) {
-      _btError = "$e";
+      _btError = e is PlatformException ? e.message ?? e.code : '$e';
       debugPrint("BT ensure connect error: $e");
       _btConnectedAddress = null;
       return false;
@@ -987,19 +1100,17 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
             retries: forOrder ? (Platform.isAndroid ? 2 : 1) : 3,
           );
         });
-        isConnected = forOrder
-            ? await check.timeout(
-                needsDiscovery ? _btDiscoveryTimeout : _btPrintTimeout,
-                onTimeout: () {
-                  expired = true;
-                  debugPrint(
-                    'Order printer preflight timed out for '
-                    '${printer.name.isEmpty ? printer.address : printer.name}.',
-                  );
-                  return false;
-                },
-              )
-            : await check;
+        isConnected = await check.timeout(
+          Platform.isMacOS
+              ? const Duration(seconds: 24)
+              : (needsDiscovery || !forOrder ? _btDiscoveryTimeout : _btPrintTimeout),
+          onTimeout: () {
+            expired = true;
+            _btError = 'The Bluetooth connection check timed out.';
+            debugPrint('Printer connection check timed out for ${printer.name}.');
+            return false;
+          },
+        );
         if (!isConnected && !expired && _btError.isNotEmpty) {
           debugPrint('Bluetooth printer preflight failed: $_btError');
         }
@@ -1458,6 +1569,12 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
   Future<bool> _btWrite(List<int> bytes, bool Function() expired) async {
     try {
+      if (Platform.isMacOS) {
+        if (expired()) return false;
+        return await _macPrinter.invokeMethod<bool>(
+          'writebytes', Uint8List.fromList(bytes),
+        ) ?? false;
+      }
       for (var i = 0; i < bytes.length; i += _btChunk) {
         if (expired()) return false;
         final end = (i + _btChunk < bytes.length) ? i + _btChunk : bytes.length;
@@ -1508,7 +1625,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         );
       }
 
-      if (!Platform.isAndroid && _btLastUsed != lastUsed) {
+      if (!Platform.isAndroid && !Platform.isMacOS && _btLastUsed != lastUsed) {
         await Future.delayed(const Duration(seconds: 1));
       }
 
@@ -1517,7 +1634,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       final writeStarted = timing.elapsedMilliseconds;
       final written = await _btWrite(bytes, () => expired);
       final stillConnected =
-          written && await PrintBluetoothThermal.connectionStatus;
+          written && await _bluetoothConnected();
       debugPrint(
         '[Printer timing] Bluetooth queue=${queuedMs}ms '
         'connection=${connectionMs}ms '
@@ -1531,15 +1648,17 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
       _btConnectedAddress = null;
       _btSeen.remove(resolvedAddress.toUpperCase());
-      await PrintBluetoothThermal.disconnect;
+      await _disconnectBluetooth();
       return (
         ok: false,
-        error: 'Printer stopped accepting data. Check power, connection, and paper.',
+        error: 'Print status unknown. Check the printer before retrying.',
       );
     }).timeout(
-      needsDiscovery
+      Platform.isMacOS
+          ? const Duration(seconds: 44)
+          : needsDiscovery
           ? _btDiscoveryPrintTimeout
-          : (Platform.isMacOS || Platform.isIOS)
+          : Platform.isIOS
           ? _btApplePrintTimeout
           : _btPrintTimeout,
       onTimeout: () {
@@ -1613,6 +1732,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       // Bluetooth (default)
       final result = await _btSend(address, bytes);
       printerConnections[(type, address)] = result.ok;
+      if (!result.ok) debugPrint('[$tag] Bluetooth print failed: ${result.error}');
       return result;
     } catch (e, s) {
       printerConnections[(type, address)] = false;
@@ -1722,6 +1842,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     c.drawRect(Rect.fromLTWH(0, 0, w, h.toDouble()), Paint()..color = Colors.white);
     for (final (p, o) in items) {
       p.paint(c, o);
+      p.dispose();
     }
     for (final r in rules) {
       c.drawLine(
@@ -1816,11 +1937,12 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   ];
 
   /// Cached single-line strip.
-  Future<List<int>> _strip(_L l) async {
-    final key = '${l.cacheKey}|$_dots';
+  Future<List<int>> _strip(_L l, {bool bufferedGraphics = false}) async {
+    final key = '${l.cacheKey}|$_dots|$bufferedGraphics';
     final hit = _stripCache[key];
     if (hit != null) return hit;
-    final r = await _renderRaster([l]);
+    final r = await _renderRaster([l], bufferedGraphics: bufferedGraphics);
+    if (r.isEmpty) return r;
     if (_stripCache.length > 300) _stripCache.clear();
     return _stripCache[key] = r;
   }
@@ -1887,7 +2009,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       if (!receiptHeader) return _printStrip(g, line);
       return [
         ...g.setStyles(const PosStyles(align: PosAlign.left)),
-        ...await _renderRaster([line], bufferedGraphics: true),
+        ...await _strip(line, bufferedGraphics: true),
       ];
     }
     return g.text(
@@ -1907,9 +2029,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     int nameW,
     List<PosColumn> rest, {
     bool bold = false,
-    bool forceRaster = false,
   }) async {
-    if (forceRaster || _needsRaster(name) || rest.any((c) => _needsRaster(c.text))) {
+    if (_needsRaster(name) || rest.any((c) => _needsRaster(c.text))) {
       TextAlign al(PosColumn c) => c.styles.align == PosAlign.right
           ? TextAlign.right
           : c.styles.align == PosAlign.center
@@ -2030,6 +2151,47 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   // ──────────────────────────────────────────────────────────────────────
   // RECEIPT / BILL
   // ──────────────────────────────────────────────────────────────────────
+  Future<({bool ok, String error})> _sendTrackedReceipt(
+    String orderId,
+    PrintIssue job,
+  ) async {
+    final assignment = effectiveReceiptAssignment;
+    final address = assignment?.printerAddress.value ?? '';
+    final assignedType = assignment?.printerType.value ?? '';
+    final type = assignedType.isEmpty ? 'bluetooth' : assignedType;
+    await _saveReceiptJob(orderId, PrintIssue(
+      kind: 'RECEIPT',
+      target: job.target,
+      message: 'Print status unknown. Check the printer before retrying.',
+      at: DateTime.now(),
+      type: type,
+      address: address,
+      bytes: job.bytes,
+    ));
+    final result = address.isEmpty
+        ? (ok: false, error: 'Assign a receipt printer in Printers, then retry.')
+        : await _sendBytesDetailed(
+            type: type,
+            address: address,
+            bytes: job.bytes!,
+            tag: 'RECEIPT',
+          );
+    if (result.ok) {
+      await _clearSavedReceiptJob(orderId);
+    } else {
+      await _saveReceiptJob(orderId, PrintIssue(
+        kind: job.kind,
+        target: job.target,
+        message: result.error,
+        at: job.at,
+        type: job.type,
+        address: job.address,
+        bytes: job.bytes,
+      ));
+    }
+    return result;
+  }
+
   /// Returns true if the job was sent to the printer.
   /// [received] and [change] are kept for call-site compatibility.
   Future<bool> printReceipt(
@@ -2044,11 +2206,17 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         double? netTotalOverride,
         bool? isSale,
         List<double> splitShares = const [],
+        bool? trackSettlementReceipt,
       }) async {
+    if (!_receiptJobsInFlight.add(order.id)) return false;
     try {
+      final trackReceipt = trackSettlementReceipt ??
+          (!isBill && order.status.value == OrderStatus.paid);
+      if (trackReceipt) await _savedReceiptJobs;
       final assignment = effectiveReceiptAssignment;
-      final address = assignment?.printerAddress.value ?? "";
-      if (assignment == null || address.isEmpty) {
+      final address = assignment?.printerAddress.value ?? '';
+      final printerName = assignment?.printerName.value ?? 'Receipt Printer';
+      if (address.isEmpty && !trackReceipt) {
         _trackJob(
           orderId: order.id,
           kind: 'RECEIPT',
@@ -2061,9 +2229,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         showSafeSnackbar("Receipt not printed", "No receipt printer assigned.");
         return false;
       }
-      final type = assignment.printerType.value.isEmpty
-          ? 'bluetooth'
-          : assignment.printerType.value;
+      final printerType = assignment?.printerType.value ?? '';
+      final type = printerType.isEmpty ? 'bluetooth' : printerType;
       final profile = await _getProfile();
 
       final bool reserveNumber = isBill &&
@@ -2095,21 +2262,33 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         splitShares: splitShares,
       );
 
-      final r = await _sendBytesDetailed(
-        type: type,
-        address: address,
-        bytes: bytes,
-        tag: isBill ? 'BILL' : 'RECEIPT',
-      );
+      final r = trackReceipt
+          ? await _sendTrackedReceipt(order.id, PrintIssue(
+              kind: 'RECEIPT',
+              target: printerName,
+              message: 'Print status unknown. Check the printer before retrying.',
+              at: DateTime.now(),
+              type: type,
+              address: address,
+              bytes: bytes,
+            ))
+          : await _sendBytesDetailed(
+              type: type,
+              address: address,
+              bytes: bytes,
+              tag: isBill ? 'BILL' : 'RECEIPT',
+            );
+      if (r.ok) _dropKind(order.id, 'RECEIPT');
       _trackJob(
         orderId: order.id,
         kind: 'RECEIPT',
         ok: r.ok,
         type: type,
         address: address,
-        name: assignment.printerName.value,
+        name: printerName,
         bytes: bytes,
-        clearOnSuccess: true,
+        error: r.error,
+        savedReceipt: trackReceipt,
       );
       if (!r.ok) showSafeSnackbar("Receipt not printed", r.error);
       return r.ok;
@@ -2126,6 +2305,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       );
       showSafeSnackbar("Receipt not printed", "$e");
       return false;
+    } finally {
+      _receiptJobsInFlight.remove(order.id);
     }
   }
 
@@ -2891,9 +3072,9 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       );
     }
 
-    // A full, successful manual reprint clears old KOT marks and any other print issues.
+    // A kitchen reprint only resolves kitchen print issues.
     if (unrouted.isEmpty && failedPrinters.isEmpty && status == "Original") {
-      clearPrintIssues(order.id);
+      _dropKind(order.id, 'KOT');
     }
 
     if (unrouted.isNotEmpty || failedPrinters.isNotEmpty) {
@@ -2972,7 +3153,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       );
     }
 
-    // Use native rows on mobile to keep ASCII items out of the raster stream.
     Future<List<int>> itemRow(String name, String quantity, {bool bold = false}) {
       return _nameRow(
         g,
@@ -2986,7 +3166,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           ),
         ],
         bold: bold,
-        forceRaster: !Platform.isAndroid && !Platform.isIOS,
       );
     }
 

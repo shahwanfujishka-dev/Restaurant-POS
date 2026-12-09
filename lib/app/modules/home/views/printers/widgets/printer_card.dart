@@ -24,7 +24,7 @@ class PrintIssueBadge extends StatelessWidget {
       context: ctx,
       builder: (d) => AlertDialog(
         icon: const Icon(Icons.print_disabled, color: Colors.red, size: 36),
-        title: Text('printer_not_reachable'.tr),
+        title: Text('print_problems'.tr),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -43,8 +43,6 @@ class PrintIssueBadge extends StatelessWidget {
                   ],
                 ),
               ),
-            const SizedBox(height: 4),
-            Text('printer_not_found_msg'.tr),
           ],
         ),
         actions: [
@@ -87,7 +85,7 @@ class PrintIssueBadge extends StatelessWidget {
               if (!compact) ...[
                 const SizedBox(width: 4),
                 Text(
-                  'not_printed'.tr,
+                  'print_problems'.tr,
                   style: const TextStyle(
                     fontSize: 11,
                     color: Colors.red,
@@ -122,10 +120,12 @@ class PrintIssueBadge extends StatelessWidget {
           ),
           actions: [
             TextButton(
-              onPressed: () {
-                c.clearPrintIssues(orderId);
-                Navigator.pop(ctx);
-              },
+              onPressed: c.isRetryingPrint.value
+                  ? null
+                  : () async {
+                      await c.dismissPrintIssues(orderId);
+                      if (ctx.mounted) Navigator.pop(ctx);
+                    },
               child: Text('dismiss'.tr),
             ),
             if (issues.any((i) => i.canRetry))

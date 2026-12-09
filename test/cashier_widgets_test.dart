@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:get/get.dart';
 import 'package:restaurant_pos/app/modules/home/views/cashier/widgets/cashier_widgets.dart';
 import 'package:restaurant_pos/app/theme/app_theme.dart';
@@ -19,6 +20,46 @@ void main() {
       final input = TextEditingValue(text: text);
       expect(formatter.formatEditUpdate(previous, input), previous);
     }
+  });
+
+  testWidgets('credit customer picker lists and searches available accounts', (
+    tester,
+  ) async {
+    final customers = <Map<String, dynamic>>[
+      {'name': 'North Cafe', 'mobile': '5550101', 'ledger_id': 11},
+      {'name': 'South Cafe', 'mobile': '5550102', 'ledger_id': 12},
+    ].obs;
+    final selected = Rxn<Map<String, dynamic>>();
+    await tester.pumpWidget(
+      ScreenUtilInit(
+        builder: (_, _) => GetMaterialApp(
+          home: Scaffold(
+            body: TextButton(
+              onPressed: () => CashierWidgets.showCustomerSearch(
+                selected,
+                customers,
+                (customer) => selected.value = customer,
+                AppColors.light,
+                emptyMessage: 'checkout_no_credit_customers',
+              ),
+              child: const Text('Credit'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Credit'));
+    await tester.pumpAndSettle();
+    expect(find.text('North Cafe'), findsOneWidget);
+    expect(find.text('South Cafe'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '5550102');
+    await tester.pumpAndSettle();
+    expect(find.text('North Cafe'), findsNothing);
+    await tester.tap(find.text('South Cafe'));
+    await tester.pumpAndSettle();
+    expect(selected.value?['ledger_id'], 12);
   });
 
   for (final width in [320.0, 800.0]) {

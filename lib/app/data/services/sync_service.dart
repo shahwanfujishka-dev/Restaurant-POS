@@ -191,7 +191,10 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     String createStr,
   ) async {
     final String uuid = order['uuid'];
-    if (await _dbHelper.isRecoveredOrderHeld(uuid)) return null;
+    if (await _dbHelper.isRecoveredOrderHeld(uuid)) {
+      log('SyncService: Live order $uuid skipped (recovery hold).');
+      return null;
+    }
     final create = Map<String, dynamic>.from(jsonDecode(createStr));
     create['is_pos_edit'] = false;
     create['client_uuid'] = uuid;
@@ -227,7 +230,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         .firstWhere((s) => s.isNotEmpty, orElse: () => '');
 
     if (serverId.isEmpty || serverId == '0') {
-      log("SyncService: ⚠️ Step 1 returned no serverId, will retry");
+      await _reportOrderRejection(order, create, const {
+        'msg': 'The live server did not return an order ID after creation.',
+      });
       return null;
     }
     final step1 = {
@@ -441,16 +446,30 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   }
 
   Future<void> syncPendingOrders() async {
-    if (!AppState.isLoggedIn ||
-        AppState.isChangingUser ||
-        isSyncing.value ||
-        (DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client)) {
+    if (!AppState.isLoggedIn || AppState.isChangingUser) {
+      log('SyncService: Live order sync skipped (no stable login session).');
+      return;
+    }
+    if (DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client) {
+      log('SyncService: Live order sync skipped (local client; upload runs on host).');
+      return;
+    }
+    if (isSyncing.value) {
+      log('SyncService: Live order sync skipped (another sync is running).');
       return;
     }
     isSyncing.value = true;
     try {
       // ── PASS 1: create on server in PLACEMENT order (decides SO numbers) ──
       final all = await _dbHelper.getUnsyncedOrders();
+      log('SyncService: Live order sync found ${all.length} pending local orders.');
+      for (final order in all) {
+        log(
+          'SyncService: Live order queued uuid=${order['uuid']} '
+          'reference=${order['branch_inv']} invoice=${order['inv_no']} '
+          'serverId=${order['server_id']} status=${order['status']}.',
+        );
+      }
       final pendingIds = all.map((order) => order['uuid']).toSet();
       orderSyncIssues.removeWhere((uuid, _) => !pendingIds.contains(uuid));
       final byPlaced = List<Map<String, dynamic>>.from(all)
@@ -475,7 +494,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
             }
           } catch (error) {
             attempted.add(uuid);
-            log("SyncService: Failed to create order $uuid: $error");
+            await _reportUploadFailure(o, error);
           }
         } else {
           attempted.add(uuid);
@@ -494,6 +513,12 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       for (final p in unsyncedPayments) {
         await _syncPayment(p);
       }
+      final pendingOrders = await _dbHelper.getUnsyncedOrdersCount();
+      final pendingPayments = await _dbHelper.getUnsyncedPaymentsCount();
+      log(
+        'SyncService: Live order sync finished with $pendingOrders orders '
+        'and $pendingPayments payments still pending.',
+      );
       try {
         await _dbHelper.clearAcknowledgedOrderBackups();
       } catch (error, stackTrace) {
@@ -509,6 +534,23 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     } finally {
       isSyncing.value = false;
     }
+  }
+
+  Future<void> _reportUploadFailure(
+    Map<String, dynamic> order,
+    Object error,
+  ) async {
+    final status = error is DioException ? error.response?.statusCode : null;
+    final details = error is DioException
+        ? status == null ? error.type.name : 'HTTP $status'
+        : error.runtimeType.toString();
+    log("SyncService: Upload failed for ${order['uuid']} ($details)");
+    final reason = status != null
+        ? 'The live server returned HTTP $status during upload.'
+        : error is DioException
+            ? 'The live upload request failed ($details).'
+            : 'The queued order could not be uploaded ($details).';
+    await _reportOrderRejection(order, const {}, {'msg': reason});
   }
 
   Future<void> _reportOrderRejection(
@@ -1378,7 +1420,13 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     // ── STEP 2: update_sales_order (settle) ──
     final int sqId = int.tryParse(step1['sq_id'].toString()) ?? 0;
     final int sqInv = int.tryParse(step1['inv_no'].toString()) ?? 0;
-    if (sqId == 0 || sqInv == 0) return;
+    if (sqId == 0 || sqInv == 0) {
+      await _reportOrderRejection(order, settle, const {
+        'msg': 'The live server assigned an incomplete order reference. '
+            'The order is still pending settlement.',
+      });
+      return;
+    }
 
     // Map server sub ids onto the settle items: prd | is_addon | parent prd
     final List subs = (step1['subs'] as List?) ?? [];
@@ -1444,11 +1492,17 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       await _reportOrderRejection(order, body, msg2);
       return;
     }
-    final preview2 =
+    final rawPreview =
         (msg2 is Map ? msg2['preview'] : null) ??
         (d2 is Map ? d2['preview'] : null);
-    if (preview2 is! Map &&
-        _safeInt(msg2 is Map ? msg2['status'] : null) != 1) {
+    final preview2 = rawPreview is Map ? rawPreview : null;
+    if (d2 is! Map ||
+        d2['success'] == false ||
+        (preview2 == null &&
+            _safeInt(msg2 is Map ? msg2['status'] : null) != 1)) {
+      await _reportOrderRejection(order, body, const {
+        'msg': 'The live server did not confirm settlement.',
+      });
       return;
     }
     final String? finalBranch =
@@ -1473,8 +1527,14 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
   Future<void> _syncOrder(Map<String, dynamic> order) async {
     final String uuid = order['uuid'];
-    if (await _dbHelper.isRecoveredOrderHeld(uuid)) return;
-    if (!_inFlight.add(uuid)) return; // already syncing this order
+    if (await _dbHelper.isRecoveredOrderHeld(uuid)) {
+      log('SyncService: Live order $uuid skipped (recovery hold).');
+      return;
+    }
+    if (!_inFlight.add(uuid)) {
+      log('SyncService: Live order $uuid skipped (upload already running).');
+      return;
+    }
 
     try {
       final String? payloadStr = order['payload'];
@@ -1547,41 +1607,42 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         log(
           "SyncService: [PAYLOAD CHECK] Order $uuid contains ${items.length} items.",
         );
-        for (int i = 0; i < items.length; i++) {
-          log(
-            "  - Item #$i: ${items[i]['prd_name']} | Qty: ${items[i]['salesub_qty']} | Rate: ${items[i]['salesub_rate']}",
-          );
-        }
       } else {
         log(
           "SyncService: ⚠️ WARNING! No sale_items found in payload for $uuid",
         );
       }
 
-      // Repair edit payload using values stored on the row
-      if (isEdit && _safeInt(payload['sq_inv_no']) == 0) {
-        final int inv = _safeInt(order['inv_no']);
-        final int sid = int.tryParse(serverIdInDb) ?? 0;
+      // Use the assigned live identity when the queued edit lacks it.
+      if (isRealServerOrder) {
+        final inv = _safeInt(order['inv_no']);
+        final sid = _safeInt(serverIdInDb);
         if (inv > 0 && sid > 0) {
-          payload['sq_inv_no'] = inv;
-          final rt = Map<String, dynamic>.from(payload['res_table'] ?? {});
-          final List pt = (rt['processing_table'] as List?) ?? [];
-          final Map<String, dynamic> first = pt.isNotEmpty
-              ? Map<String, dynamic>.from(pt.first)
-              : {};
-          rt['processing_table'] = [
-            {
-              ...first,
-              'sq_id': sid,
-              'sq_inv_no': inv,
-              'sales_odr_branch_inv':
-                  order['branch_inv'] ?? payload['branch_ref_no'],
-            },
-          ];
-          payload['res_table'] = rt;
-          log(
-            "SyncService: Repaired edit payload for $uuid → sq_id $sid, inv $inv",
-          );
+          final missingInvoice = _safeInt(payload['sq_inv_no']) == 0;
+          if (missingInvoice) payload['sq_inv_no'] = inv;
+          final table = Map<String, dynamic>.from(payload['res_table'] ?? {});
+          final processing = (table['processing_table'] as List?) ?? [];
+          if (processing.isEmpty || missingInvoice) {
+            table['processing_table'] = [
+              {
+                'rt_id': table['rt_id'],
+                'rt_area_id': table['rt_area_id'],
+                'rt_name': table['rt_name'],
+                'rt_seat_count': table['rt_seat_count'],
+                'rt_status': 1,
+                'prcgrp_id': table['prcgrp_id'],
+                'total_amount': payload['sq_total'],
+                if (processing.isNotEmpty)
+                  ...Map<String, dynamic>.from(processing.first),
+                'sq_id': sid,
+                'sq_inv_no': inv,
+                'sales_odr_branch_inv':
+                    order['branch_inv'] ?? payload['branch_ref_no'],
+              },
+              ...processing.skip(1),
+            ];
+            payload['res_table'] = table;
+          }
         }
       }
 
@@ -1591,31 +1652,27 @@ class SyncService extends GetxService with WidgetsBindingObserver {
             (payload['res_table']?['processing_table'] as List?) ?? [];
 
         if (sqInvNo == 0 || processingTable.isEmpty) {
-          log(
-            "SyncService: ⚠️ Skipping edit $uuid — invalid payload. NOT marking as synced.",
-          );
+          await _reportOrderRejection(order, payload, const {
+            'msg': 'The queued edit is missing its live invoice or table details.',
+          });
           return;
         }
 
         final ok = await _fillSubIdsFromServer(payload);
         if (!ok) {
-          log(
-            "SyncService: Could not resolve sub ids for $uuid, skipping this round.",
-          );
+          await _reportOrderRejection(order, payload, const {
+            'msg': 'Could not load the live order items needed to upload this edit.',
+          });
           return;
         }
       }
 
-      log("SyncService: About to POST ${payload.length} fields to $endpoint");
-      log(
-        "SyncService: Full payload sale_items: ${jsonEncode(payload['sale_items'])}",
-      );
+      log("SyncService: Posting order $uuid to $endpoint");
       final response = await _apiService.post(endpoint, data: payload);
 
       if (response.statusCode == 200) {
         dynamic data = response.data;
         if (data is String) data = jsonDecode(data);
-        log("SyncService: RAW response → $data");
 
         if (data is Map && data['message'] is Map) {
           final msg = data['message'] as Map;
@@ -1628,14 +1685,18 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
         if (data is Map) {
           final message = data['message'];
-          final preview =
+          final rawPreview =
               (message is Map ? message['preview'] : null) ?? data['preview'];
+          final preview = rawPreview is Map ? rawPreview : null;
+          final status = message is Map ? message['status'] : null;
+          final editAcknowledged = isEdit && _safeInt(status) == 1;
 
           final String serverId =
               preview?['sq_id']?.toString() ??
               preview?['sales_odr_id']?.toString() ??
               data['id']?.toString() ??
               data['sales_odr_id']?.toString() ??
+              (editAcknowledged ? serverIdInDb : null) ??
               '';
 
           final String? invNo =
@@ -1649,7 +1710,10 @@ class SyncService extends GetxService with WidgetsBindingObserver {
               preview?['sales_odr_branch_inv']?.toString() ??
               data['sales_odr_branch_inv']?.toString();
 
-          if (serverId.isNotEmpty && serverId != '0') {
+          if (data['success'] != false &&
+              serverId.isNotEmpty &&
+              serverId != '0' &&
+              (!isEdit || serverId == serverIdInDb)) {
             final acknowledged = await _dbHelper.acknowledgeOrderUpload(
               order,
               serverId: serverId,
@@ -1665,16 +1729,15 @@ class SyncService extends GetxService with WidgetsBindingObserver {
             if (Get.isRegistered<OrdersController>()) {
               Get.find<OrdersController>().fetchOrdersSafely();
             }
-          } else {
-            log(
-              "SyncService: ⚠️ Server returned 200 but no serverId for $uuid — will retry",
-            );
-            log("SyncService: Response keys were: ${data.keys.toList()}");
+            return;
           }
         }
       }
-    } catch (e) {
-      log("SyncService: Failed to sync order $uuid: $e");
+      await _reportOrderRejection(order, payload, const {
+        'msg': 'The live server did not confirm the order upload.',
+      });
+    } catch (error) {
+      await _reportUploadFailure(order, error);
     } finally {
       _inFlight.remove(uuid);
     }

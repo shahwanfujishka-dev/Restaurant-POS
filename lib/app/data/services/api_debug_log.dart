@@ -72,13 +72,14 @@ abstract final class ApiDebugLog {
 
   static void _write(String event, String method, Uri uri, Object? body) {
     final endpoint = uri.hasAuthority ? '${uri.host}${uri.path}' : uri.path;
-    final query = uri.hasQuery
+    const includePayloads = bool.fromEnvironment('POS_LOG_API_PAYLOADS');
+    final query = includePayloads && uri.hasQuery
         ? '\nQuery: ${jsonEncode(_redact(uri.queryParametersAll))}'
         : '';
-    final message =
-        '[API] $event $method $endpoint$query\nBody: ${jsonEncode(_redact(_decode(body)))}';
-    developer.log(message, name: 'API');
-    debugPrint(message);
+    final payload = includePayloads
+        ? '\nBody: ${jsonEncode(_redact(_decode(body)))}'
+        : '';
+    developer.log('[API] $event $method $endpoint$query$payload', name: 'API');
   }
 
   static Object? _decode(Object? body) {

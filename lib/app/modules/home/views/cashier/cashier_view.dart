@@ -409,6 +409,19 @@ class _CashierViewState extends State<CashierView> {
     );
   }
 
+  void _selectPaymentMethod(String method, AppColors colors) {
+    controller.setPaymentMethod(method);
+    if (method == 'Credit') {
+      CashierWidgets.showCustomerSearch(
+        controller.selectedCustomer,
+        controller.creditCustomers,
+        controller.onCustomerSelected,
+        colors,
+        emptyMessage: 'checkout_no_credit_customers',
+      );
+    }
+  }
+
   Widget _customer(AppColors colors, {bool bare = false}) =>
       CashierWidgets.customerSection(
     controller.paymentMethod,
@@ -479,7 +492,7 @@ class _CashierViewState extends State<CashierView> {
           controller.paymentMethods,
           controller.paymentMethod,
           colors,
-          controller.setPaymentMethod,
+          (method) => _selectPaymentMethod(method, colors),
           compact: compact,
         )
       else
@@ -506,7 +519,9 @@ class _CashierViewState extends State<CashierView> {
                     color: method == currentMethod ? accent : colors.border,
                   ),
                   onSelected: (selected) {
-                    if (selected) controller.setPaymentMethod(method);
+                    if (selected || method == 'Credit') {
+                      _selectPaymentMethod(method, colors);
+                    }
                   },
                 ),
             ],
@@ -519,6 +534,8 @@ class _CashierViewState extends State<CashierView> {
         final showBank =
             method == 'Card' || method == 'Bank' || method == 'Multiple';
         final showDropdowns = showCash || showBank;
+        final creditCustomer =
+            method == 'Credit' ? controller.selectedCustomer.value : null;
         return AnimatedSize(
           duration: CashierWidgets.motion(context),
           alignment: Alignment.topCenter,
@@ -526,6 +543,17 @@ class _CashierViewState extends State<CashierView> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (method == 'Credit') ...[
+                CashierWidgets.minimalCustomerSelector(
+                  controller.selectedCustomer,
+                  controller.creditCustomers,
+                  controller.onCustomerSelected,
+                  colors,
+                  emptyMessage: 'checkout_no_credit_customers',
+                ),
+                if (creditCustomer != null)
+                  _creditCustomerDetails(creditCustomer, colors),
+              ],
               if (showDropdowns) ...[
                 if (showCash)
                   CashierWidgets.minimalDropdown(
@@ -619,6 +647,46 @@ class _CashierViewState extends State<CashierView> {
       }),
     ],
   );
+
+  Widget _creditCustomerDetails(
+    Map<String, dynamic> customer,
+    AppColors colors,
+  ) {
+    final details = {
+      'mobile': customer['mobile'],
+      'address': customer['address'] ?? customer['cust_home_addr'],
+      AppState.cmpTaxType == 1 ? 'vat' : 'gstin': customer['vat_no'],
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final detail in details.entries)
+          if ((detail.value?.toString().trim() ?? '').isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Text(
+                      detail.key.tr,
+                      style: TextStyle(color: colors.subtext),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: Text(
+                      detail.value.toString().trim(),
+                      style: TextStyle(color: colors.text),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+      ],
+    );
+  }
 
   Widget _cashEntry(AppColors colors) =>
       CashierWidgets.cashEntry(
