@@ -557,7 +557,7 @@ class _OrderCard extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (!busy && !kDebugMode)
+                  if (!busy && Get.isRegistered<PrinterController>())
                     PrintIssueBadge(orderId: order.id, compact: true),
                   if (!busy && canPay)
                     FilledButton(
@@ -724,7 +724,7 @@ class _OrderDetails extends StatelessWidget {
                           _Age(controller: controller, order: current),
                         if (current.isUnsynced)
                           _Chip('pending_sync'.tr, color: _warning(context)),
-                        if (showActions && !kDebugMode)
+                        if (Get.isRegistered<PrinterController>())
                           PrintIssueBadge(orderId: current.id),
                       ],
                     ),

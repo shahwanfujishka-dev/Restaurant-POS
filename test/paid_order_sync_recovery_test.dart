@@ -17,6 +17,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 class _SeatConflictApi extends ApiService {
   final creates = <Map<String, dynamic>>[];
   final updates = <Map<String, dynamic>>[];
+  bool failNextUpdate = false;
 
   @override
   Future<Response> post(
@@ -36,7 +37,26 @@ class _SeatConflictApi extends ApiService {
       };
     } else if (path == ApiEndpoints.updateSalesOrder) {
       updates.add(Map<String, dynamic>.from(data as Map));
-      body = {'message': {'status': 1, 'preview': preview}};
+      if (failNextUpdate) {
+        failNextUpdate = false;
+        throw DioException(
+          requestOptions: RequestOptions(path: path),
+          type: DioExceptionType.connectionTimeout,
+        );
+      }
+      body = {'message': {'status': 1}};
+    } else if (path == ApiEndpoints.getOrderDetails) {
+      body = {
+        'data': {
+          'sales_order_sub': [
+            {
+              'sales_ord_sub_id': 10,
+              'sales_ord_sub_prod_id': 2,
+              'sales_ord_sub_unit_id': 3,
+            },
+          ],
+        },
+      };
     }
     return Response(
       requestOptions: RequestOptions(path: path),
@@ -139,6 +159,33 @@ void main() {
     final payment = (await db.query('payments')).single;
     expect(payment['amount'], 25.0);
     expect(payment['is_synced'], 1);
+    expect(sync.orderSyncIssues, isEmpty);
+
+    // A later local edit can retain the invoice while losing processing_table.
+    await db.update('orders', {
+      'is_synced': 0,
+      'payload': jsonEncode({
+        ...create,
+        'sq_inv_no': 43,
+        'sale_items': [
+          {'salesub_prd_id': 2, 'salesub_unit_id': 3, 'salesub_qty': 1},
+        ],
+      }),
+    });
+    api.failNextUpdate = true;
+    await sync.syncPendingOrders();
+
+    expect((await storage.getUnsyncedOrders()).single['uuid'], uuid);
+    expect(sync.orderSyncIssues[uuid]?.reason, contains('connectionTimeout'));
+
+    await sync.syncPendingOrders();
+
+    expect(api.creates, hasLength(2));
+    final edit = api.updates.last;
+    expect(edit['sq_inv_no'], 43);
+    expect(edit['res_table']['processing_table'].single['sq_id'], 42);
+    expect(edit['sale_items'].single['sales_ord_sub_id'], 10);
+    expect(await storage.getUnsyncedOrders(), isEmpty);
     expect(sync.orderSyncIssues, isEmpty);
   });
 }

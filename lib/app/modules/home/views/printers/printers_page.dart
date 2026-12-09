@@ -409,9 +409,12 @@ IconData _transportIcon(String type) => switch (type) {
 Future<void> _check(PrinterController controller, PrinterModel device) async {
   if (_busy(controller)) return;
   final connected = await controller.checkPrinterConnection(device);
+  final reason = device.type == 'bluetooth'
+      ? controller.bluetoothConnectionError
+      : null;
   showSafeSnackbar(
     (connected ? 'connected_status' : 'offline').tr,
-    connected ? _deviceName(device) : 'printer_offline_help'.tr,
+    connected ? _deviceName(device) : reason ?? 'printer_offline_help'.tr,
   );
 }
 

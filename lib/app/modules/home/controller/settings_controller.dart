@@ -13,7 +13,6 @@ import 'package:restaurant_pos/app/modules/home/controller/table_controller.dart
 import 'package:restaurant_pos/helper/snackbar_helper.dart';
 import 'package:uuid/uuid.dart';
 import '../../../data/Device_Roles/device_roles.dart';
-import '../../../data/services/api_services.dart';
 import '../../../data/services/database_helper.dart';
 import '../../../data/services/local_hub_client.dart';
 import '../../../data/services/local_hub_network.dart';
@@ -49,6 +48,7 @@ class SettingsController extends GetxController {
   static const _openingKey = 'opening_time_minutes';
   final openingTime = Rxn<TimeOfDay>();
   final pendingCount = 0.obs;
+  final recoveredSalesCount = 0.obs;
   final isSyncingOrders = false.obs;
   final requireOrderPrinting = DeviceConfig.requireOrderPrinting.obs;
 
@@ -876,12 +876,40 @@ class SettingsController extends GetxController {
   }
 
   Future<void> refreshPendingCount() async {
-    // 🔥 Fix: Use distinct UUID count so an order + payment count as 1 item
-    pendingCount.value = await DatabaseHelper.instance
-        .getDistinctUnsyncedCount();
+    final database = DatabaseHelper.instance;
+    pendingCount.value = await database.getDistinctUnsyncedCount();
+    if (DatabaseHelper.supportsRecovery) {
+      final sales = await database.getRecoveredOrdersForReview();
+      recoveredSalesCount.value = sales.length;
+    }
   }
 
-  Future<void> syncOrdersToLive() async {
+  Future<void> releaseRecoveredSale(
+    String uuid, {
+    VoidCallback? onReviewRecoveredSales,
+  }) async {
+    await DatabaseHelper.instance.releaseRecoveredOrderForSync(uuid);
+    if (isLocalMode && isClient) {
+      await refreshPendingCount();
+      showSafeSnackbar(
+        'settings_review_recovered_sales'.tr,
+        'settings_sale_released'.tr,
+      );
+      return;
+    }
+
+    if (isSyncingOrders.value) {
+      await isSyncingOrders.stream.firstWhere((syncing) => !syncing);
+    }
+    if (_syncService.isSyncing.value) {
+      await _syncService.isSyncing.stream.firstWhere((syncing) => !syncing);
+    }
+    await syncOrdersToLive(onReviewRecoveredSales: onReviewRecoveredSales);
+  }
+
+  Future<void> syncOrdersToLive({
+    VoidCallback? onReviewRecoveredSales,
+  }) async {
     if (isLocalMode && isClient) return;
     if (isSyncingOrders.value) return;
     if (_syncService.isSyncing.value) {
@@ -893,22 +921,26 @@ class SettingsController extends GetxController {
     }
     isSyncingOrders.value = true;
     try {
-      try {
-        final server = Uri.parse(Get.find<ApiService>().baseUrl);
-        final socket = await Socket.connect(
-          server.host,
-          server.port,
-          timeout: const Duration(seconds: 5),
-        );
-        socket.destroy();
-      } on SocketException {
-        showSafeSnackbar('no_internet'.tr, 'check_network_msg'.tr);
-        return;
-      }
       await _syncService.syncPendingOrders();
       await refreshPendingCount();
       _refreshControllers();
-      if (pendingCount.value == 0) {
+      if (recoveredSalesCount.value > 0) {
+        showSafeSnackbar(
+          'settings_recovered_sales_need_review'.tr,
+          'settings_recovered_sales_sync_count'
+              .trParams({'count': '${recoveredSalesCount.value}'}),
+          duration: const Duration(seconds: 6),
+          mainButton: onReviewRecoveredSales == null
+              ? null
+              : TextButton(
+                  onPressed: () {
+                    Get.closeAllSnackbars();
+                    onReviewRecoveredSales();
+                  },
+                  child: Text('settings_review_recovered_sales'.tr),
+                ),
+        );
+      } else if (pendingCount.value == 0) {
         showSafeSnackbar(
           'sync_complete'.tr,
           'settings_sales_synced'.tr,

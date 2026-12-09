@@ -1092,25 +1092,6 @@ class CartController extends GetxController {
   }
 
 
-  /// true = blocked (shows a message). Call before posting an order.
-  bool blockIfUnprintable() {
-    final texts = <String>[];
-    for (final i in cartItems.where((i) => !i.isDeleted.value)) {
-      texts.add(i.product.name);
-      texts.add(i.note.value);
-      texts.addAll(i.selectedAddons.map((a) => a.name));
-    }
-    final bad = Get.find<PrinterController>().firstUnprintableText(texts);
-    if (bad == null) return false;
-    showSafeSnackbar(
-      "Unsupported characters",
-      "The printer can't print \"${bad.trim()}\". Use English or Arabic text (item name or note) and try again.",
-    );
-    return true;
-  }
-
-
-
   Future<bool?> _isNeverSynced(String id) async {
     // Hub device: its own DB is the source of truth
     if (!isLocalHubClient) {
@@ -1461,7 +1442,6 @@ class CartController extends GetxController {
   }) async {
     String? missingAssignment;
     try {
-      if (blockIfUnprintable()) return false;
       final printer = Get.find<PrinterController>();
       bool printed;
       if (printPayment != null) {
@@ -2663,8 +2643,7 @@ class CartController extends GetxController {
         return {'print_blocked': true};
       }
 
-      log("Final Body with ${saleItems.length} items");
-      log('Api Body: ${jsonEncode(body)}');
+      log('Order update prepared with ${saleItems.length} items');
       if (operationMode == OperationMode.local) {
         final hubItems = saleItems
             .where(

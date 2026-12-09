@@ -311,11 +311,24 @@ class CashierWidgets {
   }) => Obx(() {
     final method = paymentMethod.value;
     final useAccount = isCustomerSelectEnabled.value;
-    final customerField = useAccount
-        ? minimalCustomerSelector(selectedCustomer, customers, onCustomerSelected, colors)
-        : minimalCustomerField(
-            'customer'.tr, customerNameController, colors, keyboardType: TextInputType.name,
-          );
+    final customerField = method == 'Credit'
+        ? minimalCustomerField(
+            'customer'.tr,
+            customerNameController,
+            colors,
+            isReadOnly: true,
+            keyboardType: TextInputType.name,
+          )
+        : useAccount
+            ? minimalCustomerSelector(
+                selectedCustomer, customers, onCustomerSelected, colors,
+              )
+            : minimalCustomerField(
+                'customer'.tr,
+                customerNameController,
+                colors,
+                keyboardType: TextInputType.name,
+              );
     final mobileField = minimalCustomerField(
       'mobile'.tr, customerMobileController, colors, keyboardType: TextInputType.phone,
     );
@@ -324,7 +337,9 @@ class CashierWidgets {
       bare: bare,
       icon: Icons.person_outline,
       description: 'checkout_customer_hint'.tr,
-      trailing: method == 'Card' || method == 'Credit'
+      trailing: method == 'Credit'
+          ? null
+          : method == 'Card'
           ? Tooltip(
               message: 'select_customer'.tr,
               child: Switch(
@@ -370,16 +385,18 @@ class CashierWidgets {
 
   static Widget minimalCustomerSelector(
     Rx<Map<String, dynamic>?> selectedCustomer,
-    List<Map<String, dynamic>> customers,
+    Iterable<Map<String, dynamic>> customers,
     Function(Map<String, dynamic>?) onCustomerSelected,
-    dynamic colors,
-  ) {
+    AppColors colors, {
+    String emptyMessage = 'checkout_no_matching_customers',
+  }) {
     return GestureDetector(
-      onTap: () => _showCustomerSearch(
+      onTap: () => showCustomerSearch(
         selectedCustomer,
         customers,
         onCustomerSelected,
         colors,
+        emptyMessage: emptyMessage,
       ),
       child: Container(
         padding: EdgeInsets.symmetric(horizontal: AppTypography.smallText, vertical: AppTypography.smallText),
@@ -1102,17 +1119,16 @@ class CashierWidgets {
   }
 
   // ─────────────────────────────────────────────
-  // PRIVATE HELPER: SHOW CUSTOMER SEARCH
+  // CUSTOMER SEARCH
   // ─────────────────────────────────────────────
-  static void _showCustomerSearch(
+  static void showCustomerSearch(
     Rx<Map<String, dynamic>?> selectedCustomer,
-    List<Map<String, dynamic>> customers,
+    Iterable<Map<String, dynamic>> customers,
     Function(Map<String, dynamic>?) onCustomerSelected,
-    dynamic colors,
-  ) {
-    final searchController = TextEditingController();
-    final filteredCustomers = <Map<String, dynamic>>[].obs;
-    filteredCustomers.assignAll(customers);
+    AppColors colors, {
+    String emptyMessage = 'checkout_no_matching_customers',
+  }) {
+    final query = ''.obs;
 
     Get.bottomSheet(
       Container(
@@ -1126,8 +1142,6 @@ class CashierWidgets {
             Padding(
               padding: EdgeInsets.all(16.w),
               child: TextField(
-                controller: searchController,
-                autofocus: true,
                 decoration: InputDecoration(
                   hintText: "search_customer".tr,
                   prefixIcon: const Icon(Icons.search, size: 20),
@@ -1142,36 +1156,33 @@ class CashierWidgets {
                     borderSide: BorderSide.none,
                   ),
                 ),
-                onChanged: (val) {
-                  if (val.isEmpty) {
-                    filteredCustomers.assignAll(customers);
-                  } else {
-                    filteredCustomers.assignAll(
-                      customers
-                          .where(
-                            (c) =>
-                                (c['name']?.toString().toLowerCase().contains(
-                                      val.toLowerCase(),
-                                    ) ??
-                                    false) ||
-                                (c['mobile']?.toString().contains(val) ??
-                                    false),
-                          )
-                          .toList(),
-                    );
-                  }
-                },
+                onChanged: (value) => query.value = value.trim().toLowerCase(),
               ),
             ),
             Expanded(
-              child: Obx(
-                () => ListView.separated(
+              child: Obx(() {
+                final search = query.value;
+                final filteredCustomers = customers.where((customer) {
+                  final name = customer['name']?.toString().toLowerCase() ?? '';
+                  final mobile = customer['mobile']?.toString() ?? '';
+                  return name.contains(search) || mobile.contains(search);
+                }).toList();
+                if (filteredCustomers.isEmpty) {
+                  return Center(
+                    child: Text(
+                      (search.isEmpty ? emptyMessage : 'checkout_no_matching_customers').tr,
+                    ),
+                  );
+                }
+                final selected = selectedCustomer.value;
+                return ListView.separated(
                   itemCount: filteredCustomers.length,
                   separatorBuilder: (_, _) =>
                       Divider(height: 1, color: colors.border),
                   itemBuilder: (context, index) {
                     final customer = filteredCustomers[index];
                     return ListTile(
+                      selected: selected == customer,
                       leading: CircleAvatar(
                         radius: 18.r,
                         backgroundColor: AppTheme.primaryGreen.withValues(
@@ -1201,8 +1212,8 @@ class CashierWidgets {
                       },
                     );
                   },
-                ),
-              ),
+                );
+              }),
             ),
           ],
         ),
