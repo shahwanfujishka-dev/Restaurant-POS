@@ -548,6 +548,24 @@ void main() {
     },
   );
 
+  test('TablesController preserves occupancy omitted from processing orders', () {
+    Get.put<CartController>(_CartWithoutCaptainLoad());
+    final tables = TablesController();
+    final table = TableModel(
+      id: 30,
+      name: 'AC table-2',
+      chairCount: 39,
+      availableSeatCount: 7,
+      processingTable: [],
+    );
+
+    expect(
+      table.chairCount -
+          tables.getOccupiedCountForTable(table, includeCurrentSelection: false),
+      7,
+    );
+  });
+
   test('HomeController updates the page title with the selected tab', () {
     final controller = HomeController();
     expect(controller.pageTitle, 'dashboard');
@@ -998,6 +1016,21 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  test('checkout validates optional customer VAT and GSTIN formats', () {
+    final normalize = CashierController.normalizeCustomerTaxId;
+
+    expect(normalize('  ', isVat: true), '');
+    expect(normalize('', isVat: false), '');
+    expect(normalize(' 012345678901234 ', isVat: true), '012345678901234');
+    expect(normalize('12345678901234', isVat: true), isNull);
+    expect(normalize('1234567890123456', isVat: true), isNull);
+    expect(normalize('12345678901234A', isVat: true), isNull);
+    expect(normalize(' 29abcde1234f1z5 ', isVat: false), '29ABCDE1234F1Z5');
+    expect(normalize('29ABCDE1234F1Z', isVat: false), isNull);
+    expect(normalize('29ABCDE1234F1-5', isVat: false), isNull);
+    expect(normalize('123456789012345', isVat: false), isNull);
+  });
 
   testWidgets(
     'CashierController recalculates payment and tracks split differences',

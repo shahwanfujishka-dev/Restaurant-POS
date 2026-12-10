@@ -93,11 +93,10 @@ class TableModel {
     );
   }
 
-  TableStatus getStatus(int occupiedCount) {
+  TableStatus get status {
     if (availableSeatCount <= 0) return TableStatus.fullyOccupied;
-    if (occupiedCount == 0) return TableStatus.vacant;
-    if (occupiedCount < chairCount) return TableStatus.partiallyOccupied;
-    return TableStatus.fullyOccupied;
+    if (availableSeatCount < chairCount) return TableStatus.partiallyOccupied;
+    return TableStatus.vacant;
   }
 }
 
@@ -194,6 +193,19 @@ class TablesController extends GetxController with WidgetsBindingObserver {
       throw StateError('Live table availability is unavailable.');
     }
     return areas.cast<Map<String, dynamic>>();
+  }
+
+  Future<void> refreshTables() async {
+    if (DeviceConfig.isLocal && DeviceConfig.isServer) {
+      isLoading.value = true;
+      try {
+        final cloudAreas = await fetchCloudAreas();
+        await _dbHelper.insertAreas(cloudAreas);
+      } catch (error) {
+        debugPrint('Could not refresh cloud tables, using hub data: $error');
+      }
+    }
+    await fetchTables();
   }
 
   // Dual-Load Strategy: Load from DB first (instant), then API for fresh status
@@ -372,7 +384,15 @@ class TablesController extends GetxController with WidgetsBindingObserver {
     bool includeCurrentSelection = true,
   }) {
     final cartController = Get.find<CartController>();
-    int occupied = 0;
+    final listedSeats = table.processingTable.whereType<Map>().fold<int>(
+      0,
+      (total, order) =>
+          total + _safeInt(order['sales_odr_no_seats'] ?? order['no_seats']),
+    );
+    // A snapshot can report occupied seats without listing every order.
+    int occupied =
+        (table.chairCount - table.availableSeatCount - listedSeats)
+            .clamp(0, table.chairCount);
 
     // 1. Count from server-synced processing tables
     for (var order in table.processingTable) {
@@ -380,28 +400,25 @@ class TablesController extends GetxController with WidgetsBindingObserver {
         final String? orderInvNo =
             order['sales_odr_inv_no']?.toString() ??
             order['sq_inv_no']?.toString();
-        final String? orderId =
-            (order['sales_odr_id'] ??
-                    order['sq_id'] ??
-                    order['uuid'] ??
-                    order['local_uuid'])
-                ?.toString();
-        final localUuid = order['local_uuid']?.toString();
+        final orderIds = [
+          order['sales_odr_id'],
+          order['sq_id'],
+          order['uuid'],
+          order['local_uuid'],
+        ].whereType<Object>().map((id) => id.toString());
 
         // Skip current editing order's seats in occupied calculation
         if (cartController.isEditing &&
             ((orderInvNo != null &&
+                    orderInvNo.isNotEmpty &&
+                    !const {'0', 'LOCAL', 'OFFLINE'}.contains(orderInvNo) &&
                     orderInvNo == cartController.editingInvNo.value) ||
-                (orderId != null &&
-                    orderId == cartController.editingOrderId.value) ||
-                (localUuid != null &&
-                    localUuid == cartController.editingOrderId.value))) {
+                orderIds.contains(cartController.editingOrderId.value))) {
           continue;
         }
 
         // Skip orders that have a pending local update (we use the local count instead)
-        if (pendingUpdateIds.contains(orderId) ||
-            pendingUpdateIds.contains(localUuid)) {
+        if (orderIds.any(pendingUpdateIds.contains)) {
           continue;
         }
 
@@ -425,24 +442,11 @@ class TablesController extends GetxController with WidgetsBindingObserver {
 
   void selectTable(TableModel table) {
     final cartController = Get.find<CartController>();
-
-    // Calculate occupied seats excluding current cart selection
-    int baseOccupiedCount = getOccupiedCountForTable(
+    final baseOccupiedCount = getOccupiedCountForTable(
       table,
       includeCurrentSelection: false,
     );
-
-    final isEditingOriginalTable = cartController.isEditing &&
-        cartController.originalTableId.value == table.id.toString();
-    if (isEditingOriginalTable && table.availableSeatCount <= 0) {
-      final occupiedByOtherOrders =
-          table.chairCount - cartController.originalChairCount.value;
-      if (occupiedByOtherOrders > baseOccupiedCount) {
-        baseOccupiedCount = occupiedByOtherOrders;
-      }
-    }
-    if ((table.availableSeatCount > 0 || isEditingOriginalTable) &&
-        baseOccupiedCount < table.chairCount) {
+    if (baseOccupiedCount < table.chairCount) {
       if (cartController.selectedTableId.value == table.id.toString()) {
         selectedChairCount.value = cartController.selectedChairCount.value
             .clamp(0, table.chairCount - baseOccupiedCount)
@@ -470,9 +474,21 @@ class TablesController extends GetxController with WidgetsBindingObserver {
       return;
     }
 
-    final cartController = Get.find<CartController>();
-    final area = selectedArea.value;
+    final area = areas.firstWhereOrNull(
+      (area) => area.tables.any((current) => current.id == table.id),
+    );
+    final latest = area?.tables.firstWhereOrNull(
+      (current) => current.id == table.id,
+    );
+    if (latest == null ||
+        selectedChairCount.value >
+            latest.chairCount -
+                getOccupiedCountForTable(latest, includeCurrentSelection: false)) {
+      showSafeSnackbar("table_full".tr, "table_full_msg".tr);
+      return;
+    }
 
+    final cartController = Get.find<CartController>();
     cartController.setTable(
       tableId: table.id.toString(),
       tableName: table.name,

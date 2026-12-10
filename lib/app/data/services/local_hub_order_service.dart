@@ -3,10 +3,21 @@ import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:intl/intl.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart' show Transaction;
+import '../models/order_type.dart';
 import '../utils/AppState.dart';
 import 'database_helper.dart';
 import '../../modules/home/controller/order_controller.dart';
 import '../../modules/home/controller/table_controller.dart';
+
+class HubSeatUnavailable implements Exception {
+  const HubSeatUnavailable();
+
+  static const message = 'Requested seats are unavailable. Refresh and select seats again.';
+
+  @override
+  String toString() => message;
+}
 
 class LocalHubOrderService {
   static final LocalHubOrderService instance = LocalHubOrderService._internal();
@@ -322,7 +333,11 @@ class LocalHubOrderService {
       'created_at': payload['created_at'] ?? now,
     };
 
-    final saved = await _db.createHostOrder(order, items);
+    final saved = await _db.createHostOrder(
+      order,
+      items,
+      validate: (txn) => _validateSeats(txn, payload),
+    );
     if (!saved.created) return _duplicateOrderResponse(saved.order);
 
     try {
@@ -486,7 +501,11 @@ class LocalHubOrderService {
     if (createdAt != null) {
       orderRow['created_at'] = createdAt;
     }
-    await _db.saveOrderOffline(orderRow, items);
+    await _db.saveOrderOffline(
+      orderRow,
+      items,
+      validate: (txn) => _validateSeats(txn, payload, editingId: uuid),
+    );
 
     if (Get.isRegistered<OrdersController>()) {
       final oc = Get.find<OrdersController>();
@@ -506,6 +525,20 @@ class LocalHubOrderService {
       'message': 'Order updated successfully on local hub',
       'branch_inv': resolvedBranchInv,
     };
+  }
+
+  Future<void> cancelHeldOrder(String id) async {
+    final deletedUuid = await _db.deleteHeldOrder(id);
+    if (Get.isRegistered<OrdersController>()) {
+      final controller = Get.find<OrdersController>();
+      controller.removeCancelledOrderById(id);
+      if (deletedUuid != null && deletedUuid != id) {
+        controller.removeCancelledOrderById(deletedUuid);
+      }
+    }
+    if (Get.isRegistered<TablesController>()) {
+      await Get.find<TablesController>().fetchTables(silent: true);
+    }
   }
 
   Future<Map<String, dynamic>> fetchOrders({
@@ -589,126 +622,176 @@ class LocalHubOrderService {
     return newRow;
   }
 
+  Future<void> _validateSeats(
+    Transaction txn,
+    Map<String, dynamic> payload, {
+    String? editingId,
+  }) async {
+    final type = payload['order_type_id'] ?? payload['pos_odr_type'];
+    final tableId = _toInt(payload['table_id'] ?? payload['res_table']?['rt_id']);
+    if (type == null ? tableId <= 0 : _toInt(type) != OrderType.dineIn.id) {
+      return;
+    }
+    final seats = _toInt(
+      payload['no_seats'] ?? payload['sales_odr_no_seats'] ??
+          payload['res_table']?['rt_seat_count'],
+    );
+    if (seats <= 0 || tableId <= 0) throw const HubSeatUnavailable();
+
+    for (final area in await _tableSnapshot(txn, editingId: editingId)) {
+      for (final table in area['pos_tables'] as List<Map<String, dynamic>>) {
+        if (table['rt_id'] == tableId && seats <= _toInt(table['rt_avl_seat'])) {
+          return;
+        }
+      }
+    }
+    throw const HubSeatUnavailable();
+  }
+
   Future<Map<String, dynamic>> fetchMasterTables() async {
     try {
       final db = await _db.database;
-      final layout = await _db.getTableLayout();
-      final orders = await db.rawQuery("""
-        SELECT uuid, server_id, inv_no, table_id, status, branch_inv,
-               CASE WHEN status NOT IN ('paid', 'cancelled', 'deleted')
-                    AND CAST(table_id AS INTEGER) > 0 THEN payload END AS payload
-        FROM orders
-        WHERE NOT (uuid IS NULL AND server_id IS NULL AND inv_no IS NULL)
-      """);
-      final representedIds = <String>{};
-      final representedInvoices = <String>{};
-      final ordersByTable = <int, List<Map<String, dynamic>>>{};
-
-      bool validInvoice(String number) =>
-          number.isNotEmpty && !const {'0', 'LOCAL', 'OFFLINE'}.contains(number);
-
-      for (final order in orders) {
-        for (final field in ['uuid', 'server_id']) {
-          final id = order[field]?.toString() ?? '';
-          if (id.isNotEmpty && id != '0') representedIds.add(id);
-        }
-        final invoice = order['inv_no']?.toString() ?? '';
-        if (validInvoice(invoice)) representedInvoices.add(invoice);
-        final tableId = _toInt(order['table_id']);
-        final status = order['status']?.toString();
-        if (tableId <= 0 || const {'paid', 'cancelled', 'deleted'}.contains(status)) {
-          continue;
-        }
-
-        var seats = 0;
-        final payload = order['payload'] as String?;
-        if (payload != null && payload.isNotEmpty) {
-          try {
-            final decoded = jsonDecode(payload);
-            if (decoded is Map) {
-              seats = _toInt(decoded['no_seats'] ?? decoded['sales_odr_no_seats']);
-            }
-          } on FormatException catch (error) {
-            debugPrint('Invalid seat data for order ${order['uuid']}: $error');
-          }
-        }
-
-        (ordersByTable[tableId] ??= []).add({
-          'sales_odr_id': order['uuid'],
-          'sq_id': order['server_id'],
-          'sales_odr_inv_no': invoice,
-          'sq_inv_no': _toInt(invoice),
-          'sales_odr_no_seats': seats,
-          'status': status,
-          'sales_odr_pos_status': _statusToPosStatus(status),
-          'branch_inv': order['branch_inv'],
-        });
-      }
-
-      final tablesByArea = <int, List<Map<String, dynamic>>>{};
-      for (final table in layout.tables) {
-        final tableId = _toInt(table['id']);
-        final capacity = _toInt(table['chair_count']);
-        final processing = <Map<dynamic, dynamic>>[];
-        final cached = table['processing_table'];
-        if (cached is String && cached.isNotEmpty) {
-          try {
-            final decoded = jsonDecode(cached);
-            if (decoded is List) {
-              for (final row in decoded.whereType<Map>()) {
-                final hasLocalRecord = [
-                  row['sales_odr_id'],
-                  row['sq_id'],
-                  row['local_uuid'],
-                  row['uuid'],
-                ].any((id) => id != null && representedIds.contains(id.toString()));
-                final invoice =
-                    (row['sales_odr_inv_no'] ?? row['sq_inv_no'])?.toString() ?? '';
-                final status = row['status']?.toString();
-                final posStatus = (row['sales_odr_pos_status'] ?? row['res_status'])
-                    ?.toString();
-                if (!hasLocalRecord &&
-                    !representedInvoices.contains(invoice) &&
-                    !const {'paid', 'cancelled', 'deleted'}.contains(status) &&
-                    !const {'3', '4'}.contains(posStatus)) {
-                  processing.add(row);
-                }
-              }
-            }
-          } on FormatException catch (error) {
-            debugPrint('Invalid cached occupancy for table $tableId: $error');
-          }
-        }
-        processing.addAll(ordersByTable[tableId] ?? []);
-        final occupied = processing.fold<int>(
-          0,
-          (count, order) =>
-              count + _toInt(order['sales_odr_no_seats'] ?? order['no_seats']),
-        );
-        (tablesByArea[_toInt(table['area_id'])] ??= []).add({
-          'rt_id': tableId,
-          'rt_name': table['name'],
-          'rt_seat_count': capacity,
-          'rt_avl_seat': (capacity - occupied).clamp(0, capacity),
-          'processing_table': processing,
-        });
-      }
-
-      final dataList = [
-        for (final area in layout.areas)
-          {
-            'ra_id': area['id'],
-            'ra_name': area['name'],
-            'ra_is_default': area['is_default'],
-            'ra_prcgrp_id': area['price_group_id'],
-            'pos_tables': tablesByArea[_toInt(area['id'])] ?? [],
-          },
-      ];
-      return {'success': true, 'data': dataList};
+      final data = await db.transaction((txn) => _tableSnapshot(txn));
+      return {'success': true, 'data': data};
     } catch (e) {
       debugPrint('[LocalHubOrderService] fetchMasterTables error: $e');
       return {'success': false, 'message': 'Failed to fetch tables: $e'};
     }
+  }
+
+  Future<List<Map<String, dynamic>>> _tableSnapshot(
+    Transaction txn, {
+    String? editingId,
+  }) async {
+    final layout = await _db.getTableLayout(transaction: txn);
+    final orders = await txn.rawQuery("""
+      SELECT uuid, server_id, inv_no, table_id, status, branch_inv,
+             CASE WHEN status NOT IN ('paid', 'cancelled', 'deleted')
+                  AND CAST(table_id AS INTEGER) > 0 THEN payload END AS payload
+      FROM orders
+      WHERE NOT (uuid IS NULL AND server_id IS NULL AND inv_no IS NULL)
+    """);
+    final representedIds = <String>{};
+    final representedInvoices = <String>{};
+    final ordersByTable = <int, List<Map<String, dynamic>>>{};
+
+    bool validInvoice(String number) =>
+        number.isNotEmpty && !const {'0', 'LOCAL', 'OFFLINE'}.contains(number);
+
+    for (final order in orders) {
+      for (final field in ['uuid', 'server_id']) {
+        final id = order[field]?.toString() ?? '';
+        if (id.isNotEmpty && id != '0') representedIds.add(id);
+      }
+      final invoice = order['inv_no']?.toString() ?? '';
+      if (validInvoice(invoice)) representedInvoices.add(invoice);
+      final tableId = _toInt(order['table_id']);
+      final status = order['status']?.toString();
+      if (tableId <= 0 ||
+          (editingId != null && (order['uuid']?.toString() == editingId ||
+              order['server_id']?.toString() == editingId)) ||
+          const {'paid', 'cancelled', 'deleted'}.contains(status)) {
+        continue;
+      }
+
+      var seats = 0;
+      final payload = order['payload'] as String?;
+      if (payload != null && payload.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(payload);
+          if (decoded is Map) {
+            seats = _toInt(decoded['no_seats'] ?? decoded['sales_odr_no_seats']);
+          }
+        } on FormatException catch (error) {
+          debugPrint('Invalid seat data for order ${order['uuid']}: $error');
+        }
+      }
+
+      (ordersByTable[tableId] ??= []).add({
+        'sales_odr_id': order['uuid'],
+        'sq_id': order['server_id'],
+        'sales_odr_inv_no': invoice,
+        'sq_inv_no': _toInt(invoice),
+        'sales_odr_no_seats': seats,
+        'status': status,
+        'sales_odr_pos_status': _statusToPosStatus(status),
+        'branch_inv': order['branch_inv'],
+      });
+    }
+
+    final tablesByArea = <int, List<Map<String, dynamic>>>{};
+    for (final table in layout.tables) {
+      final tableId = _toInt(table['id']);
+      final capacity = _toInt(table['chair_count']);
+      final processing = <Map<dynamic, dynamic>>[];
+      var listedCachedSeats = 0;
+      final cached = table['processing_table'];
+      if (cached is String && cached.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(cached);
+          if (decoded is List) {
+            for (final row in decoded.whereType<Map>()) {
+              listedCachedSeats += _toInt(
+                row['sales_odr_no_seats'] ?? row['no_seats'],
+              );
+              final ids = [
+                row['sales_odr_id'],
+                row['sq_id'],
+                row['local_uuid'],
+                row['uuid'],
+              ];
+              final hasLocalRecord = ids.any(
+                (id) => id != null && representedIds.contains(id.toString()),
+              );
+              final isEditing = editingId != null &&
+                  ids.any((id) => id?.toString() == editingId);
+              final invoice =
+                  (row['sales_odr_inv_no'] ?? row['sq_inv_no'])?.toString() ?? '';
+              final status = row['status']?.toString();
+              final posStatus = (row['sales_odr_pos_status'] ?? row['res_status'])
+                  ?.toString();
+              if (!hasLocalRecord &&
+                  !isEditing &&
+                  !representedInvoices.contains(invoice) &&
+                  !const {'paid', 'cancelled', 'deleted'}.contains(status) &&
+                  !const {'3', '4'}.contains(posStatus)) {
+                processing.add(row);
+              }
+            }
+          }
+        } on FormatException catch (error) {
+          debugPrint('Invalid cached occupancy for table $tableId: $error');
+        }
+      }
+      processing.addAll(ordersByTable[tableId] ?? []);
+      // Preserve occupied seats that the cloud reported without order details.
+      final unlistedSeats =
+          (capacity - _toInt(table['available_seat_count']) - listedCachedSeats)
+              .clamp(0, capacity);
+      final occupied = processing.fold<int>(
+        unlistedSeats,
+        (count, order) =>
+            count + _toInt(order['sales_odr_no_seats'] ?? order['no_seats']),
+      );
+      (tablesByArea[_toInt(table['area_id'])] ??= []).add({
+        'rt_id': tableId,
+        'rt_name': table['name'],
+        'rt_seat_count': capacity,
+        'rt_avl_seat': (capacity - occupied).clamp(0, capacity),
+        'processing_table': processing,
+      });
+    }
+
+    return [
+      for (final area in layout.areas)
+        {
+          'ra_id': area['id'],
+          'ra_name': area['name'],
+          'ra_is_default': area['is_default'],
+          'ra_prcgrp_id': area['price_group_id'],
+          'pos_tables': tablesByArea[_toInt(area['id'])] ?? [],
+        },
+    ];
   }
 
   Future<Map<String, dynamic>> fetchMasterCategories() async {

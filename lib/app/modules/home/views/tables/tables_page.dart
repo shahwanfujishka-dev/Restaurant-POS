@@ -30,23 +30,18 @@ class _TablesPageState extends State<TablesPage> {
         final loading = controller.isLoading.value;
         final areas = controller.areas.toList();
         final selectedArea = controller.selectedArea.value;
-        final tables = [
-          for (final table in controller.visibleTables)
-            (table: table, occupied: controller.getOccupiedCountForTable(table)),
-        ];
+        final tables = controller.visibleTables;
         final counts = <TableStatus, int>{};
         final visible = [
           for (final table in tables)
-            if (_filter == null ||
-                table.table.getStatus(table.occupied) == _filter)
-              table,
+            if (_filter == null || table.status == _filter) table,
         ];
         for (final table in tables) {
-          final status = table.table.getStatus(table.occupied);
+          final status = table.status;
           counts.update(status, (count) => count + 1, ifAbsent: () => 1);
         }
         return RefreshIndicator(
-          onRefresh: loading ? () async {} : controller.fetchTables,
+          onRefresh: loading ? () async {} : controller.refreshTables,
           child: LayoutBuilder(
             builder: (context, viewport) {
               final scaledText = MediaQuery.textScalerOf(context).scale(14);
@@ -109,7 +104,7 @@ class _TablesPageState extends State<TablesPage> {
                                   ),
                                   IconButton(
                                     tooltip: 'tables_refresh'.tr,
-                                    onPressed: loading ? null : () => controller.fetchTables(),
+                                    onPressed: loading ? null : controller.refreshTables,
                                     icon: Icon(Icons.refresh, color: accent),
                                   ),
                                 ],
@@ -159,7 +154,7 @@ class _TablesPageState extends State<TablesPage> {
                               const SizedBox(height: 8),
                               TextButton(
                                 onPressed: _filter == null
-                                    ? () => controller.fetchTables()
+                                    ? controller.refreshTables
                                     : () => setState(() => _filter = null),
                                 child: Text((_filter == null ? 'retry' : 'all').tr),
                               ),
@@ -211,12 +206,11 @@ class _TablesPageState extends State<TablesPage> {
     );
   }
 
-  Widget _tableCard(TablesController controller, ({TableModel table, int occupied}) entry) {
+  Widget _tableCard(TablesController controller, TableModel table) {
     return TableCard(
-      key: ValueKey(entry.table.id),
-      table: entry.table,
-      occupied: entry.occupied,
-      onTap: () => controller.selectTable(entry.table),
+      key: ValueKey(table.id),
+      table: table,
+      onTap: () => controller.selectTable(table),
     );
   }
 }

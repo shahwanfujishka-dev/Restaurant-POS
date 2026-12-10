@@ -187,6 +187,39 @@ void main() {
     }
   });
 
+  test('receipts print the customer tax ID only when present', () async {
+    final storage = GetStorage();
+    final previous = storage.read('cmp_tax_type');
+    addTearDown(() => previous == null
+        ? storage.remove('cmp_tax_type')
+        : storage.write('cmp_tax_type', previous));
+
+    final printer = _Printer();
+    final order = _Orders._order('1', 'BR-100', 0, status: OrderStatus.paid);
+    Future<String> receipt(OrderModel source) async {
+      final preview = await printer.buildOrderPrintPreview(source, kitchen: false);
+      return String.fromCharCodes(preview.single.bytes);
+    }
+
+    Matcher alignedTaxId(String label, String id) =>
+        matches(RegExp('$label[^\\n]*\\x1b\\x24[^\\n]*$id'));
+
+    await storage.write('cmp_tax_type', 1);
+    expect(await receipt(order), isNot(contains('Customer VAT')));
+    expect(
+      await receipt(order.copyWith(customerTaxId: ' 123456789012345 ')),
+      alignedTaxId('Customer VAT', '123456789012345'),
+    );
+
+    await storage.write('cmp_tax_type', 2);
+    expect(await receipt(order.copyWith(customerTaxId: ' ')),
+        isNot(contains('Customer GSTIN')));
+    expect(
+      await receipt(order.copyWith(customerTaxId: '29ABCDE1234F1Z5')),
+      alignedTaxId('Customer GSTIN', '29ABCDE1234F1Z5'),
+    );
+  });
+
   test('receipts and kitchen tickets rasterize only unsupported text rows', () async {
     final original = _Orders._order('1', 'BR-100', 0);
     final item = original.items.single;

@@ -2632,11 +2632,13 @@ CREATE TABLE orders (
   /// Inserts a host order once and commits its items and sequence together.
   Future<({Map<String, Object?> order, bool created})> createHostOrder(
     Map<String, dynamic> order,
-    List<Map<String, dynamic>> items,
-  ) async {
+    List<Map<String, dynamic>> items, {
+    Future<void> Function(Transaction)? validate,
+  }) async {
     final db = await database;
     final result = await db.transaction((txn) async {
       final uuid = order['uuid'] as String;
+      await _checkHeldOrderCancellation(txn, uuid, order['server_id']);
       final existing = await txn.query(
         'orders',
         where: 'uuid = ?',
@@ -2647,6 +2649,7 @@ CREATE TABLE orders (
         return (order: Map<String, Object?>.of(existing.single), created: false);
       }
 
+      await validate?.call(txn);
       final saved = <String, Object?>{
         ...order,
         'updated_at': order['created_at'],
@@ -2675,12 +2678,15 @@ CREATE TABLE orders (
 
   Future<void> saveOrderOffline(
     Map<String, dynamic> orderValues,
-    List<Map<String, dynamic>> itemValues,
-  ) async {
+    List<Map<String, dynamic>> itemValues, {
+    Future<void> Function(Transaction)? validate,
+  }) async {
     final db = await instance.database;
     await db.transaction((txn) async {
       final String id = (orderValues['server_id'] ?? orderValues['uuid'])
           .toString();
+      await _checkHeldOrderCancellation(txn, id, orderValues['uuid']);
+      await validate?.call(txn);
       final nowIso = DateTime.now().toIso8601String();
 
       // Try to find existing record to get its real UUID
@@ -2727,6 +2733,77 @@ CREATE TABLE orders (
     await _backupCommittedSale();
   }
 
+  static const _heldOrderCancellationPrefix = 'held_order_cancelled:';
+
+  Future<void> _checkHeldOrderCancellation(
+    Transaction txn,
+    String id,
+    Object? alias,
+  ) async {
+    final cancelled = await txn.query(
+      'app_settings',
+      columns: ['key'],
+      where: 'key IN (?, ?)',
+      whereArgs: [
+        '$_heldOrderCancellationPrefix$id',
+        '$_heldOrderCancellationPrefix${alias ?? id}',
+      ],
+      limit: 1,
+    );
+    if (cancelled.isNotEmpty) {
+      throw StateError('This held order was already cancelled');
+    }
+  }
+
+  Future<String?> deleteHeldOrder(String id) async {
+    final db = await database;
+    final deletedUuid = await db.transaction((txn) async {
+      final rows = await txn.query(
+        'orders',
+        columns: ['uuid', 'status', 'server_id', 'inv_no'],
+        where: 'uuid = ? OR server_id = ?',
+        whereArgs: [id, id],
+      );
+      // A retry after a committed cancellation should succeed.
+      if (rows.isEmpty) return null;
+      if (rows.length != 1 || rows.single['status'] != 'draft') {
+        throw StateError('Only held orders can be cancelled through the hub');
+      }
+      final uuid = rows.single['uuid'] as String;
+      final holds = await txn.query(
+        'app_settings',
+        columns: ['key'],
+        where: 'key = ?',
+        whereArgs: ['$_recoveryHoldPrefix$uuid'],
+      );
+      final payments = await txn.query(
+        'payments',
+        columns: ['order_uuid'],
+        where: 'order_uuid IN (?, ?)',
+        whereArgs: [uuid, rows.single['server_id'] ?? uuid],
+        limit: 1,
+      );
+      if (holds.isNotEmpty || payments.isNotEmpty) {
+        throw StateError('This order needs review on the hub before cancellation');
+      }
+      // Keep retries of an earlier create or edit from recreating the order.
+      final serverId = rows.single['server_id']?.toString();
+      final orderIds = {uuid, if (serverId != null && serverId.isNotEmpty) serverId};
+      for (final orderId in orderIds) {
+        await txn.insert('app_settings', {
+          'key': '$_heldOrderCancellationPrefix$orderId',
+          'value': uuid,
+        });
+      }
+      await _removeCachedTableOrders(txn, orderIds, {rows.single['inv_no']?.toString() ?? ''});
+      await txn.delete('order_items', where: 'order_uuid = ?', whereArgs: [uuid]);
+      await txn.delete('orders', where: 'uuid = ?', whereArgs: [uuid]);
+      return uuid;
+    });
+    if (deletedUuid != null) await _backupCommittedSale();
+    return deletedUuid;
+  }
+
   Future<void> deleteOrder(String id, {String? invNo}) async {
     final db = await instance.database;
     await db.transaction((txn) async {
@@ -2736,12 +2813,16 @@ CREATE TABLE orders (
       final whereArgs = [id, id, if (invNo != null) invNo];
       final rows = await txn.query(
         'orders',
-        columns: ['uuid'],
+        columns: ['uuid', 'server_id', 'inv_no'],
         where: where,
         whereArgs: whereArgs,
       );
 
+      final orderIds = {id};
+      final invoices = {if (invNo != null) invNo};
       for (final row in rows) {
+        orderIds.addAll([row['uuid']?.toString() ?? '', row['server_id']?.toString() ?? '']);
+        invoices.add(row['inv_no']?.toString() ?? '');
         final uuid = row['uuid'];
         await txn.delete(
           'order_items',
@@ -2755,8 +2836,58 @@ CREATE TABLE orders (
         );
       }
 
+      await _removeCachedTableOrders(txn, orderIds, invoices);
       await txn.delete('orders', where: where, whereArgs: whereArgs);
     });
+  }
+
+  Future<void> _removeCachedTableOrders(
+    Transaction txn,
+    Set<String> orderIds,
+    Set<String> invoices,
+  ) async {
+    orderIds.removeAll({'', '0'});
+    invoices.removeAll({'', '0', 'LOCAL', 'OFFLINE'});
+    if (orderIds.isEmpty && invoices.isEmpty) return;
+
+    final tables = await txn.query('pos_tables');
+    for (final table in tables) {
+      final cached = table['processing_table'] as String?;
+      if (cached == null || cached.isEmpty) continue;
+
+      final Object? decoded;
+      try {
+        decoded = jsonDecode(cached);
+      } on FormatException {
+        continue;
+      }
+      if (decoded is! List) continue;
+
+      var releasedSeats = 0;
+      final remaining = decoded.where((row) {
+        if (row is! Map) return true;
+        final matchesId = ['sales_odr_id', 'sq_id', 'local_uuid', 'uuid']
+            .any((key) => orderIds.contains(row[key]?.toString()));
+        final invoice = row['sales_odr_inv_no'] ?? row['sq_inv_no'];
+        if (!matchesId && !invoices.contains(invoice?.toString())) return true;
+        releasedSeats += _toInt(row['sales_odr_no_seats'] ?? row['no_seats']);
+        return false;
+      }).toList();
+      if (remaining.length == decoded.length) continue;
+
+      final capacity = _toInt(table['chair_count']);
+      final available = _toInt(table['available_seat_count']);
+      await txn.update(
+        'pos_tables',
+        {
+          'processing_table': jsonEncode(remaining),
+          if (capacity > 0)
+            'available_seat_count': (available + releasedSeats).clamp(0, capacity),
+        },
+        where: 'id = ?',
+        whereArgs: [table['id']],
+      );
+    }
   }
 
   Future<void> markOrderSyncStatus(String id, int isSynced) async {
@@ -3262,10 +3393,14 @@ CREATE TABLE orders (
               table['rt_seat_count'] ?? table['rt_avl_seat'] ??
                   table['rt_avl_seat_count'],
             );
-            final availableSeats = _toInt(
-              table['rt_avl_seat'] ?? table['rt_avl_seat_count'] ?? seatCapacity,
-            );
-            if (seatCapacity <= 0) continue;
+            final reportedAvailability =
+                table['rt_avl_seat'] ?? table['rt_avl_seat_count'];
+            final availableSeats = _toInt(reportedAvailability ?? seatCapacity);
+            if (seatCapacity <= 0 &&
+                reportedAvailability != 0 &&
+                reportedAvailability != '0') {
+              continue;
+            }
 
             batch.insert('pos_tables', {
               'id': _toInt(table['rt_id']),
@@ -3273,7 +3408,9 @@ CREATE TABLE orders (
               'name': table['rt_name'],
               'chair_count': seatCapacity,
               'available_seat_count': availableSeats,
-              'processing_table': jsonEncode(table['processing_table'] ?? []),
+              'processing_table': table['processing_table'] is String
+                  ? table['processing_table']
+                  : jsonEncode(table['processing_table'] ?? []),
               'sort_order': j,
             });
           }
@@ -3291,16 +3428,17 @@ CREATE TABLE orders (
   Future<({
     List<Map<String, Object?>> areas,
     List<Map<String, Object?>> tables,
-  })> getTableLayout() async {
-    final db = await database;
-    return db.transaction((txn) async {
-      final areas = await txn.query('areas', orderBy: 'sort_order ASC');
-      final tables = await txn.query(
-        'pos_tables',
-        orderBy: 'area_id ASC, sort_order ASC',
-      );
-      return (areas: areas, tables: tables);
-    });
+  })> getTableLayout({Transaction? transaction}) async {
+    if (transaction == null) {
+      final db = await database;
+      return db.transaction((txn) => getTableLayout(transaction: txn));
+    }
+    final areas = await transaction.query('areas', orderBy: 'sort_order ASC');
+    final tables = await transaction.query(
+      'pos_tables',
+      orderBy: 'area_id ASC, sort_order ASC',
+    );
+    return (areas: areas, tables: tables);
   }
 
   Future<List<Map<String, dynamic>>> getTablesForArea(int areaId) async {

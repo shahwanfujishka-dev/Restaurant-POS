@@ -5,6 +5,7 @@ import '../Device_Roles/device_roles.dart';
 import '../utils/AppState.dart';
 import 'api_debug_log.dart';
 import 'api_endpoints.dart';
+import 'local_hub_order_service.dart' show HubSeatUnavailable;
 
 class LocalHubClient {
   static final LocalHubClient instance = LocalHubClient._internal();
@@ -57,8 +58,12 @@ class LocalHubClient {
       if (response.statusCode != 200)
         throw Exception('Hub returned HTTP ${response.statusCode}');
       final data = jsonDecode(response.body);
-      if (data is! Map<String, dynamic> || data['success'] != true)
-        throw Exception(data['message'] ?? 'Hub connection failed');
+      if (data is! Map<String, dynamic> || data['success'] != true) {
+        throw StateError('Hub connection failed');
+      }
+      if (data['status'] == 'starting') {
+        throw StateError('Main Cashier is still starting');
+      }
       return data;
     } catch (e) {
       debugPrint('LOCAL HUB CLIENT ERROR: $e');
@@ -192,8 +197,10 @@ class LocalHubClient {
         port: port,
       );
 
-      if (response.statusCode != 200)
+      if (response.statusCode == 409) throw const HubSeatUnavailable();
+      if (response.statusCode != 200) {
         throw Exception('Hub returned HTTP ${response.statusCode}');
+      }
 
       final data = jsonDecode(response.body);
       if (data is Map && data['success'] == false) {
@@ -225,8 +232,11 @@ class LocalHubClient {
         port: port,
       );
 
-      if (response.statusCode != 200)
+      if (response.statusCode == 409) throw const HubSeatUnavailable();
+      if (response.statusCode != 200) {
         throw Exception('Hub returned HTTP ${response.statusCode}');
+      }
+
       final data = jsonDecode(response.body);
       if (data is Map && data['success'] == false) {
         throw Exception(data['message'] ?? 'Hub rejected the request');
@@ -235,6 +245,32 @@ class LocalHubClient {
     } catch (e) {
       debugPrint('LOCAL HUB UPDATE ORDER ERROR: $e');
       rethrow;
+    }
+  }
+
+  Future<void> cancelHeldOrder({
+    required String orderId,
+    required String hostIp,
+    required int port,
+  }) async {
+    final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubCancelOrder);
+    final response = await _sendAuthenticatedRequest(
+      (headers) => _request(
+        'POST',
+        url,
+        headers: headers,
+        body: jsonEncode({'id': orderId}),
+        timeout: const Duration(seconds: 15),
+      ),
+      hostIp: hostIp,
+      port: port,
+    );
+    if (response.statusCode != 200) {
+      throw StateError('Hub cancellation returned HTTP ${response.statusCode}');
+    }
+    final data = jsonDecode(response.body);
+    if (data is! Map || data['success'] != true) {
+      throw StateError('Hub did not confirm the cancellation');
     }
   }
 

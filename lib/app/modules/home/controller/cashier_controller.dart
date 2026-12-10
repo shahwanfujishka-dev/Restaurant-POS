@@ -440,8 +440,31 @@ class CashierController extends GetxController {
     await settleOrder(isComp: true);
   }
 
+  static final _vatNumber = RegExp(r'^[0-9]{15}$');
+  static final _gstin = RegExp(r'^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][A-Z0-9]Z[A-Z0-9]$');
+
+  static String? normalizeCustomerTaxId(String input, {required bool isVat}) {
+    final taxId = input.trim().toUpperCase();
+    return taxId.isEmpty || (isVat ? _vatNumber : _gstin).hasMatch(taxId)
+        ? taxId
+        : null;
+  }
+
   Future<void> settleOrder({bool isComp = false, bool exactCash = false}) async {
     if (isProcessing.value) return;
+    final isVat = AppState.cmpTaxType == 1;
+    final taxId = normalizeCustomerTaxId(
+      customerVatController.text,
+      isVat: isVat,
+    );
+    if (taxId == null) {
+      showSafeSnackbar(
+        (isVat ? 'vat' : 'gstin').tr,
+        (isVat ? 'checkout_invalid_vat' : 'checkout_invalid_gstin').tr,
+      );
+      return;
+    }
+    if (customerVatController.text != taxId) customerVatController.text = taxId;
     if (exactCash && !isComp && paymentMethod.value == 'Cash') {
       _recalculatePaymentAmounts();
     }
@@ -831,6 +854,7 @@ class CashierController extends GetxController {
       final received = isComp ? 0.0 : receivedAmount.value;
       final change = isComp ? 0.0 : changeAmount;
       final customerName = customerNameController.text;
+      final customerTaxId = customerVatController.text.trim();
       final method = isComp ? 'compliment'.tr : paymentMethod.value.tr;
       final discount = discountAmount.value;
       final roundOff = isComp ? 0.0 : roundOffAmount.value;
@@ -907,9 +931,10 @@ class CashierController extends GetxController {
           : (result != null && result['offline'] != true)
           ? orderToPrint.discount
           : discount;
-      final OrderModel orderForPrint = isComp
-          ? orderToPrint.copyWith(totalAmount: 0)
-          : orderToPrint;
+      final orderForPrint = orderToPrint.copyWith(
+        customerTaxId: customerTaxId,
+        totalAmount: isComp ? 0 : null,
+      );
       final printTotal = splitShares.isEmpty
           ? netTotal
           : splitShares.fold(0, (sum, share) => sum + _minorUnits(share)) / 100;

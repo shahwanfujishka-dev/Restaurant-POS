@@ -136,7 +136,11 @@ class OrdersController extends GetxController {
   Future<void> fetchOrders() async {
     try {
       isLoading.value = true;
-      await Future.wait([_fetchActiveOrders(), _fetchSoldOrders()]);
+      final soldRefresh = _fetchSoldOrders();
+      await Future.wait([
+        _fetchActiveOrders(onlineSoldRefresh: DeviceConfig.isOnline ? soldRefresh : null),
+        soldRefresh,
+      ]);
     } catch (e) {
       debugPrint("Error fetching orders: $e");
     } finally {
@@ -171,6 +175,14 @@ class OrdersController extends GetxController {
       }
     }
     return '';
+  }
+
+  String? _customerTaxId(Map? data) {
+    final customer = data?['cust_id'];
+    return (data?['vat_no'] ??
+            (customer is Map ? customer['vat_no'] : null))
+        ?.toString()
+        .trim();
   }
 
   /// Server keeps edit history: superseded rows have sales_ord_sub_flags == 0.
@@ -230,7 +242,7 @@ class OrdersController extends GetxController {
     return owners;
   }
 
-  Future<void> _fetchActiveOrders() async {
+  Future<void> _fetchActiveOrders({Future<void>? onlineSoldRefresh}) async {
     final revision = ++_activeOrdersRevision;
     try {
       final isHubClient = DeviceConfig.isLocal && DeviceConfig.isClient;
@@ -248,13 +260,13 @@ class OrdersController extends GetxController {
       List<OrderModel> allProcessingOrders = [];
       try {
         final tablesController = Get.find<TablesController>();
-        await tablesController.fetchTables();
+        await tablesController.fetchTables(requireFresh: DeviceConfig.isOnline);
 
         for (var area in tablesController.areas) {
           for (var table in area.tables) {
             for (var processing in table.processingTable) {
               if (processing is Map<String, dynamic> &&
-                  _isVisibleServerOrder(processing)) {
+                  _isActiveServerOrder(processing)) {
                 final orderType =
                 (processing['sales_odr_order_type'] as num? ?? 0).toInt();
                 int posStatus =
@@ -348,6 +360,7 @@ class OrdersController extends GetxController {
 
       List<OrderModel> fetchedOrders = [];
       bool hubFetchFailed = false;
+      bool loadedOnlineOrders = false;
 
       if (DeviceConfig.operationMode == OperationMode.local) {
         if (DeviceConfig.role == DeviceRole.client) {
@@ -386,9 +399,12 @@ class OrdersController extends GetxController {
           );
 
           if (response.statusCode == 200) {
-            final data = (response.data['data'] as List? ?? [])
-                .where(_isVisibleServerOrder)
-                .toList();
+            final body = response.data;
+            final rows = body is Map ? body['data'] : null;
+            if (rows is! List || body['success'] == false) {
+              throw const FormatException('Cloud did not return an active order list');
+            }
+            final data = rows.where(_isActiveServerOrder).toList();
             try {
               await _dbHelper.cacheServerOrders(data);
             } catch (e) {
@@ -513,18 +529,17 @@ class OrdersController extends GetxController {
                     .toString(),
               );
             }).toList();
+            loadedOnlineOrders = true;
           }
         } catch (e) {
           debugPrint("fetchOrders: Could not load order list (offline?): $e");
         }
       }
 
-      if (DeviceConfig.operationMode == OperationMode.local &&
-          DeviceConfig.role == DeviceRole.client &&
-          hubFetchFailed) {
-        return;
-      }
+      if (isHubClient && hubFetchFailed) return;
 
+      // Include settlements confirmed by the cloud during this refresh.
+      await onlineSoldRefresh;
       final paidRows = await _dbHelper.getOrdersByStatus(['paid']);
       final paidIds = {
         for (final row in paidRows) ...[
@@ -542,19 +557,19 @@ class OrdersController extends GetxController {
       // A refresh started before a submitted order can have an older snapshot.
       if (revision != _activeOrdersRevision) return;
       finalOrders.removeWhere(isPaid);
+      if (loadedOnlineOrders) {
+        final liveOrders = [...fetchedOrders, ...allProcessingOrders];
+        finalOrders.removeWhere(
+          (order) => !order.isUnsynced &&
+              !liveOrders.any((live) => _sameOrder(order, live)),
+        );
+      }
 
       void reconcileOrder(OrderModel serverOrder) {
         if (!_isVisibleOrder(serverOrder) || isPaid(serverOrder)) return;
-        final int existingIndex = finalOrders.indexWhere((o) {
-          if (o.invNo != "LOCAL" &&
-              o.invNo != "OFFLINE" &&
-              serverOrder.invNo != "LOCAL" &&
-              serverOrder.invNo != "OFFLINE" &&
-              o.invNo == serverOrder.invNo) {
-            return true;
-          }
-          return o.id == serverOrder.id;
-        });
+        final existingIndex = finalOrders.indexWhere(
+          (order) => _sameOrder(order, serverOrder),
+        );
 
         if (existingIndex != -1) {
           finalOrders[existingIndex].isUnsynced = false;
@@ -574,6 +589,9 @@ class OrdersController extends GetxController {
           finalOrders[existingIndex] = localOrder.copyWith(
             captainName: serverOrder.captainName,
             captainId: serverOrder.captainId,
+            sales_odr_pos_status: DeviceConfig.isOnline
+                ? serverOrder.sales_odr_pos_status
+                : null,
           );
 
           if (DeviceConfig.isLocal) return;
@@ -599,8 +617,9 @@ class OrdersController extends GetxController {
 
       if (!isHubClient) {
         for (final order in allProcessingOrders) {
-          if (DeviceConfig.isLocal &&
-              finalOrders.any((local) => _sameOrder(local, order))) {
+          if ((DeviceConfig.isLocal &&
+                  finalOrders.any((local) => _sameOrder(local, order))) ||
+              fetchedOrders.any((cloud) => _sameOrder(cloud, order))) {
             continue;
           }
           reconcileOrder(order);
@@ -1389,6 +1408,7 @@ class OrdersController extends GetxController {
       tableId: tableId,
       tableName: tableName,
       customerName: customerName,
+      customerTaxId: _customerTaxId(payloadMap) ?? _customerTaxId(json),
       tokenNo: tokenNo,
       chairNumber: chairNumber,
       sales_odr_pos_status: (status == OrderStatus.billed)
@@ -1644,6 +1664,7 @@ class OrdersController extends GetxController {
       orders[activeIndex] = existingOrder.copyWith(
         tableName: updatedOrder.tableName,
         customerName: updatedOrder.customerName,
+        customerTaxId: updatedOrder.customerTaxId,
         captainName: updatedOrder.captainName,
         captainId: updatedOrder.captainId,
         tokenNo: updatedOrder.tokenNo,
@@ -1697,6 +1718,7 @@ class OrdersController extends GetxController {
       list[index] = existingOrder.copyWith(
         tableName: updatedOrder.tableName,
         customerName: updatedOrder.customerName,
+        customerTaxId: updatedOrder.customerTaxId,
         captainName: updatedOrder.captainName,
         captainId: updatedOrder.captainId,
         tokenNo: updatedOrder.tokenNo,
@@ -2292,6 +2314,7 @@ class OrdersController extends GetxController {
           .toString(),
       tableName: tableName,
       customerName: customerName,
+      customerTaxId: _customerTaxId(preview) ?? _customerTaxId(responseJson),
       tokenNo: tokenNo,
       chairNumber: chairNumber,
       sales_odr_pos_status: posStatus,
@@ -2692,6 +2715,11 @@ class OrdersController extends GetxController {
       order.status.value != OrderStatus.cancelled &&
       !_wasCancelled(order.id, order.invNo);
 
+  bool _isActiveServerOrder(dynamic row) =>
+      row is Map &&
+      (row['sales_odr_pos_status'] ?? row['res_status']).toString() != '3' &&
+      _isVisibleServerOrder(row);
+
   bool _isVisibleServerOrder(dynamic row) =>
       (row['sales_odr_pos_status'] ?? row['res_status']).toString() != '4' &&
       !_wasCancelled(
@@ -2699,9 +2727,19 @@ class OrdersController extends GetxController {
         (row['sales_odr_inv_no'] ?? '').toString(),
       );
 
-  void _removeCancelledOrder(OrderModel order, {bool matchInvoice = false}) {
-    if (order.id.isNotEmpty) _cancelledOrderKeys.add('id:${order.id}');
+  Future<void> _refreshAfterCancellation(
+    OrderModel order, {
+    bool matchInvoice = false,
+  }) async {
     if (matchInvoice) _cancelledOrderKeys.add(_orderKey(order));
+    removeCancelledOrderById(order.id);
+    if (Get.isRegistered<TablesController>()) {
+      await Get.find<TablesController>().fetchTables();
+    }
+  }
+
+  void removeCancelledOrderById(String id) {
+    if (id.isNotEmpty) _cancelledOrderKeys.add('id:$id');
     orders.removeWhere((o) => !_isVisibleOrder(o));
     soldOrders.removeWhere((o) => !_isVisibleOrder(o));
   }
@@ -2749,6 +2787,25 @@ class OrdersController extends GetxController {
         ),
       );
       if (confirm != true) return;
+      if (DeviceConfig.isLocal &&
+          DeviceConfig.isClient &&
+          order.status.value == OrderStatus.draft) {
+        final hostIp = DeviceConfig.hostIp?.trim();
+        if (hostIp == null || hostIp.isEmpty) {
+          showSafeSnackbar('error'.tr, 'order_cancel_error'.tr);
+          return;
+        }
+        await LocalHubClient.instance.cancelHeldOrder(
+          orderId: order.id,
+          hostIp: hostIp,
+          port: DeviceConfig.hostPort,
+        );
+        await _dbHelper.deleteOrder(order.id);
+        await _refreshAfterCancellation(order);
+        showSafeSnackbar('success'.tr, 'offline_cancel_success'.tr);
+        return;
+      }
+
       final requiresPrinting = DeviceConfig.requireOrderPrinting;
       if (order.isUnsynced &&
           (DeviceConfig.isLocal || !_isRealInvNo(order.invNo))) {
@@ -2771,7 +2828,7 @@ class OrdersController extends GetxController {
         }
 
         await _dbHelper.deleteOrder(order.id);
-        _removeCancelledOrder(order);
+        await _refreshAfterCancellation(order);
         showSafeSnackbar('success'.tr, 'offline_cancel_success'.tr);
         if (!requiresPrinting && shouldPrint) {
           unawaited(_printCancellation(updatedOrder));
@@ -2801,8 +2858,8 @@ class OrdersController extends GetxController {
       final success = await cartController.cancelOrder(order.invNo);
 
       if (success) {
-        _removeCancelledOrder(order, matchInvoice: true);
         await _dbHelper.deleteOrder(order.id, invNo: order.invNo);
+        await _refreshAfterCancellation(order, matchInvoice: true);
         showSafeSnackbar(
           'success'.tr,
           'order_cancel_success'.trParams({'inv': order.invNo}),
