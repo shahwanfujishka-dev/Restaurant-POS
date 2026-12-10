@@ -1883,12 +1883,18 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     final px = rgba.buffer.asUint8List(rgba.offsetInBytes, rgba.lengthInBytes);
     final wb = (iw + 7) >> 3;
 
+    bool isDark(int offset) {
+      final luminance =
+          299 * px[offset] + 587 * px[offset + 1] + 114 * px[offset + 2];
+      return luminance < 160000;
+    }
+
     // last row that has any dark pixel (trims trailing blank rows)
     int last = ih - 1;
     outer:
     for (; last > 0; last--) {
       for (int x = 0; x < iw; x++) {
-        if (px[(last * iw + x) * 4] < 160) break outer;
+        if (isDark((last * iw + x) * 4)) break outer;
       }
     }
     final rows = last + 2 > ih ? ih : last + 2;
@@ -1899,7 +1905,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       final base = r * iw * 4;
       final o = r * wb;
       for (int x = 0; x < iw; x++) {
-        if (px[base + x * 4] < 160) bits[o + (x >> 3)] |= 0x80 >> (x & 7);
+        if (isDark(base + x * 4)) bits[o + (x >> 3)] |= 0x80 >> (x & 7);
       }
     }
 
@@ -2055,6 +2061,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     if (uri == null ||
         (uri.scheme != 'https' && uri.scheme != 'http') ||
         uri.host.isEmpty) {
+      log('Receipt logo unavailable: missing or invalid branch photo URL');
       return const [];
     }
 
@@ -2089,7 +2096,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         recorder.endRecording(),
         width,
         height,
-        bufferedGraphics: true,
       );
       if (bytes.isEmpty) return const [];
       return [
