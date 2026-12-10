@@ -18,6 +18,31 @@ class TablesPage extends StatefulWidget {
 
 class _TablesPageState extends State<TablesPage> {
   TableStatus? _filter;
+  final _selectedFloorKey = GlobalKey();
+  (int, int)? _revealedFloor;
+
+  void _revealSelectedFloor((int, int)? floor) {
+    if (_revealedFloor == floor) return;
+    _revealedFloor = floor;
+    if (floor == null) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _revealedFloor != floor) return;
+      final tabContext = _selectedFloorKey.currentContext;
+      final tab = tabContext?.findRenderObject();
+      if (tabContext == null || tab == null || !tab.attached) return;
+
+      final scrollable = Scrollable.maybeOf(tabContext, axis: Axis.horizontal);
+      scrollable?.position.ensureVisible(
+        tab,
+        alignment: 0.5,
+        duration: MediaQuery.disableAnimationsOf(tabContext)
+            ? Duration.zero
+            : const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -30,6 +55,10 @@ class _TablesPageState extends State<TablesPage> {
         final loading = controller.isLoading.value;
         final areas = controller.areas.toList();
         final selectedArea = controller.selectedArea.value;
+        final selectedIndex = areas.indexWhere((area) => area.id == selectedArea?.id);
+        _revealSelectedFloor(
+          selectedIndex < 0 ? null : (areas[selectedIndex].id, selectedIndex),
+        );
         final tables = controller.visibleTables;
         final counts = <TableStatus, int>{};
         final visible = [
@@ -80,7 +109,11 @@ class _TablesPageState extends State<TablesPage> {
                                             for (final area in areas)
                                               Padding(
                                                 padding: const EdgeInsetsDirectional.only(end: 8),
+                                                key: ValueKey(area.id),
                                                 child: ChoiceChip(
+                                                  key: selectedArea?.id == area.id
+                                                      ? _selectedFloorKey
+                                                      : null,
                                                   label: Text(area.name.tr),
                                                   selected: selectedArea?.id == area.id,
                                                   showCheckmark: false,
