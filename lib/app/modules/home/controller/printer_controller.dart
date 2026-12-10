@@ -295,7 +295,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
     _getProfile(); // warm up
     _initWifi();
-    _loadPaperSetting();
+    unawaited(_loadPaperSetting());
     unawaited(_initializeSavedPrinters());
     unawaited(_savedReceiptJobs);
     unawaited(scanBluetoothPrinters());
@@ -363,6 +363,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         _cols = 48;
       }
     } catch (_) {}
+    if (!isClosed) _prepareBranchLogo();
   }
 
   Future<void> _initWifi() async {
@@ -2008,15 +2009,12 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       String text, {
         bool big = false,
         bool bold = false,
-        bool receiptHeader = false,
       }) async {
     if (_needsRaster(text)) {
-      final line = _L(text, center: true, bold: bold, size: big ? 34 : 24);
-      if (!receiptHeader) return _printStrip(g, line);
-      return [
-        ...g.setStyles(const PosStyles(align: PosAlign.left)),
-        ...await _strip(line, bufferedGraphics: true),
-      ];
+      return _printStrip(
+        g,
+        _L(text, center: true, bold: bold, size: big ? 34 : 24),
+      );
     }
     return g.text(
       text,
@@ -2056,15 +2054,47 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     ]);
   }
 
-  Future<List<int>> _branchLogoBytes(Generator g) async {
-    final uri = Uri.tryParse(AppState.branchPhotoUrl ?? '');
+  (String, int)? _branchLogoKey;
+  List<int> _cachedBranchLogo = const [];
+  Future<List<int>>? _branchLogoLoad;
+  DateTime? _branchLogoRetryAt;
+
+  void _prepareBranchLogo() {
+    final key = (AppState.branchPhotoUrl?.trim() ?? '', _dots);
+    if (_branchLogoKey != key) {
+      _branchLogoKey = key;
+      _cachedBranchLogo = const [];
+      _branchLogoLoad = null;
+      _branchLogoRetryAt = null;
+    }
+
+    final retryAt = _branchLogoRetryAt;
+    if (_cachedBranchLogo.isNotEmpty ||
+        _branchLogoLoad != null ||
+        (retryAt != null && DateTime.now().isBefore(retryAt))) {
+      return;
+    }
+
+    final uri = Uri.tryParse(key.$1);
     if (uri == null ||
         (uri.scheme != 'https' && uri.scheme != 'http') ||
         uri.host.isEmpty) {
-      log('Receipt logo unavailable: missing or invalid branch photo URL');
-      return const [];
+      return;
     }
 
+    final load = _renderBranchLogo(uri, key.$2);
+    _branchLogoLoad = load;
+    unawaited(load.then((bytes) {
+      if (isClosed || _branchLogoLoad != load) return;
+      _branchLogoLoad = null;
+      _cachedBranchLogo = bytes;
+      if (bytes.isEmpty) {
+        _branchLogoRetryAt = DateTime.now().add(const Duration(seconds: 30));
+      }
+    }));
+  }
+
+  Future<List<int>> _renderBranchLogo(Uri uri, int dots) async {
     ui.ImmutableBuffer? buffer;
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
@@ -2075,7 +2105,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           .timeout(const Duration(seconds: 3));
       buffer = await ui.ImmutableBuffer.fromUint8List(await file.readAsBytes());
       descriptor = await ui.ImageDescriptor.encoded(buffer);
-      final dots = _dots;
       final scale = math.min(
         1.0,
         math.min(dots / 2 / descriptor.width, 160 / descriptor.height),
@@ -2092,17 +2121,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       final canvas = Canvas(recorder);
       canvas.drawColor(Colors.white, BlendMode.src);
       canvas.drawImage(logo, Offset.zero, Paint());
-      final bytes = await _rasterBytes(
-        recorder.endRecording(),
-        width,
-        height,
-      );
-      if (bytes.isEmpty) return const [];
-      return [
-        ...g.setStyles(const PosStyles(align: PosAlign.center)),
-        ...bytes,
-        ...g.emptyLines(1),
-      ];
+      return await _rasterBytes(recorder.endRecording(), width, height);
     } catch (error) {
       log('Receipt logo unavailable (${error.runtimeType})');
       return const [];
@@ -2115,20 +2134,44 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   }
 
   Future<List<int>> _headerBytes(Generator g) async {
-    Future<List<int>> line(String text, {bool big = false}) =>
-        _textLine(g, text, big: big, receiptHeader: true);
+    _prepareBranchLogo();
+    final logo = _cachedBranchLogo;
+    final bytes = <int>[
+      if (logo.isNotEmpty) ...[
+        ...g.setStyles(const PosStyles(align: PosAlign.center)),
+        ...logo,
+        ...g.emptyLines(1),
+      ],
+    ];
+    final branchName = AppState.branchName.trim();
+    final address = AppState.branchAddress
+        .split(RegExp(r'\r\n|[\r\n\u2028\u2029]'))
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .join('\n');
+    final phone = AppState.branchPhNo.trim();
+    final mobile = AppState.branchMob.trim();
+    final taxNumber = AppState.branchVat.trim();
+    final taxLabel = AppState.cmpTaxType == 1 ? 'VAT No:' : 'GST No:';
 
-    List<int> b = [...await _branchLogoBytes(g)];
-    b += await line(AppState.branchName, big: true);
-    b += await line(AppState.branchAddress);
-    b += await line("Ph:${AppState.branchPhNo}");
-    b += await line("MOB:${AppState.branchMob}");
-    b += await line(
-      AppState.cmpTaxType != 1
-          ? "GST No: ${AppState.branchVat}"
-          : "VAT No: ${AppState.branchVat}",
-    );
-    return b;
+    if (branchName.isNotEmpty) {
+      bytes.addAll(
+        await _printStrip(g, _L(branchName, center: true, bold: true, size: 30)),
+      );
+    }
+    final contacts = [
+      if (phone.isNotEmpty) 'Ph:\u00a0$phone',
+      if (mobile.isNotEmpty) 'MOB:\u00a0$mobile',
+    ].join('   ');
+    final details = [
+      if (address.isNotEmpty) address,
+      if (contacts.isNotEmpty) contacts,
+      if (taxNumber.isNotEmpty) '$taxLabel $taxNumber',
+    ].join('\n');
+    if (details.isNotEmpty) {
+      bytes.addAll(await _printStrip(g, _L(details, center: true, size: 22)));
+    }
+    return bytes;
   }
 
   bool get _upiAvailable =>
@@ -2339,8 +2382,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     List<int> b = g.reset();
     b += g.setGlobalFont(PosFontType.fontA);
     b += await _headerBytes(g);
-    final receiptRule = '-' * (_paperSize == PaperSize.mm58 ? 28 : 40);
-    b += g.text(receiptRule);
+    final receiptRule = await _printStrip(g, const _L.hr());
+    b += receiptRule;
 
     final String cust = customerName ?? order.customerName ?? "Cash Customer";
     if (cust.trim().isNotEmpty) b += await _kv(g, "Customer:", cust);
@@ -2377,10 +2420,19 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     );
     if (_isDineIn(order)) b += await _kv(g, "Table:", order.tableName);
 
-    b += g.text(receiptRule);
+    b += receiptRule;
+
+    final itemWidth = _paperSize == PaperSize.mm58 ? 6 : 7;
+    final amountWidth = 9 - itemWidth;
+    final itemWhitespace = RegExp(r'[\s\u0085\u2028\u2029]+');
+    final itemBreakHints = RegExp(r'[\u00ad\u200b\ufeff]');
+    String itemName(String value) => value
+        .replaceAll(itemBreakHints, '')
+        .replaceAll(itemWhitespace, ' ')
+        .trim();
 
     b += g.row([
-      PosColumn(text: "Item", width: 6),
+      PosColumn(text: "Item", width: itemWidth),
       PosColumn(text: "Qty", width: 1),
       PosColumn(
         text: "Price",
@@ -2389,11 +2441,11 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       ),
       PosColumn(
         text: "Amount",
-        width: 3,
+        width: amountWidth,
         styles: const PosStyles(align: PosAlign.right),
       ),
     ]);
-    b += g.text(receiptRule);
+    b += receiptRule;
 
     double calculatedSubTotal = 0;
     double calculatedTax = 0;
@@ -2405,7 +2457,14 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       preserveNotes: false,
     );
 
+    var firstItem = true;
     for (final item in receiptItems.values) {
+      if (!firstItem) {
+        // ESC J feeds a few dots without inserting a full blank text line.
+        b.addAll(const [0x1B, 0x4A, 4]);
+      }
+      firstItem = false;
+
       final double taxPer = item.product.taxPer;
       final double baseQty = item.unit.unitBaseQty.toDouble();
       final double qty = item.quantity.toDouble();
@@ -2422,7 +2481,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       calculatedSubTotal += lineSubTotal;
       calculatedTax += vatAmount;
 
-      b += await _nameRow(g, item.product.name, 6, [
+      b += await _nameRow(g, itemName(item.product.name), itemWidth, [
         PosColumn(text: item.quantity.toString(), width: 1),
         PosColumn(
           text: price.toStringAsFixed(2),
@@ -2431,7 +2490,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         ),
         PosColumn(
           text: lineSubTotal.toStringAsFixed(2),
-          width: 3,
+          width: amountWidth,
           styles: const PosStyles(align: PosAlign.right),
         ),
       ]);
@@ -2441,7 +2500,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         final double addonTotal = addon.price * addon.quantity.value;
         calculatedSubTotal += addonTotal;
         if (addon.price > 0) {
-          b += await _nameRow(g, " + ${addon.name}", 6, [
+          b += await _nameRow(g, "+ ${itemName(addon.name)}", itemWidth, [
             PosColumn(text: addon.quantity.value.toString(), width: 1),
             PosColumn(
               text: addon.price.toStringAsFixed(2),
@@ -2450,13 +2509,12 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
             ),
             PosColumn(
               text: addonTotal.toStringAsFixed(2),
-              width: 3,
+              width: amountWidth,
               styles: const PosStyles(align: PosAlign.right),
             ),
           ]);
         }
       }
-
     }
 
     final double finalSubTotal = (order.subTotal > 0)
@@ -2466,7 +2524,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         ? 0.0
         : ((order.totalTax > 0) ? order.totalTax : calculatedTax);
 
-    b += g.text(receiptRule);
+    b += receiptRule;
     b += await _kv(g, "Sub Total", finalSubTotal.toStringAsFixed(2), kw: 6);
 
     if (AppState.cmpTaxType == 1) {
@@ -2518,7 +2576,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     }
 
     b += await _kv(g, "NET TOTAL", netTotal.toStringAsFixed(2), kw: 6);
-    b += g.text(receiptRule);
+    b += receiptRule;
 
     if (splitShares.isNotEmpty) {
       b += await _kv(g, "Split between", "${splitShares.length} guests", kw: 6);
@@ -2535,7 +2593,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           b += await _kv(g, label, entry.key, kw: 6);
         }
       }
-      b += g.text(receiptRule);
+      b += receiptRule;
     } else if (!isCompliment && _upiAvailable) {
       b += _upiQrBytes(g, amount: netTotal, note: invoiceLabel);
     }
