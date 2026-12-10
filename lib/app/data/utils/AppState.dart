@@ -202,7 +202,7 @@ class AppState {
         await _storage.write(key, profile[key]);
       }
       await _storage.write('user_profile', profile);
-      if (isCaptain) await LocalHubServer.instance.stop();
+      await LocalHubServer.instance.stop();
     } finally {
       isChangingUser = false;
     }

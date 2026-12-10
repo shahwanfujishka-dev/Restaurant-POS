@@ -369,7 +369,9 @@ class CashierWidgets {
             (AppState.cmpTaxType == 1 ? 'vat' : 'gstin').tr,
             customerVatController,
             colors,
-            keyboardType: TextInputType.text,
+            keyboardType: AppState.cmpTaxType == 1
+                ? TextInputType.number
+                : TextInputType.text,
           ),
           const SizedBox(height: 10),
         ],

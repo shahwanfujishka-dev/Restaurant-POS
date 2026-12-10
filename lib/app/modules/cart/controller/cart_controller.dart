@@ -1419,6 +1419,7 @@ class CartController extends GetxController {
         request['table_name'] ?? table['rt_name'];
     preview['sales_odr_date'] ??= request['saleqt_date'];
     preview['sale_agent'] ??= request['sale_agent'];
+    preview['vat_no'] ??= request['vat_no'];
     if ((preview['agent_name']?.toString().trim() ?? '').isEmpty &&
         selectedCaptainName.value.isNotEmpty) {
       preview['agent_name'] = selectedCaptainName.value;
@@ -1432,6 +1433,27 @@ class CartController extends GetxController {
     }
     response['preview'] = preview;
     return response;
+  }
+
+  bool _showOnlineOrderRejection(Map<String, dynamic> response) {
+    final message = response['message'];
+    final preview = response['preview'];
+    final previewMessage = preview is Map ? preview['message'] : null;
+    for (final result in [message, previewMessage]) {
+      if (result is Map && (result['status']?.toString() == '0' ||
+          result['status'] == false)) {
+        _showOrderRejection(result['msg']?.toString() ?? 'The server rejected the order.');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void _showOrderRejection(String message) {
+    showSafeSnackbar("Order Not Saved", message);
+    if (Get.isRegistered<TablesController>()) {
+      unawaited(Get.find<TablesController>().fetchTables(silent: true));
+    }
   }
 
   Future<bool> _prepareRequiredPrinting(
@@ -1697,6 +1719,9 @@ class CartController extends GetxController {
             resolvedBranchInv = hostOrder?['branch_inv']?.toString() ?? '';
             offlineToken = hostOrder?['token_no']?.toString();
           }
+        } on HubSeatUnavailable catch (error) {
+          _showOrderRejection(error.toString());
+          return null;
         } catch (e) {
           log("❌ LOCAL ORDER SAVE FAILED: $e");
           showSafeSnackbar(
@@ -1756,18 +1781,16 @@ class CartController extends GetxController {
         }
 
         if (response.statusCode == 200) {
+          final raw = response.data is Map
+              ? Map<String, dynamic>.from(response.data)
+              : Map<String, dynamic>.from(jsonDecode(response.data) as Map);
+          if (_showOnlineOrderRejection(raw)) return null;
+          final responseData = _attachOrderRequestFallbacks(raw, body);
+
           debugPrint('======================================');
           debugPrint('✅ ORDER API SUCCESS');
           debugPrint('Order UUID : $orderUuid');
           debugPrint('Status Code: ${response.statusCode}');
-
-          final Map<String, dynamic> responseData =
-              _attachOrderRequestFallbacks(
-                response.data is Map
-                    ? Map<String, dynamic>.from(response.data)
-                    : jsonDecode(response.data),
-                body,
-              );
 
           try {
             final message = responseData['message'];
@@ -2700,6 +2723,9 @@ class CartController extends GetxController {
                   res['branch_inv']?.toString() ?? resolvedBranchInv;
             }
           }
+        } on HubSeatUnavailable catch (error) {
+          _showOrderRejection(error.toString());
+          return null;
         } catch (e) {
           log("❌ LOCAL updateOrder FAILED: $e");
           if (isLocalHubClient && _isHubConnectionError(e)) {
@@ -2748,15 +2774,12 @@ class CartController extends GetxController {
         );
 
         if (response.statusCode == 200) {
+          final raw = response.data is Map
+              ? Map<String, dynamic>.from(response.data)
+              : Map<String, dynamic>.from(jsonDecode(response.data) as Map);
+          if (_showOnlineOrderRejection(raw)) return null;
+          final realResponse = _attachOrderRequestFallbacks(raw, body);
           debugPrint("✅ Order updated online: ${editingOrderId.value}");
-
-          final Map<String, dynamic> realResponse =
-              _attachOrderRequestFallbacks(
-                response.data is Map
-                    ? Map<String, dynamic>.from(response.data)
-                    : jsonDecode(response.data),
-                body,
-              );
 
           try {
             final message = realResponse['message'];
@@ -2916,6 +2939,7 @@ class CartController extends GetxController {
         "sales_odr_total": isCompliment ? 0 : totalWithTax,
         "sales_odr_tax": totalTax,
         "cust_name": body["cust_name"],
+        "vat_no": body["vat_no"],
         "tot_disc": body["sq_disc"],
         "sales_odr_roundoff": body["sales_roundoff"],
         "sales_odr_pos_status": isDraft
@@ -3070,6 +3094,7 @@ class CartController extends GetxController {
         "sales_odr_total": totalWithTax,
         "sales_odr_tax": totalTax,
         "cust_name": body["cust_name"],
+        "vat_no": body["vat_no"],
         "tot_disc": body["sq_disc"],
         "sales_odr_roundoff": body["sales_roundoff"],
         "sales_odr_pos_status": isDraft

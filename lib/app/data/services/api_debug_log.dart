@@ -29,10 +29,14 @@ abstract final class ApiDebugLog {
         },
         onError: (error, handler) {
           final options = error.requestOptions;
+          final cause = error.error;
+          final reason = error.type == DioExceptionType.unknown && cause != null
+              ? '${error.type.name}: ${cause.runtimeType}'
+              : error.type.name;
           failure(
             options.method,
             options.uri,
-            error.type.name,
+            reason,
             status: error.response?.statusCode,
             body: error.response?.data,
           );

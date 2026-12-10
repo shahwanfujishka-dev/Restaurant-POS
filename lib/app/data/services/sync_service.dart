@@ -244,6 +244,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         create['branch_ref_no'],
       ]),
       'subs': preview?['sales_order_sub'] ?? [],
+      'settlement_unconfirmed': false,
     };
     await _dbHelper.saveSetting('sync_step1_$uuid', jsonEncode(step1));
     final db = await _dbHelper.database;
@@ -1476,18 +1477,108 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       'sq_inv_no': sqInv,
     };
 
-    log(
-      "SyncService: [STEP 2] update_sales_order for $uuid (sq_id: $sqId, branch_ref_no: ${body['branch_ref_no']})",
+    final checkpointKey = 'sync_step1_$uuid';
+    final sessionVersion = AppState.sessionVersion;
+    if (step1['settlement_unconfirmed'] != false) {
+      if (step1.containsKey('settlement_payload') &&
+          step1['settlement_payload'] != order['payload']) {
+        await _reportUnconfirmedSettlement(order, body, sqInv);
+        return;
+      }
+      final sold = await _lookupSettlement(body, sqId, sqInv, sold: true);
+      if (sold != null && _settlementStatus(sold) == 3) {
+        await _acknowledgeSettlement(order, body, step1, sold);
+        return;
+      }
+
+      if (sessionVersion != AppState.sessionVersion || AppState.isChangingUser) {
+        return;
+      }
+      final open = await _lookupSettlement(body, sqId, sqInv, sold: false);
+      if (sessionVersion != AppState.sessionVersion || AppState.isChangingUser) {
+        return;
+      }
+      final status = open == null ? null : _settlementStatus(open);
+      if (status == 3) {
+        await _acknowledgeSettlement(order, body, step1, open!);
+        return;
+      }
+      if (status != 0 && status != 1 && status != 2) {
+        await _reportUnconfirmedSettlement(order, body, sqInv);
+        return;
+      }
+    }
+
+    // Persist before sending so a restart can reconcile a lost response.
+    await _dbHelper.saveSetting(
+      checkpointKey,
+      jsonEncode({
+        ...step1,
+        'settlement_unconfirmed': true,
+        'settlement_payload': order['payload'],
+      }),
     );
-    final res2 = await _apiService.post(
-      ApiEndpoints.updateSalesOrder,
-      data: body,
-    );
-    if (res2.statusCode != 200) return;
-    dynamic d2 = res2.data;
-    if (d2 is String) d2 = jsonDecode(d2);
+    log('SyncService: [STEP 2] Settling $uuid (live invoice $sqInv)');
+    final dynamic d2;
+    int? responseStatus;
+    final responseOptions = Options(responseType: ResponseType.plain);
+    try {
+      Response response;
+      try {
+        response = await _apiService.post(
+          ApiEndpoints.updateSalesOrder,
+          data: body,
+          options: responseOptions,
+        );
+      } on DioException catch (error) {
+        if (error.type != DioExceptionType.connectionTimeout) rethrow;
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        if (sessionVersion != AppState.sessionVersion || AppState.isChangingUser) {
+          return;
+        }
+        response = await _apiService.post(
+          ApiEndpoints.updateSalesOrder,
+          data: body,
+          options: responseOptions,
+        );
+      }
+      responseStatus = response.statusCode;
+      if (responseStatus != 200) {
+        await _reportUnconfirmedSettlement(order, body, sqInv);
+        return;
+      }
+      d2 = response.data is String ? jsonDecode(response.data) : response.data;
+    } on DioException catch (error) {
+      if (error.type == DioExceptionType.cancel) return;
+      final cause = error.error?.runtimeType;
+      log('SyncService: Settlement response failed for $uuid '
+          '(${error.type.name}, HTTP ${error.response?.statusCode ?? 'unavailable'}, '
+          'cause: ${cause ?? 'unavailable'})');
+      if (error.type == DioExceptionType.connectionTimeout) {
+        await _dbHelper.saveSetting(checkpointKey, jsonEncode({
+          ...step1,
+          'settlement_unconfirmed': false,
+        }));
+        await _reportOrderRejection(order, body, {
+          'msg': 'Could not connect to settle live invoice $sqInv. '
+              'The sale is saved locally and will retry on the next sync.',
+        });
+        return;
+      }
+      await _recoverSettlement(order, body, step1, sqId, sqInv);
+      return;
+    } on FormatException {
+      log('SyncService: Settlement returned invalid JSON for live invoice '
+          '$sqInv (HTTP $responseStatus)');
+      await _recoverSettlement(order, body, step1, sqId, sqInv);
+      return;
+    }
     final msg2 = d2 is Map ? d2['message'] : null;
     if (msg2 is Map && _safeInt(msg2['status']) == 0 && msg2['status'] != null) {
+      await _dbHelper.saveSetting(checkpointKey, jsonEncode({
+        ...step1,
+        'settlement_unconfirmed': false,
+      }));
       log("SyncService: ❌ Step 2 rejected: ${msg2['msg']}");
       await _reportOrderRejection(order, body, msg2);
       return;
@@ -1500,11 +1591,86 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         d2['success'] == false ||
         (preview2 == null &&
             _safeInt(msg2 is Map ? msg2['status'] : null) != 1)) {
-      await _reportOrderRejection(order, body, const {
-        'msg': 'The live server did not confirm settlement.',
-      });
+      await _recoverSettlement(order, body, step1, sqId, sqInv);
       return;
     }
+    await _acknowledgeSettlement(order, body, step1, preview2);
+  }
+
+  int? _settlementStatus(Map preview) => int.tryParse(
+    '${preview['sales_odr_pos_status'] ?? preview['res_status']}',
+  );
+
+  Future<Map?> _lookupSettlement(
+    Map<String, dynamic> body,
+    int serverId,
+    int invoice, {
+    required bool sold,
+  }) async {
+    try {
+      final response = await _apiService.post(
+        sold ? ApiEndpoints.getSoldOrderDetails : ApiEndpoints.getOrderDetails,
+        data: {
+          'usr_id': body['usr_id'],
+          'sales_odr_inv_no': invoice,
+          'cmp_tax': AppState.cmpTaxType,
+          if (sold) 'is_reprint': 1,
+        },
+      );
+      final decoded = response.data is String
+          ? jsonDecode(response.data)
+          : response.data;
+      if (response.statusCode != 200 || decoded is! Map ||
+          decoded['success'] == false) {
+        return null;
+      }
+      final data = decoded['data'];
+      final preview = data is Map && data['preview'] is Map ? data['preview'] : data;
+      if (preview is! Map ||
+          _safeInt(preview['sales_odr_id'] ?? preview['sq_id']) != serverId ||
+          _safeInt(preview['sales_odr_inv_no'] ?? preview['sq_inv_no']) != invoice) {
+        return null;
+      }
+      return preview;
+    } on DioException catch (error) {
+      log('SyncService: Invoice $invoice lookup failed (${error.type.name})');
+    } on FormatException {
+      log('SyncService: Invoice $invoice lookup returned invalid JSON');
+    }
+    return null;
+  }
+
+  Future<void> _recoverSettlement(
+    Map<String, dynamic> order,
+    Map<String, dynamic> body,
+    Map<String, dynamic> step1,
+    int serverId,
+    int invoice,
+  ) async {
+    final sold = await _lookupSettlement(body, serverId, invoice, sold: true);
+    if (sold != null && _settlementStatus(sold) == 3) {
+      await _acknowledgeSettlement(order, body, step1, sold);
+      return;
+    }
+    await _reportUnconfirmedSettlement(order, body, invoice);
+  }
+
+  Future<void> _reportUnconfirmedSettlement(
+    Map<String, dynamic> order,
+    Map<String, dynamic> body,
+    int invoice,
+  ) => _reportOrderRejection(order, body, {
+    'msg': 'Live invoice $invoice was created. Settlement is unconfirmed. '
+        'The sale is saved locally and sync will verify its live status.',
+  });
+
+  Future<void> _acknowledgeSettlement(
+    Map<String, dynamic> order,
+    Map<String, dynamic> body,
+    Map<String, dynamic> step1,
+    Map? preview2,
+  ) async {
+    final uuid = order['uuid'] as String;
     final String? finalBranch =
         preview2?['sales_odr_sales_branch_inv']?.toString() ??
         preview2?['sales_odr_branch_inv']?.toString() ??

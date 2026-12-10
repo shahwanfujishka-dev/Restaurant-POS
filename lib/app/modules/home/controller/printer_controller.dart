@@ -2338,6 +2338,12 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
     final String cust = customerName ?? order.customerName ?? "Cash Customer";
     if (cust.trim().isNotEmpty) b += await _kv(g, "Customer:", cust);
+    final customerTaxId = order.customerTaxId?.trim() ?? '';
+    if (customerTaxId.isNotEmpty && customerTaxId.toLowerCase() != 'null') {
+      final label =
+          AppState.cmpTaxType == 1 ? 'Customer VAT' : 'Customer GSTIN';
+      b += await _kv(g, label, customerTaxId, kw: 6);
+    }
 
     b += await _kv(g, isSale ? "Inv No:" : "Order No:", invoiceLabel);
 

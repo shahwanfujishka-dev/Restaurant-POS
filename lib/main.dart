@@ -14,10 +14,12 @@ import 'package:get_storage/get_storage.dart';
 import 'package:path/path.dart' show join;
 import 'package:sqflite/sqflite.dart' as mobile_sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'app/data/Device_Roles/device_roles.dart';
 import 'app/data/services/api_debug_log.dart';
 import 'app/data/services/api_endpoints.dart';
 import 'app/data/services/api_services.dart';
 import 'app/data/services/database_helper.dart';
+import 'app/data/services/local_hub_network.dart';
 import 'app/data/services/local_hub_server.dart';
 import 'app/data/services/sync_service.dart';
 import 'app/data/translations/app_translations.dart';
@@ -134,10 +136,14 @@ Future<void> _initializeCrashReporting() async {
 Future<void> _startNormalApp() async {
   final savedLang = GetStorage().read('app_language') ?? 'en';
   final initialLocale = savedLang == 'ar' ? const Locale('ar', 'AR') : const Locale('en', 'US');
-  try {
-    await LocalHubServer.instance.start();
-  } catch (e) {
-    debugPrint("Main: Failed to start LocalHubServer (port in use or network error): $e");
+  if (DeviceConfig.isLocal && DeviceConfig.isServer) {
+    try {
+      await LocalHubServer.instance.start();
+    } on LocalHubConflict catch (error) {
+      await LocalHubServer.configureClient(error.peer);
+    } catch (error) {
+      debugPrint('Main: Failed to start LocalHubServer: $error');
+    }
   }
   _markStartup('local_hub');
   final apiService = Get.put(ApiService(), permanent: true);

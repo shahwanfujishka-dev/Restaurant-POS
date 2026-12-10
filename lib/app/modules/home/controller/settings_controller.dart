@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:developer';
 import 'dart:io';
-import 'dart:math' as math;
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -115,7 +114,7 @@ class SettingsController extends GetxController {
 
   void _initializeHub() async {
     isHubServerRunning.value = LocalHubServer.instance.isRunning;
-    if (isLocalMode && isHost && !isHubServerRunning.value) {
+    if (isLocalMode && isHost) {
       await startLocalServer();
     }
     if (isLocalMode && isHost) {
@@ -395,99 +394,28 @@ class SettingsController extends GetxController {
     }
   }
 
-  Future<Map<String, String>?> _scanSubnetForHost({
-    required String myDeviceId,
-    required int port,
-  }) async {
-    final String? myIp = await LocalHubNetwork.getLocalIp();
-    if (myIp == null) return null;
-    final segments = myIp.split('.');
-    if (segments.length != 4) return null;
-    final prefix = '${segments[0]}.${segments[1]}.${segments[2]}';
-    const int chunkSize = 32;
-    for (int start = 1; start <= 254; start += chunkSize) {
-      final end = math.min(start + chunkSize - 1, 254);
-      final candidates = [
-        for (int i = start; i <= end; i++)
-          if ('$prefix.$i' != myIp) '$prefix.$i',
-      ];
-      final results = await Future.wait(
-        candidates.map((ip) async {
-          try {
-            final status = await LocalHubClient.instance
-                .testConnection(hostIp: ip, port: port)
-                .timeout(const Duration(milliseconds: 350));
-            return MapEntry(ip, status);
-          } catch (_) {
-            return null;
-          }
-        }),
-      );
-      for (final entry in results) {
-        if (entry == null) continue;
-        final respondingId = entry.value['hostDeviceId']?.toString();
-        if (respondingId != null &&
-            respondingId.isNotEmpty &&
-            respondingId != myDeviceId) {
-          return {'ip': entry.key, 'deviceId': respondingId};
-        }
-      }
-    }
-    return null;
-  }
-
   Future<void> becomeHost() async {
     if (AppState.isCaptain || isChangingRole.value) return;
     isChangingRole.value = true;
     try {
-      final String myDeviceId = await _getOrCreateDeviceId();
-      String? conflictIp;
-      final String? knownPeerIp = DeviceConfig.hostIp;
-      if (knownPeerIp != null && knownPeerIp.trim().isNotEmpty) {
-        try {
-          final status = await LocalHubClient.instance
-              .testConnection(hostIp: knownPeerIp, port: hostPort.value)
-              .timeout(const Duration(seconds: 2));
-          final respondingId = status['hostDeviceId']?.toString();
-          if (respondingId != null &&
-              respondingId.isNotEmpty &&
-              respondingId != myDeviceId)
-            conflictIp = knownPeerIp;
-        } catch (_) {}
-      }
-      if (conflictIp == null) {
-        final scanResult = await _scanSubnetForHost(
-          myDeviceId: myDeviceId,
-          port: hostPort.value,
-        );
-        if (scanResult != null) conflictIp = scanResult['ip'];
-      }
-      if (conflictIp != null) {
-        Get.snackbar(
-          'settings_host_already_running'.tr,
-          'settings_host_conflict'.trParams({'ip': conflictIp}),
-        );
-        return;
-      }
       String? downloadMessage;
       if (isLocalMode && Get.isRegistered<OrdersController>()) {
         downloadMessage = await _offerActiveOrderDownload();
         if (downloadMessage == null) return;
       }
 
-      await DeviceConfig.setRole(DeviceRole.server);
-      deviceRoleRx.value = DeviceRole.server;
       if (isLocalMode) {
         await startLocalServer();
-        _startConnectedDevicesPolling();
+        if (!isHubServerRunning.value) return;
       }
+      await DeviceConfig.setRole(DeviceRole.server);
+      deviceRoleRx.value = DeviceRole.server;
+      if (isLocalMode) _startConnectedDevicesPolling();
       await _refreshControllers();
-      final hostMessage = isLocalMode && !isHubServerRunning.value
-          ? 'local_mode_hub_unavailable'.tr
-          : 'settings_host_enabled_desc'.tr;
+      final message = 'settings_host_enabled_desc'.tr;
       showSafeSnackbar(
         'settings_host_enabled'.tr,
-        downloadMessage == null ? hostMessage : '$hostMessage\n$downloadMessage',
+        downloadMessage == null ? message : '$message\n$downloadMessage',
       );
     } finally {
       isChangingRole.value = false;
@@ -543,38 +471,37 @@ class SettingsController extends GetxController {
   }
 
   Future<void> startLocalServer() async {
-    if (AppState.isCaptain) return;
+    if (!isLocalMode || AppState.isCaptain) return;
     try {
-      final String myDeviceId = await _getOrCreateDeviceId();
-      final String? probeIp = await LocalHubNetwork.getLocalIp();
-      if (probeIp != null) {
-        try {
-          final status = await LocalHubClient.instance.testConnection(
-            hostIp: probeIp,
-            port: hostPort.value,
-          );
-          final String? respondingDeviceId = status['hostDeviceId']?.toString();
-          if (respondingDeviceId != null &&
-              respondingDeviceId.isNotEmpty &&
-              respondingDeviceId != myDeviceId) {
-            Get.snackbar(
-              'settings_host_already_running'.tr,
-              'settings_host_conflict'.trParams({'ip': probeIp}),
-            );
-            return;
-          }
-        } catch (_) {}
-      }
-      if (!LocalHubServer.instance.isRunning)
-        await LocalHubServer.instance.start();
-      isHubServerRunning.value = true;
+      await LocalHubServer.instance.start();
+      isHubServerRunning.value = LocalHubServer.instance.isRunning;
+      if (!isHubServerRunning.value) return;
+      deviceId.value = DeviceConfig.deviceId;
       final ip = LocalHubServer.instance.hostAddress;
-      if (ip != null) {
-        hostIp.value = ip;
-        await DeviceConfig.setHostIp(ip);
-      }
-    } catch (e) {
+      final port = LocalHubServer.instance.port;
+      hostIp.value = ip;
+      hostPort.value = port;
+      await DeviceConfig.setHostIp(ip);
+      await DeviceConfig.setHostPort(port);
+    } on LocalHubConflict catch (error) {
+      await LocalHubServer.configureClient(error.peer);
       isHubServerRunning.value = false;
+      deviceRoleRx.value = DeviceRole.client;
+      hostIp.value = error.peer.ip;
+      hostPort.value = error.peer.port;
+      isHubConnected.value = false;
+      _deviceListTimer?.cancel();
+      connectedDevices.clear();
+      toggleBackgroundSync(false);
+      showSafeSnackbar(
+        'settings_host_already_running'.tr,
+        'settings_host_conflict'.trParams({'ip': error.peer.ip}),
+      );
+      unawaited(verifyConnection());
+    } catch (error) {
+      isHubServerRunning.value = false;
+      debugPrint('Could not start Main Cashier: $error');
+      showSafeSnackbar('error'.tr, 'local_mode_hub_unavailable'.tr);
     }
   }
 

@@ -33,6 +33,7 @@ abstract final class ApiEndpoints {
   static const hubPrinterAssignments = '/printers/assignments';
   static const hubCreateOrder = '/orders/create';
   static const hubUpdateOrder = '/orders/update';
+  static const hubCancelOrder = '/orders/cancel';
   static const hubListOrders = '/orders/list';
   static const hubListSoldOrders = '/orders/sold';
   static const hubOrderDetails = '/orders/details';

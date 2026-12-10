@@ -61,6 +61,7 @@ class OrderModel {
   final String tableId;
   final String tableName;
   final String? customerName;
+  final String? customerTaxId;
   final String? tokenNo;
   final String? captainName;
   final int? captainId;
@@ -101,6 +102,7 @@ class OrderModel {
     required this.tableId,
     required this.tableName,
     this.customerName,
+    this.customerTaxId,
     this.tokenNo,
     this.captainName,
     this.captainId,
@@ -153,6 +155,7 @@ class OrderModel {
     String? tableId,
     String? tableName,
     String? customerName,
+    String? customerTaxId,
     String? tokenNo,
     String? captainName,
     int? captainId,
@@ -193,6 +196,7 @@ class OrderModel {
       tableId: tableId ?? this.tableId,
       tableName: tableName ?? this.tableName,
       customerName: customerName ?? this.customerName,
+      customerTaxId: customerTaxId ?? this.customerTaxId,
       tokenNo: tokenNo ?? this.tokenNo,
       captainName: captainName ?? this.captainName,
       captainId: captainId ?? this.captainId,

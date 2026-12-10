@@ -25,6 +25,8 @@ class _TablesWithoutPolling extends TablesController {
 
 class _CloudWithTableOrder extends ApiService {
   bool offline = false;
+  List<Map<String, dynamic>> activeOrders = [];
+  List<Map<String, dynamic>> soldOrders = [];
   final detailRequests = <Object?>[];
   final requests = <String>[];
 
@@ -42,7 +44,8 @@ class _CloudWithTableOrder extends ApiService {
     if (offline) throw const SocketException('Offline');
 
     final Object rows = switch (path) {
-      ApiEndpoints.listOrders => [],
+      ApiEndpoints.listOrders => activeOrders,
+      ApiEndpoints.listSoldOrders => soldOrders,
       ApiEndpoints.getTables => [
         {
           'ra_id': 1,
@@ -182,5 +185,87 @@ void main() {
     final hubLayout = hubArea['pos_tables'] as List;
     expect(hubLayout.map((table) => table['rt_avl_seat']), [3, 4]);
     expect(cloud.requests, isEmpty);
+
+    preferences.writeInMemory('operation_mode', OperationMode.online.name);
+    cloud.offline = false;
+    await db.update(
+      'orders',
+      {'status': 'draft'},
+      where: 'uuid = ?',
+      whereArgs: ['42'],
+    );
+    await db.insert('orders', {
+      'uuid': '88',
+      'server_id': '88',
+      'status': 'draft',
+      'is_synced': 1,
+    });
+    const billed = {
+      'sales_odr_id': 42,
+      'sales_odr_inv_no': 6139,
+      'sales_odr_pos_status': 2,
+    };
+    cloud.activeOrders = [billed];
+
+    await orders.fetchOrders();
+    final updatedOrder = orders.orders.singleWhere((order) => order.id == '42');
+    expect(updatedOrder.status.value.name, 'billed');
+    expect(updatedOrder.sales_odr_pos_status, 2);
+    expect(orders.orders.map((order) => order.id), contains('client-order'));
+    expect(orders.orders.map((order) => order.id), isNot(contains('88')));
+
+    cloud.activeOrders = [];
+    cloud.soldOrders = [{...billed, 'sales_odr_pos_status': 3}];
+    await orders.fetchOrders();
+    expect(orders.orders.map((order) => order.id), ['client-order']);
+    expect(orders.soldOrders.map((order) => order.id), contains('42'));
+
+    preferences.writeInMemory('operation_mode', OperationMode.local.name);
+    // The cloud reports 32 occupied seats but omits the corresponding orders.
+    await DatabaseHelper.instance.insertAreas([
+      {
+        'ra_id': 1,
+        'ra_name': 'Dining room',
+        'pos_tables': [
+          {'rt_id': 30, 'rt_name': 'AC table-2', 'rt_seat_count': 39, 'rt_avl_seat': 7},
+        ],
+      },
+    ]);
+    final hub = LocalHubOrderService.instance;
+    Map<String, dynamic> dineIn(String uuid, int seats) => {
+      'uuid': uuid,
+      'pos_odr_type': OrderType.dineIn.id,
+      'res_table': {'rt_id': 30},
+      'no_seats': seats,
+      'res_status': 1,
+    };
+
+    await expectLater(
+      hub.createOrder(payload: dineIn('ORD-oversized', 39)),
+      throwsA(isA<HubSeatUnavailable>()),
+    );
+
+    Future<bool> tryCreate(String uuid) async {
+      try {
+        await hub.createOrder(payload: dineIn(uuid, 7));
+        return true;
+      } on HubSeatUnavailable {
+        return false;
+      }
+    }
+
+    final outcomes = await Future.wait([
+      tryCreate('ORD-first'),
+      tryCreate('ORD-second'),
+    ]);
+    expect(outcomes.where((saved) => saved), hasLength(1));
+    final savedId = outcomes.first ? 'ORD-first' : 'ORD-second';
+    expect((await hub.createOrder(payload: dineIn(savedId, 7)))['duplicate'], isTrue);
+    await expectLater(
+      hub.updateOrder(payload: dineIn(savedId, 8)),
+      throwsA(isA<HubSeatUnavailable>()),
+    );
+    expect((await hub.updateOrder(payload: dineIn(savedId, 7)))['success'], isTrue);
+    expect(await db.query('orders', where: 'table_id = ?', whereArgs: [30]), hasLength(1));
   });
 }

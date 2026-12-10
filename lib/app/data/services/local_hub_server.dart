@@ -19,11 +19,13 @@ class LocalHubServer {
   LocalHubServer._internal();
 
   HttpServer? _server;
+  Future<void>? _starting;
+  bool _ready = false;
   static String? lanIp;
   static const int defaultPort = 8080;
 
   int get port => _server?.port ?? defaultPort;
-  bool get isRunning => _server != null;
+  bool get isRunning => _ready;
   String? get hostAddress => lanIp;
   int _activeDataRequests = 0;
   bool get hasActiveDataRequests => _activeDataRequests > 0;
@@ -55,21 +57,41 @@ class LocalHubServer {
     return base64UrlEncode(bytes);
   }
 
-  Future<void> start() async {
-    if (_server != null || kIsWeb || AppState.isCaptain) return;
+  Future<void> start() {
+    if (isRunning || kIsWeb || AppState.isCaptain) return Future.value();
+    return _starting ??= _start().whenComplete(() {
+      _starting = null;
+    });
+  }
 
+  static Future<void> configureClient(LocalHubPeer peer) async {
+    if (DeviceConfig.hostDeviceId != peer.deviceId ||
+        DeviceConfig.hostIp != peer.ip ||
+        DeviceConfig.hostPort != peer.port) {
+      await DeviceConfig.clearAuthToken();
+    }
+    await DeviceConfig.setHostIp(peer.ip);
+    await DeviceConfig.setHostPort(peer.port);
+    await DeviceConfig.setHostDeviceId(peer.deviceId);
+    await DeviceConfig.setRole(DeviceRole.client);
+  }
+
+  Future<void> _start() async {
     try {
       if (DeviceConfig.deviceId.isEmpty) {
         await DeviceConfig.setDeviceId(const Uuid().v4());
       }
+      final addresses = await LocalHubNetwork.localAddresses();
+      if (addresses.isEmpty) throw StateError('No local network address');
+      lanIp = addresses.first;
       final router = Router();
 
       router.get(ApiEndpoints.hubStatus, (Request request) {
         debugPrint('[LocalHubServer] GET /hub/status called');
         return _jsonResponse({
           'success': true,
-          'service': 'Fujishka TablePro Local Hub',
-          'status': 'online',
+          'service': LocalHubNetwork.serviceName,
+          'status': _ready ? 'online' : 'starting',
           'role': 'host',
           'hostIp': lanIp,
           'port': port,
@@ -176,6 +198,8 @@ class LocalHubServer {
             payload: body,
           );
           return _jsonResponse(result);
+        } on HubSeatUnavailable {
+          return _errorResponse(HubSeatUnavailable.message, statusCode: 409);
         } catch (e) {
           debugPrint('[LocalHubServer] POST /orders/create exception: $e');
           return _errorResponse('Failed to create order: $e', statusCode: 500);
@@ -194,9 +218,33 @@ class LocalHubServer {
             payload: body,
           );
           return _jsonResponse(result);
+        } on HubSeatUnavailable {
+          return _errorResponse(HubSeatUnavailable.message, statusCode: 409);
         } catch (e) {
           debugPrint('[LocalHubServer] POST /orders/update exception: $e');
           return _errorResponse('Failed to update order: $e', statusCode: 500);
+        }
+      });
+
+      router.post(ApiEndpoints.hubCancelOrder, (Request request) async {
+        if (!_isAuthorized(request)) {
+          return _errorResponse('Unauthorized', statusCode: 401);
+        }
+        try {
+          final body = await _readJson(request);
+          final id = body['id'];
+          if (id is! String || id.trim().isEmpty) {
+            return _errorResponse('Order ID required', statusCode: 400);
+          }
+          await LocalHubOrderService.instance.cancelHeldOrder(id.trim());
+          return _jsonResponse({'success': true});
+        } on FormatException {
+          return _errorResponse('Invalid cancellation request', statusCode: 400);
+        } on StateError catch (e) {
+          return _errorResponse(e.message, statusCode: 409);
+        } catch (e) {
+          debugPrint('[LocalHubServer] POST /orders/cancel exception: $e');
+          return _errorResponse('Failed to cancel held order', statusCode: 500);
         }
       });
 
@@ -402,6 +450,9 @@ class LocalHubServer {
             if (path == ApiEndpoints.hubStatus || path == ApiEndpoints.hubHealth) {
               return router.call(request);
             }
+            if (!_ready) {
+              return _errorResponse('Main Cashier is starting', statusCode: 503);
+            }
             final canServe = path == ApiEndpoints.hubRegisterDevice
                 ? AppState.branchToken.isNotEmpty
                 : AppState.isLoggedIn;
@@ -420,10 +471,18 @@ class LocalHubServer {
         InternetAddress.anyIPv4,
         defaultPort,
       );
-      lanIp = await LocalHubNetwork.getLocalIp();
-
+      final conflict = await LocalHubNetwork.findConflictingHost(
+        localIps: addresses,
+        deviceId: DeviceConfig.deviceId,
+        port: port,
+        configuredIp: DeviceConfig.hostIp,
+        configuredPort: DeviceConfig.hostPort,
+      );
+      if (conflict != null) throw LocalHubConflict(conflict);
+      _ready = true;
       debugPrint('LOCAL HUB SERVER STARTED ON $serverUrl');
     } catch (e) {
+      await _server?.close(force: true);
       _server = null;
       lanIp = null;
       rethrow;
@@ -431,8 +490,14 @@ class LocalHubServer {
   }
 
   Future<void> stop() async {
+    try {
+      await _starting;
+    } catch (_) {
+      return;
+    }
     final server = _server;
     if (server == null) return;
+    _ready = false;
     try {
       await server.close(force: true);
     } finally {

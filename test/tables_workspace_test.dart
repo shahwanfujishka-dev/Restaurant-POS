@@ -37,7 +37,27 @@ class _Tables extends GetxController implements TablesController {
       counts[table.id] ?? 0;
 
   @override
-  Future<void> fetchTables({bool silent = false}) async {}
+  Future<void> refreshTables() async {
+    final area = selectedArea.value!;
+    final refreshed = AreaModel(
+      id: area.id,
+      name: area.name,
+      isDefault: area.isDefault,
+      priceGroupID: area.priceGroupID,
+      tables: [
+        _window,
+        TableModel(
+          id: _patio.id,
+          name: _patio.name,
+          chairCount: _patio.chairCount,
+          availableSeatCount: _patio.chairCount,
+          processingTable: [],
+        ),
+      ],
+    );
+    areas[0] = refreshed;
+    selectedArea.value = refreshed;
+  }
 
   @override
   void selectArea(AreaModel area) => selectedArea.value = area;
@@ -114,7 +134,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tables.confirmed, 2);
 
-      tables.counts[2] = 0;
+      await tester.tap(find.byTooltip('Refresh tables'));
       await tester.pumpAndSettle();
       expect(find.text('Vacant · 2'), findsOneWidget);
       expect(find.text('No tables with this status'), findsOneWidget);

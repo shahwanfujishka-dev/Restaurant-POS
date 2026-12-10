@@ -18,6 +18,8 @@ class _SeatConflictApi extends ApiService {
   final creates = <Map<String, dynamic>>[];
   final updates = <Map<String, dynamic>>[];
   bool failNextUpdate = false;
+  bool loseSettlementResponse = true;
+  bool soldOrderVisible = false;
 
   @override
   Future<Response> post(
@@ -37,6 +39,15 @@ class _SeatConflictApi extends ApiService {
       };
     } else if (path == ApiEndpoints.updateSalesOrder) {
       updates.add(Map<String, dynamic>.from(data as Map));
+      if (loseSettlementResponse) {
+        loseSettlementResponse = false;
+        expect(options?.responseType, ResponseType.plain);
+        return Response(
+          requestOptions: RequestOptions(path: path),
+          statusCode: 200,
+          data: 'Unexpected upstream response',
+        );
+      }
       if (failNextUpdate) {
         failNextUpdate = false;
         throw DioException(
@@ -45,6 +56,10 @@ class _SeatConflictApi extends ApiService {
         );
       }
       body = {'message': {'status': 1}};
+    } else if (path == ApiEndpoints.getSoldOrderDetails && soldOrderVisible) {
+      body = {
+        'data': {'preview': {...preview, 'sales_odr_pos_status': 3}},
+      };
     } else if (path == ApiEndpoints.getOrderDetails) {
       body = {
         'data': {
@@ -152,6 +167,14 @@ void main() {
     expect(api.creates.last['res_table']['rt_id'], 4);
     expect(api.updates.single['res_table']['rt_id'], 4);
     expect(api.updates.single['cash_amnt'], 25.0);
+    expect(sync.orderSyncIssues[uuid]?.reason, contains('Settlement is unconfirmed'));
+    expect((await storage.getUnsyncedOrders()).single['server_id'], '42');
+    expect(await storage.getUnsyncedPayments(), hasLength(1));
+
+    api.soldOrderVisible = true;
+    await sync.syncPendingOrders();
+    expect(api.creates, hasLength(2));
+    expect(api.updates, hasLength(1));
     final savedOrder = (await db.query('orders')).single;
     expect(savedOrder['status'], 'paid');
     expect(savedOrder['table_id'], 1);

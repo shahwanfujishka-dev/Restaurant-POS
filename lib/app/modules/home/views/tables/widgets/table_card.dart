@@ -23,21 +23,21 @@ extension TableStatusStyle on TableStatus {
 }
 
 class TableCard extends StatelessWidget {
-  const TableCard({super.key, required this.table, required this.occupied, required this.onTap});
+  const TableCard({super.key, required this.table, required this.onTap});
 
   final TableModel table;
-  final int occupied;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    final status = table.getStatus(occupied);
+    final status = table.status;
     final accent = status.accent(context);
     final total = table.chairCount < 0 ? 0 : table.chairCount;
-    final occupiedSeats = table.availableSeatCount <= 0 ? total : occupied.clamp(0, total);
-    final available = total - occupiedSeats;
-    final fill = total == 0 ? 0.0 : occupiedSeats / total;
+    final available = table.availableSeatCount;
+    final fill = total == 0
+        ? (status == TableStatus.fullyOccupied ? 1.0 : 0.0)
+        : 1.0 - available.clamp(0, total) / total;
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 220);
