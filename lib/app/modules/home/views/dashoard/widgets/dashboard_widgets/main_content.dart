@@ -262,12 +262,23 @@ class CatalogAppBar extends GetView<DashboardController> {
                 );
               }),
               _FavoritesFilter(controller),
-              IconButton(
-                tooltip: 'dashboard_sync_catalog'.tr,
-                color: accent,
-                icon: const Icon(Icons.sync_rounded),
-                onPressed: controller.refreshDashboard,
-              ),
+              Obx(() {
+                final fromHost = controller.refreshesCatalogFromHost;
+                final refreshing = controller.isRefreshingHostCatalog.value;
+                return IconButton(
+                  tooltip: (fromHost
+                      ? 'dashboard_refresh_from_host'
+                      : 'dashboard_sync_catalog').tr,
+                  color: accent,
+                  icon: refreshing
+                      ? const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(fromHost ? Icons.refresh_rounded : Icons.sync_rounded),
+                  onPressed: refreshing ? null : controller.refreshDashboard,
+                );
+              }),
             ],
           ),
         ),

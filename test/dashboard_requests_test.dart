@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -7,6 +8,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' hide Response;
 import 'package:get_storage/get_storage.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:restaurant_pos/app/data/Device_Roles/device_roles.dart';
 import 'package:restaurant_pos/app/data/services/api_endpoints.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/database_helper.dart';
@@ -182,6 +186,89 @@ void main() {
     await tapProduct();
     expect(api.requests, 2);
     expect(cart.totalItemsCount, 3);
+  });
+
+  test('local dashboard removes products missing from the host catalog', () async {
+    final preferences = GetStorage();
+    final settings = {
+      'operation_mode': OperationMode.local.name,
+      'device_role_override': DeviceRole.client.name,
+      'host_ip': '127.0.0.1',
+      'host_port': 8080,
+      'hub_auth_token': 'dashboard-test',
+    };
+    final previous = {for (final key in settings.keys) key: preferences.read(key)};
+    for (final entry in settings.entries) {
+      preferences.writeInMemory(entry.key, entry.value);
+    }
+    addTearDown(() {
+      for (final entry in previous.entries) {
+        preferences.writeInMemory(entry.key, entry.value);
+      }
+    });
+
+    final products = [
+      {'id': '101', 'name': 'Removed later', 'category_id': '1', 'price_group_id': 0},
+      {'id': '102', 'name': 'Other category', 'category_id': '2', 'price_group_id': 0},
+    ];
+    var respondWithError = false;
+    final paths = <Uri>[];
+    final client = MockClient((request) async {
+      paths.add(request.url);
+      return http.Response(
+        jsonEncode(
+          respondWithError
+              ? {'success': true}
+              : {'success': true, 'data': products},
+        ),
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+
+    Get.put<ApiService>(_EmptyDashboardApi());
+    Get.put<CartController>(_CartWithoutCaptainLoad());
+    Get.put<SyncService>(_SyncWithoutPolling());
+    final dashboard = DashboardController();
+    final storage = DatabaseHelper.instance;
+    Future<void> refresh() => http.runWithClient(dashboard.fetchProducts, () => client);
+    dashboard.selectedCategoryId.value = '1';
+    await refresh();
+    expect(dashboard.filteredFoodItems.map((p) => p.id), ['101']);
+
+    await storage.insertProducts([
+      {...products.first, 'price_group_id': 9},
+    ]);
+    products.removeAt(0);
+    respondWithError = true;
+    await refresh();
+    expect(dashboard.filteredFoodItems.map((p) => p.id), ['101']);
+
+    respondWithError = false;
+    await refresh();
+    expect(dashboard.filteredFoodItems, isEmpty);
+    expect(await storage.searchProducts('Removed', priceGroupId: 9), isEmpty);
+
+    dashboard.selectedCategoryId.value = '';
+    await refresh();
+    expect(dashboard.filteredFoodItems.map((p) => p.id), ['102']);
+
+    products.clear();
+    await refresh();
+    expect(dashboard.filteredFoodItems, isEmpty);
+    expect(paths, everyElement(
+      isA<Uri>()
+          .having((uri) => uri.path, 'path', ApiEndpoints.hubProducts)
+          .having((uri) => uri.queryParameters['category_id'], 'category filter', isNull),
+    ));
+
+    paths.clear();
+    await http.runWithClient(dashboard.refreshDashboard, () => client);
+    expect(paths.map((uri) => uri.path), [
+      ApiEndpoints.hubCategories,
+      ApiEndpoints.hubProducts,
+    ]);
+    expect(dashboard.isRefreshingHostCatalog.value, isFalse);
   });
 }
 

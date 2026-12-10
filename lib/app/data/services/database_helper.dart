@@ -3171,6 +3171,40 @@ CREATE TABLE orders (
     });
   }
 
+  /// Reconcile product IDs with an unfiltered, successful local host snapshot.
+  /// Keep other price-group rows for products that are still on the host.
+  Future<void> reconcileHubProducts(
+    List<Map<String, dynamic>> products, {
+    required bool Function() isCurrent,
+  }) async {
+    final hostIds = <String>{};
+    for (final product in products) {
+      final id = product['id']?.toString();
+      if (id == null || id.trim().isEmpty) {
+        throw const FormatException('Local host catalog contains a product without an ID.');
+      }
+      hostIds.add(id);
+    }
+
+    final db = await database;
+    await db.transaction((txn) async {
+      if (!isCurrent()) return;
+      final localProducts = await txn.query('products', columns: ['id'], distinct: true);
+      if (!isCurrent()) return;
+      final batch = txn.batch();
+      for (final row in localProducts) {
+        final id = row['id'];
+        if (id == null || !hostIds.contains(id.toString())) {
+          batch.delete('products', where: 'id IS ?', whereArgs: [id]);
+        }
+      }
+      for (final product in products) {
+        batch.insert('products', product, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
   Future<List<Map<String, dynamic>>> getProducts({
     String? categoryId,
     int priceGroupId = 0,

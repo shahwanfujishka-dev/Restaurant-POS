@@ -47,6 +47,8 @@ class DashboardController extends GetxController {
   final filteredFoodItems = <FoodItemModel>[].obs;
   final selectedDiet = Rxn<FoodDiet>();
   final isLoadingProducts = true.obs;
+  final isRefreshingHostCatalog = false.obs;
+  bool _hostCatalogRefreshFailed = false;
   final searchKeyword = ''.obs;
   final productUnits = <ProductUnit>[].obs;
   final commonAddons = <AddonModel>[].obs;
@@ -154,8 +156,35 @@ class DashboardController extends GetxController {
     }
   }
 
+  bool get refreshesCatalogFromHost {
+    final settings = Get.isRegistered<SettingsController>()
+        ? Get.find<SettingsController>()
+        : null;
+    final mode = settings?.operationMode.value ?? DeviceConfig.operationMode;
+    final role = settings?.deviceRoleRx.value ?? DeviceConfig.role;
+    return mode == OperationMode.local && role == DeviceRole.client;
+  }
+
   Future<void> refreshDashboard() async {
-    Get.offAllNamed(Routes.SYNC);
+    if (isDisposed || isRefreshingHostCatalog.value) return;
+    if (!refreshesCatalogFromHost) {
+      Get.offAllNamed(Routes.SYNC);
+      return;
+    }
+
+    _hostCatalogRefreshFailed = false;
+    isRefreshingHostCatalog.value = true;
+    try {
+      await refreshDashboardData();
+      if (!isDisposed && refreshesCatalogFromHost && _hostCatalogRefreshFailed) {
+        showSafeSnackbar(
+          'dashboard_refresh_from_host'.tr,
+          'dashboard_host_refresh_failed'.tr,
+        );
+      }
+    } finally {
+      if (!isDisposed) isRefreshingHostCatalog.value = false;
+    }
   }
 
   Future<void> fetchVatType() async {
@@ -254,8 +283,8 @@ class DashboardController extends GetxController {
             port: DeviceConfig.hostPort,
           );
           if (!isCurrent()) return;
-          if (hubResult['success'] == true) {
-            final List<dynamic> data = hubResult['data'] ?? [];
+          final data = hubResult['data'];
+          if (hubResult['success'] == true && data is List) {
             await _dbHelper.insertCategories(data.cast<Map<String, dynamic>>());
             final updatedLocal = await _dbHelper.getCategories();
             fetchedCategories.assignAll(
@@ -268,7 +297,11 @@ class DashboardController extends GetxController {
                 }),
               ),
             );
+          } else if (isRefreshingHostCatalog.value) {
+            _hostCatalogRefreshFailed = true;
           }
+        } else if (isRefreshingHostCatalog.value) {
+          _hostCatalogRefreshFailed = true;
         }
       } else if (DeviceConfig.operationMode == OperationMode.online ||
           DeviceConfig.role == DeviceRole.server) {
@@ -316,6 +349,9 @@ class DashboardController extends GetxController {
 
       allCategoriesForPrinters.assignAll(fetchedCategories);
     } catch (e) {
+      if (isCurrent() && isRefreshingHostCatalog.value) {
+        _hostCatalogRefreshFailed = true;
+      }
       debugPrint("Error fetching categories: $e");
     } finally {
       if (isCurrent()) {
@@ -408,17 +444,23 @@ class DashboardController extends GetxController {
           final hubResult = await LocalHubClient.instance.fetchMasterProducts(
             hostIp: hostIp,
             port: hostPort,
-            categoryId: categoryId.isNotEmpty
-                ? categoryId
-                : null,
+            // Fetch all product IDs. A category response cannot distinguish a
+            // removed product from one that moved to another category.
             priceGroupId: pgId,
           );
           if (!isCurrent()) return;
-          if (hubResult['success'] == true) {
-            final List<dynamic> data = hubResult['data'] ?? [];
-            await _dbHelper.insertProducts(data.cast<Map<String, dynamic>>());
-            await loadLocalProducts();
+          final data = hubResult['data'];
+          if (hubResult['success'] == true && data is List) {
+            await _dbHelper.reconcileHubProducts(
+              data.cast<Map<String, dynamic>>(),
+              isCurrent: isCurrent,
+            );
+            if (isCurrent()) await loadLocalProducts();
+          } else if (isRefreshingHostCatalog.value) {
+            _hostCatalogRefreshFailed = true;
           }
+        } else if (isRefreshingHostCatalog.value) {
+          _hostCatalogRefreshFailed = true;
         }
       } else if ((mode == OperationMode.online ||
               role == DeviceRole.server) &&
@@ -471,6 +513,9 @@ class DashboardController extends GetxController {
         }
       }
     } catch (e) {
+      if (isCurrent() && isRefreshingHostCatalog.value) {
+        _hostCatalogRefreshFailed = true;
+      }
       debugPrint("Error fetching products: $e");
     } finally {
       if (!isDisposed && request == _productRequest) {
