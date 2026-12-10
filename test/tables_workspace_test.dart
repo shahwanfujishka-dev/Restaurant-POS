@@ -81,6 +81,44 @@ class _Tables extends GetxController implements TablesController {
 }
 
 void main() {
+  testWidgets('selected floor scrolls into view without scrolling the tables', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 568);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(Get.reset);
+
+    final tables = _Tables();
+    tables.areas.addAll([
+      for (var id = 2; id <= 10; id++)
+        AreaModel(id: id, name: 'Floor $id', isDefault: 0, priceGroupID: 0, tables: []),
+    ]);
+    tables.selectedArea.value = tables.areas.last;
+    Get.put<TablesController>(tables);
+
+    await tester.pumpWidget(
+      GetMaterialApp(
+        theme: AppTheme.lightTheme,
+        home: const Scaffold(body: TablesPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ChoiceChip, 'Floor 10').hitTestable(), findsOneWidget);
+
+    tables.selectArea(tables.areas.first);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ChoiceChip, 'Main floor').hitTestable(), findsOneWidget);
+    expect(find.widgetWithText(ChoiceChip, 'Floor 10').hitTestable(), findsNothing);
+
+    final page = tester.state<ScrollableState>(
+      find.descendant(
+        of: find.byType(CustomScrollView),
+        matching: find.byType(Scrollable),
+      ).first,
+    );
+    expect(page.position.pixels, 0);
+  });
+
   for (final (size, scale) in [
     (const Size(1280, 800), 1.0),
     (const Size(820, 600), 1.0),

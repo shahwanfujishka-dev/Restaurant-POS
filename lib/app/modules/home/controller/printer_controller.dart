@@ -206,6 +206,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   Future<List<BluetoothInfo>>? _bluetoothDiscovery;
 
   static const _macPrinter = MethodChannel('restaurant_pos/macos_printer');
+  static const _androidPrinter = MethodChannel('restaurant_pos/android_printer');
 
   Future<List<BluetoothInfo>> _discoverBluetoothPrinters() =>
       _bluetoothDiscovery ??= _scanBluetooth()
@@ -220,12 +221,20 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     ];
   }
 
-  Future<bool> _bluetoothConnected() async => Platform.isMacOS
-      ? await _macPrinter.invokeMethod<bool>('connectionstatus') ?? false
-      : PrintBluetoothThermal.connectionStatus;
+  Future<bool> _bluetoothConnected() async {
+    if (Platform.isAndroid) {
+      return await _androidPrinter.invokeMethod<bool>('connectionstatus') ?? false;
+    }
+    if (Platform.isMacOS) {
+      return await _macPrinter.invokeMethod<bool>('connectionstatus') ?? false;
+    }
+    return PrintBluetoothThermal.connectionStatus;
+  }
 
   Future<void> _disconnectBluetooth() async {
-    if (Platform.isMacOS) {
+    if (Platform.isAndroid) {
+      await _androidPrinter.invokeMethod<bool>('disconnect');
+    } else if (Platform.isMacOS) {
       await _macPrinter.invokeMethod<bool>('disconnect');
     } else {
       await PrintBluetoothThermal.disconnect;
@@ -233,6 +242,9 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   }
 
   Future<bool> _connectBluetooth(String address) async {
+    if (Platform.isAndroid) {
+      return await _androidPrinter.invokeMethod<bool>('connect', address) ?? false;
+    }
     if (!Platform.isMacOS) {
       return PrintBluetoothThermal.connect(macPrinterAddress: address);
     }
@@ -625,8 +637,11 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
     )) {
       return address;
     }
-    if (name != null && name.isNotEmpty) {
-      final byName = devices.where((d) => d.name == name).toList();
+    final normalizedName = name?.trim().toLowerCase();
+    if (normalizedName != null && normalizedName.isNotEmpty) {
+      final byName = devices
+          .where((d) => d.name.trim().toLowerCase() == normalizedName)
+          .toList();
       if (byName.length == 1) return byName.first.macAdress;
     }
     return null;
@@ -636,7 +651,8 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
   Future<void> _healAddress(String oldAddr, String newAddr) async {
     _btAlias[oldAddr.toUpperCase()] = newAddr;
     for (final a in tokenPrinterAssignments) {
-      if (a.printerAddress.value == oldAddr) {
+      if (_isBluetoothAssignment(a) &&
+          a.printerAddress.value.toUpperCase() == oldAddr.toUpperCase()) {
         a.printerAddress.value = newAddr;
         await DatabaseHelper.instance.saveTokenPrinterAssignment(
           a.tokenPrinterId,
@@ -647,12 +663,30 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       }
     }
     final r = receiptPrinter.value;
-    if (r != null && r.printerAddress.value == oldAddr) {
+    if (r != null &&
+        _isBluetoothAssignment(r) &&
+        r.printerAddress.value.toUpperCase() == oldAddr.toUpperCase()) {
       r.printerAddress.value = newAddr;
       await DatabaseHelper.instance.saveSetting(
         'receipt_printer_address',
         newAddr,
       );
+    }
+  }
+
+  static final _bluetoothMac = RegExp(r'^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$', caseSensitive: false);
+
+  bool _isBluetoothAssignment(TokenPrinterAssignment assignment) {
+    final type = assignment.printerType.value;
+    return type.isEmpty || type == 'bluetooth';
+  }
+
+  Future<void> _saveResolvedBluetoothAddress(String saved, String resolved) async {
+    if (saved.toUpperCase() == resolved.toUpperCase()) return;
+    try {
+      await _healAddress(saved, resolved);
+    } catch (error) {
+      log('Could not save updated Bluetooth printer address', error: error);
     }
   }
 
@@ -662,8 +696,9 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         bool reconnect = false,
       }) async {
     _btError = "";
+    final savedAddress = address;
     address = _resolveBluetoothAddress(address);
-    final name = _nameForAddress(address);
+    final name = _nameForAddress(savedAddress) ?? _nameForAddress(address);
     try {
       if (!await checkPermissions()) {
         _btError = "Allow Nearby devices access in Printers to connect.";
@@ -671,10 +706,22 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       }
       final discovery = _bluetoothDiscovery;
       if (Platform.isMacOS && discovery != null) await discovery;
+      // A synced Apple UUID is not an Android address. Resolve it before
+      // deciding whether the current RFCOMM connection needs to be closed.
+      if (Platform.isAndroid && !_bluetoothMac.hasMatch(address)) {
+        final localAddress = await _findBtAddress(address, name);
+        if (localAddress == null || !_bluetoothMac.hasMatch(localAddress)) {
+          _btError = 'Choose the paired Android printer for this assignment. '
+              'The saved Bluetooth identifier belongs to another platform.';
+          return false;
+        }
+        address = localAddress;
+      }
       final connected = await _bluetoothConnected();
       if (connected &&
           _btConnectedAddress == _bluetoothAddressKey(address) &&
           !reconnect) {
+        await _saveResolvedBluetoothAddress(savedAddress, address);
         return true;
       }
       if (connected) {
@@ -724,13 +771,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
         final ok = await _connectBluetooth(candidate);
         if (ok) {
-          if (candidate != address) {
-            try {
-              await _healAddress(address, candidate);
-            } catch (error) {
-              log('Could not save updated Bluetooth printer address', error: error);
-            }
-          }
+          await _saveResolvedBluetoothAddress(savedAddress, candidate);
           final connectedKey = _bluetoothAddressKey(candidate);
           _btConnectedAddress = connectedKey;
           _btError = '';
@@ -749,6 +790,14 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         }
       }
       _btSeen.remove(_bluetoothAddressKey(address));
+      return false;
+    } on MissingPluginException catch (error) {
+      _btConnectedAddress = null;
+      _btError = Platform.isAndroid
+          ? 'The Android printing component is unavailable in this app build. '
+              'Install the latest build and reopen the app.'
+          : 'Bluetooth printing is unavailable in this app build.';
+      debugPrint('Bluetooth printer transport unavailable: $error');
       return false;
     } catch (e) {
       _btError = e is PlatformException ? e.message ?? e.code : '$e';
@@ -1123,6 +1172,9 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       isCheckingConnection.value = false;
     }
     printerConnections[(printer.type, printer.address)] = isConnected;
+    if (printer.type == 'bluetooth' || printer.type.isEmpty) {
+      printerConnections[('bluetooth', _resolveBluetoothAddress(printer.address))] = isConnected;
+    }
     return isConnected;
   }
 
@@ -1579,9 +1631,14 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       for (var i = 0; i < bytes.length; i += _btChunk) {
         if (expired()) return false;
         final end = (i + _btChunk < bytes.length) ? i + _btChunk : bytes.length;
-        if (!await PrintBluetoothThermal.writeBytes(bytes.sublist(i, end))) {
-          return false;
-        }
+        final chunk = bytes.sublist(i, end);
+        final written = Platform.isAndroid
+            ? await _androidPrinter.invokeMethod<bool>(
+                'writebytes',
+                Uint8List.fromList(chunk),
+              ) ?? false
+            : await PrintBluetoothThermal.writeBytes(chunk);
+        if (!written) return false;
         await Future.delayed(const Duration(milliseconds: 20));
       }
       await Future.delayed(const Duration(milliseconds: 300));
@@ -1721,11 +1778,15 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       }
 
       if (type == 'windows') {
-        await WindowsPrinter.printRawData(
+        final sent = await WindowsPrinter.printRawData(
           printerName: address,
           data: Uint8List.fromList(bytes),
+          useRawDatatype: true,
         );
-        printerConnections[(type, address)] = true;
+        printerConnections[(type, address)] = sent;
+        if (!sent) {
+          return (ok: false, error: 'Windows did not accept the entire print job.');
+        }
         debugPrint("✅ [PRINT SUCCESS] [$tag] Windows print successful");
         return (ok: true, error: '');
       }
@@ -1733,6 +1794,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       // Bluetooth (default)
       final result = await _btSend(address, bytes);
       printerConnections[(type, address)] = result.ok;
+      printerConnections[('bluetooth', _resolveBluetoothAddress(address))] = result.ok;
       if (!result.ok) debugPrint('[$tag] Bluetooth print failed: ${result.error}');
       return result;
     } catch (e, s) {
@@ -1929,12 +1991,22 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       return bytes;
     }
 
-    return [
-      0x1D, 0x76, 0x30, 0x00, // GS v 0, normal density
-      wb & 0xFF, wb >> 8,
-      rows & 0xFF, rows >> 8,
-      ...bits,
-    ];
+    // Some printers cannot buffer a full-width image in one command.
+    // Each band prints and feeds its own height, so the bands stay contiguous.
+    const maxRasterCommandBytes = 1024;
+    const rasterHeaderBytes = 8;
+    final rowsPerBand = (maxRasterCommandBytes - rasterHeaderBytes) ~/ wb;
+    final bytes = <int>[];
+    for (var top = 0; top < rows; top += rowsPerBand) {
+      final height = math.min(rowsPerBand, rows - top);
+      bytes.addAll([
+        0x1D, 0x76, 0x30, 0x00, // GS v 0, normal density
+        wb & 0xFF, wb >> 8,
+        height & 0xFF, height >> 8,
+        ...Uint8List.sublistView(bits, top * wb, (top + height) * wb),
+      ]);
+    }
+    return bytes;
   }
 
   /// Print full-width images from the left edge, even after centered text.
@@ -2025,6 +2097,52 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       ),
     );
   }
+
+  Future<List<int>> _printTextBlock(
+    Generator g,
+    String text, {
+    bool center = false,
+    bool bold = false,
+    bool big = false,
+  }) async {
+    final bytes = <int>[];
+    final maxColumns = _paperSize == PaperSize.mm58 ? 28 : 40;
+    final styles = PosStyles(
+      align: center ? PosAlign.center : PosAlign.left,
+      bold: bold,
+      height: big ? PosTextSize.size2 : PosTextSize.size1,
+    );
+
+    for (final paragraph in text.split(RegExp(r'\r\n|[\r\n\u2028\u2029]'))) {
+      var line = paragraph
+          .replaceAll(RegExp(r'[\x00-\x1f\x7f-\x9f\u00a0]+'), ' ')
+          .trim();
+      if (line.isEmpty) continue;
+      if (_needsRaster(line)) {
+        bytes.addAll(await _printStrip(
+          g,
+          _L(line, center: center, bold: bold, size: big ? 30 : 22),
+        ));
+        continue;
+      }
+      while (line.length > maxColumns) {
+        final space = line.lastIndexOf(' ', maxColumns);
+        final end = space > 0 ? space : maxColumns;
+        bytes.addAll(g.text(line.substring(0, end), styles: styles));
+        line = line.substring(end).trimLeft();
+      }
+      if (line.isNotEmpty) bytes.addAll(g.text(line, styles: styles));
+    }
+    return bytes;
+  }
+
+  static final _itemWhitespace = RegExp(r'[\s\u0085\u2028\u2029]+');
+  static final _itemBreakHints = RegExp(r'[\u00ad\u200b\ufeff]');
+
+  String _printableItemName(String value) => value
+      .replaceAll(_itemBreakHints, '')
+      .replaceAll(_itemWhitespace, ' ')
+      .trim();
 
   /// Item name and values share a row in both text and bitmap output.
   Future<List<int>> _nameRow(
@@ -2156,7 +2274,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
     if (branchName.isNotEmpty) {
       bytes.addAll(
-        await _printStrip(g, _L(branchName, center: true, bold: true, size: 30)),
+        await _printTextBlock(g, branchName, center: true, bold: true, big: true),
       );
     }
     final contacts = [
@@ -2169,7 +2287,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       if (taxNumber.isNotEmpty) '$taxLabel $taxNumber',
     ].join('\n');
     if (details.isNotEmpty) {
-      bytes.addAll(await _printStrip(g, _L(details, center: true, size: 22)));
+      bytes.addAll(await _printTextBlock(g, details, center: true));
     }
     return bytes;
   }
@@ -2403,7 +2521,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       b += await _kv(g, "Captain:", order.captainName!);
     }
 
-    b += await _kv(g, "Order type:", _orderTypeLabel(order));
+    b += await _kv(g, "Order type:", _orderTypeLabel(order), kw: 6);
 
     if (!isBill && !isCompliment) {
       b += await _kv(g, "Pay type:", paymentMethod ?? "Cash");
@@ -2424,13 +2542,6 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
 
     final itemWidth = _paperSize == PaperSize.mm58 ? 6 : 7;
     final amountWidth = 9 - itemWidth;
-    final itemWhitespace = RegExp(r'[\s\u0085\u2028\u2029]+');
-    final itemBreakHints = RegExp(r'[\u00ad\u200b\ufeff]');
-    String itemName(String value) => value
-        .replaceAll(itemBreakHints, '')
-        .replaceAll(itemWhitespace, ' ')
-        .trim();
-
     b += g.row([
       PosColumn(text: "Item", width: itemWidth),
       PosColumn(text: "Qty", width: 1),
@@ -2481,7 +2592,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       calculatedSubTotal += lineSubTotal;
       calculatedTax += vatAmount;
 
-      b += await _nameRow(g, itemName(item.product.name), itemWidth, [
+      b += await _nameRow(g, _printableItemName(item.product.name), itemWidth, [
         PosColumn(text: item.quantity.toString(), width: 1),
         PosColumn(
           text: price.toStringAsFixed(2),
@@ -2500,7 +2611,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         final double addonTotal = addon.price * addon.quantity.value;
         calculatedSubTotal += addonTotal;
         if (addon.price > 0) {
-          b += await _nameRow(g, "+ ${itemName(addon.name)}", itemWidth, [
+          b += await _nameRow(g, "+ ${_printableItemName(addon.name)}", itemWidth, [
             PosColumn(text: addon.quantity.value.toString(), width: 1),
             PosColumn(
               text: addon.price.toStringAsFixed(2),
@@ -2979,8 +3090,11 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         unrouted.add((item: item, label: '${item.product.name} (token $tokenId)'));
         continue;
       }
-      groups.putIfAbsent(address, () => []).add(item);
-      assignmentByAddress[address] = assignment;
+      final destination = _isBluetoothAssignment(assignment)
+          ? _resolveBluetoothAddress(address)
+          : address;
+      groups.putIfAbsent(destination, () => []).add(item);
+      assignmentByAddress[destination] = assignment;
     }
     return (
       groups: groups,
@@ -3223,15 +3337,16 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       );
     }
 
+    final itemWidth = _paperSize == PaperSize.mm58 ? 8 : 9;
     Future<List<int>> itemRow(String name, String quantity, {bool bold = false}) {
       return _nameRow(
         g,
         name,
-        8,
+        itemWidth,
         [
           PosColumn(
             text: quantity,
-            width: 4,
+            width: 12 - itemWidth,
             styles: PosStyles(align: PosAlign.right, bold: bold),
           ),
         ],
@@ -3267,7 +3382,7 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
       for (final item in list) {
         if (item.quantity > 0) {
           b += await itemRow(
-            item.product.name,
+            _printableItemName(item.product.name),
             "${item.quantity} ${item.unit.unitDisplay}",
             bold: removed,
           );
@@ -3275,18 +3390,19 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
           // If only addons were added/removed without changing parent item qty
           b += await _line(
             g,
-            "${item.product.name} (Add-on update)",
+            "${_printableItemName(item.product.name)} (Add-on update)",
             "",
             bold: removed,
           );
         }
-        if (item.notes.isNotEmpty) {
-          b += await _line(g, "   NOTE: ${item.notes}", "", bold: removed);
+        final notes = item.notes.trim();
+        if (notes.isNotEmpty) {
+          b += await _printTextBlock(g, "NOTE: $notes", bold: true);
         }
         for (final addon in item.selectedAddons) {
           if (addon.quantity.value <= 0) continue;
           b += await itemRow(
-            "  ${removed ? '-' : '+'} ${addon.name}",
+            "  ${removed ? '-' : '+'} ${_printableItemName(addon.name)}",
             "${addon.quantity.value} ${addon.unitDisplay}",
           );
         }
@@ -3314,13 +3430,13 @@ class PrinterController extends GetxController with WidgetsBindingObserver {
         b += g.setStyles(const PosStyles(align: PosAlign.left));
         for (final item in activeMerged.values) {
           b += await itemRow(
-            item.product.name,
+            _printableItemName(item.product.name),
             "${item.quantity} ${item.unit.unitDisplay}",
           );
           for (final addon in item.selectedAddons) {
             if (addon.quantity.value <= 0) continue;
             b += await itemRow(
-              "  * ${addon.name}",
+              "  * ${_printableItemName(addon.name)}",
               "${addon.quantity.value} ${addon.unitDisplay}",
             );
           }
