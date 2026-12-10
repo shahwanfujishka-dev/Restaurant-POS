@@ -90,6 +90,12 @@ class _Cart extends GetxController implements CartController {
 
 class _Catalog extends GetxController implements DashboardController {
   @override
+  bool get refreshesCatalogFromHost => false;
+
+  @override
+  final isRefreshingHostCatalog = false.obs;
+
+  @override
   final searchController = TextEditingController();
   @override
   final searchFocusNode = FocusNode();

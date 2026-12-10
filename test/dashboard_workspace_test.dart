@@ -27,6 +27,12 @@ class _Cart extends CartController {
 }
 
 class _Catalog extends GetxController implements DashboardController {
+  @override
+  bool get refreshesCatalogFromHost => false;
+
+  @override
+  final isRefreshingHostCatalog = false.obs;
+
   _Catalog(this.cartController);
 
   @override
