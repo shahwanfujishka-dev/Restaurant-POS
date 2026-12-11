@@ -133,18 +133,39 @@ class OrdersController extends GetxController {
         2, '0')}";
   }
 
-  Future<void> fetchOrders() async {
+  bool _isRefreshingInBackground = false;
+
+  Future<void> fetchOrders() => _refreshOrders(silent: false);
+
+  Future<void> refreshOrdersInBackground() async {
+    if (isClosed || _isRefreshingInBackground ||
+        isLoading.value || isLoadingPaidOrders.value) {
+      return;
+    }
+
+    _isRefreshingInBackground = true;
     try {
-      isLoading.value = true;
-      final soldRefresh = _fetchSoldOrders();
+      await _refreshOrders(silent: true);
+    } finally {
+      _isRefreshingInBackground = false;
+    }
+  }
+
+  Future<void> _refreshOrders({required bool silent}) async {
+    try {
+      if (!silent) isLoading.value = true;
+      final soldRefresh = _fetchSoldOrders(silent: silent);
       await Future.wait([
-        _fetchActiveOrders(onlineSoldRefresh: DeviceConfig.isOnline ? soldRefresh : null),
+        _fetchActiveOrders(
+          silent: silent,
+          onlineSoldRefresh: DeviceConfig.isOnline ? soldRefresh : null,
+        ),
         soldRefresh,
       ]);
     } catch (e) {
       debugPrint("Error fetching orders: $e");
     } finally {
-      isLoading.value = false;
+      if (!silent) isLoading.value = false;
     }
   }
 
@@ -242,7 +263,10 @@ class OrdersController extends GetxController {
     return owners;
   }
 
-  Future<void> _fetchActiveOrders({Future<void>? onlineSoldRefresh}) async {
+  Future<void> _fetchActiveOrders({
+    required bool silent,
+    Future<void>? onlineSoldRefresh,
+  }) async {
     final revision = ++_activeOrdersRevision;
     try {
       final isHubClient = DeviceConfig.isLocal && DeviceConfig.isClient;
@@ -260,7 +284,10 @@ class OrdersController extends GetxController {
       List<OrderModel> allProcessingOrders = [];
       try {
         final tablesController = Get.find<TablesController>();
-        await tablesController.fetchTables(requireFresh: DeviceConfig.isOnline);
+        await tablesController.fetchTables(
+          silent: silent,
+          requireFresh: DeviceConfig.isOnline,
+        );
 
         for (var area in tablesController.areas) {
           for (var table in area.tables) {
@@ -811,9 +838,9 @@ class OrdersController extends GetxController {
     return flag == 1 || parent > 0;
   }
 
-  Future<void> _fetchSoldOrders() async {
+  Future<void> _fetchSoldOrders({bool silent = false}) async {
     final revision = ++_soldOrdersRevision;
-    isLoadingPaidOrders.value = true;
+    if (!silent) isLoadingPaidOrders.value = true;
     final dateStr = DateFormat('yyyy-MM-dd').format(selectedSoldDate.value);
 
     Future<void> publish(List<OrderModel> remoteOrders) async {
@@ -957,7 +984,9 @@ class OrdersController extends GetxController {
     } catch (e) {
       debugPrint("Error fetching sold orders: $e");
     } finally {
-      if (revision == _soldOrdersRevision) isLoadingPaidOrders.value = false;
+      if (!silent && revision == _soldOrdersRevision) {
+        isLoadingPaidOrders.value = false;
+      }
     }
   }
 
