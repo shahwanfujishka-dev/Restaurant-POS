@@ -530,7 +530,6 @@ class SyncController extends GetxController {
     if (favId != null) requestData["fav_id"] = favId;
 
     final res = await SyncService.downloadMasterProductList(
-      staging,
       requestData,
       _postForSync,
     );

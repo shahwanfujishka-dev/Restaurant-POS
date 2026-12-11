@@ -109,6 +109,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       if (!AppState.isLoggedIn || AppState.isChangingUser) return;
       unawaited(_archiveOrderDays());
       unawaited(_backupLocalData());
+      if (Get.isRegistered<OrdersController>()) {
+        unawaited(Get.find<OrdersController>().refreshOrdersInBackground());
+      }
       if (AppState.isBackgroundSyncEnabled) {
         syncPendingOrders();
       }
@@ -315,7 +318,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
             log("SyncService: ✅ Hub-synced pending order $uuid");
 
             if (Get.isRegistered<OrdersController>()) {
-              Get.find<OrdersController>().fetchOrdersSafely();
+              unawaited(Get.find<OrdersController>().refreshOrdersInBackground());
             }
           }
         } catch (e) {
@@ -839,46 +842,17 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   }
 
   static Future<Response> downloadMasterProductList(
-    DatabaseHelper staging,
     Map<String, dynamic> request,
     Future<Response> Function(String, {required Map<String, dynamic> data})
     post,
   ) async {
-    final priceGroup = request['price_group_id'];
-    final category = request['category_id'];
-    final favorite = request['fav_id'];
-    // Adding an existing product to a favorite can leave the product's sync
-    // timestamp unchanged. Download the full membership on every sync.
-    if (favorite != null) {
-      final response = await post(
-        ApiEndpoints.getProducts,
-        data: {...request, 'sync_time': ''},
-      );
-      masterRows(response);
-      return response;
-    }
-
-    final filter = jsonEncode([priceGroup, category, favorite]);
-    final key = '${DatabaseHelper.productSyncCheckpointPrefix}$filter';
-    final scope = _masterSyncScope();
-    final previous = await _readMasterSyncTime(key, scope);
-
-    if (previous.isNotEmpty && category == null) {
-      await staging.seedMasterTable(
-        'products',
-        where: 'price_group_id = ?',
-        whereArgs: [priceGroup],
-      );
-    }
-
-    final startedAt = DateTime.now().toUtc().toIso8601String();
+    // Disabled products can disappear from the response without a deletion
+    // record. Rebuild the catalog from full lists so their cached rows expire.
     final response = await post(
       ApiEndpoints.getProducts,
-      data: {...request, 'sync_time': previous},
+      data: {...request, 'sync_time': ''},
     );
     masterRows(response);
-    final checkpoint = _responseSyncTime(response) ?? startedAt;
-    await staging.saveSetting(key, '$scope$checkpoint');
     return response;
   }
 
@@ -895,7 +869,6 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     const limit = 1000;
     final key = 'master_sync_time:$path';
     final accountScope = _masterSyncScope();
-    // Invalidate legacy device-generated timestamps for server-only cursors.
     final scope = requireServerCheckpoint
         ? 'server-category-v2:$accountScope'
         : accountScope;
@@ -1311,7 +1284,6 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     if (favId != null) requestData["fav_id"] = favId;
     log("_fetchAndInsertProducts called: pgId=$pgId catId=$catId favId=$favId");
     final res = await downloadMasterProductList(
-      staging,
       requestData,
       _apiService.postForMasterSync,
     );
@@ -1893,7 +1865,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
               "SyncService: ✅ Synced $uuid → serverId: $serverId, invNo: $invNo, branchInv: $branchInv",
             );
             if (Get.isRegistered<OrdersController>()) {
-              Get.find<OrdersController>().fetchOrdersSafely();
+              unawaited(Get.find<OrdersController>().refreshOrdersInBackground());
             }
             return;
           }

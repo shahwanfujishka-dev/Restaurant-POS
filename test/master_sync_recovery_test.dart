@@ -23,6 +23,7 @@ class _RepeatSyncApi extends ApiService {
   bool categoryRowTimeAvailable = false;
   bool addedCategoryAvailable = false;
   bool productsUnchanged = false;
+  bool vegetableCurryDisabled = false;
   final productRequests = <(Object?, Object?, Object?)>[];
   final pageRequests = <(String, int, Object?)>[];
 
@@ -51,7 +52,7 @@ class _RepeatSyncApi extends ApiService {
       ));
     }
     final Object rows = switch (path) {
-      ApiEndpoints.getProducts when productsUnchanged && data['fav_id'] != 1 => [],
+      ApiEndpoints.getProducts when productsUnchanged && data['sync_time'] != '' => [],
       ApiEndpoints.downloadCategories when addedCategoryAvailable => [
         {
           'cat_id': 70,
@@ -99,7 +100,8 @@ class _RepeatSyncApi extends ApiService {
           {'prd_id': 32, 'prd_name': 'Chicken curry'},
       ],
       ApiEndpoints.getProducts when updated && data['category_id'] == 69 => [
-        {'prd_id': 31, 'prd_name': 'Vegetable curry', 'prd_is_veg': 1},
+        if (!vegetableCurryDisabled)
+          {'prd_id': 31, 'prd_name': 'Vegetable curry', 'prd_is_veg': 1},
         {'prd_id': 32, 'prd_name': 'Chicken curry', 'prd_is_veg': 2},
       ],
       _ => [],
@@ -323,7 +325,7 @@ void main() {
     expect(favorites.single['category_id'], '69');
     expect(favorites.single['is_veg'], 1);
     expect(api.productRequests, [
-      (null, null, 'products:null:null'),
+      (null, null, ''),
       (69, null, ''),
       (null, 1, ''),
     ]);
@@ -333,8 +335,8 @@ void main() {
     api.categoryCursorAvailable = false;
     await service.syncMasterData();
     expect(api.productRequests, [
-      (null, null, 'products:null:null'),
-      (69, null, 'products:69:null'),
+      (null, null, ''),
+      (69, null, ''),
       (null, 11, ''),
       (null, 1, ''),
     ]);
@@ -344,6 +346,17 @@ void main() {
     expect(await storage.getFavoriteProducts(11, 0), isEmpty);
     final updatedFavorites = await storage.getFavoriteProducts(1, 0);
     expect(updatedFavorites.map((row) => row['id']), ['32']);
+    api.vegetableCurryDisabled = true;
+    await service.syncMasterData();
+    expect((await storage.getProducts()).map((row) => row['id']), ['32']);
+    expect((await storage.searchProducts('Vegetable')), isEmpty);
+    expect((await storage.getFavoriteProducts(1, 0)).map((row) => row['id']), ['32']);
+
+    api.vegetableCurryDisabled = false;
+    await service.syncMasterData();
+    expect((await storage.getProducts(categoryId: '69')).map((row) => row['id']),
+        ['31', '32']);
+
     final customers = await db.query('customers', orderBy: 'cust_id');
     expect(customers.map((row) => row['name']), [
       'Local customer',

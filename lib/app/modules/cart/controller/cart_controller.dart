@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:developer';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' show ClientException;
@@ -1535,8 +1536,8 @@ class CartController extends GetxController {
     final requiresPrinting = DeviceConfig.requireOrderPrinting;
     final operationMode = DeviceConfig.operationMode;
     try {
-      if (AppState.orderType == OrderType.dineIn &&
-          selectedTableId.value.isEmpty) {
+      final orderType = AppState.orderType;
+      if (orderType == OrderType.dineIn && selectedTableId.value.isEmpty) {
         showSafeSnackbar("Error", "Please select a table and chair first.");
         return null;
       }
@@ -1587,9 +1588,7 @@ class CartController extends GetxController {
         if (AppState.cmpTaxType != 1) "sq_cgst_tax": totalTax / 2,
         if (AppState.cmpTaxType != 1) "sq_sgst_tax": totalTax / 2,
         "inv_type": 2,
-        "pos_odr_type": AppState.isCaptain
-            ? AppState.orderType.id
-            : GetStorage().read('selected_order_type_id'),
+        "pos_odr_type": orderType.id,
         "address": customerAddress,
         "phone_no": customerMobile,
         "vat_no": customerVat,
@@ -1637,6 +1636,11 @@ class CartController extends GetxController {
         "split_count": isSplit ? splitCount : null,
         "server_sync_time": syncTime,
       };
+
+      if (kDebugMode) {
+        final formattedBody = const JsonEncoder.withIndent('  ').convert(body);
+        debugPrint('placeOrder body:\n$formattedBody');
+      }
 
       if (requiresPrinting && !isDraft &&
           !await _prepareRequiredPrinting(
