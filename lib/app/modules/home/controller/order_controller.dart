@@ -2906,7 +2906,10 @@ class OrdersController extends GetxController {
         }
 
         final cartController = Get.find<CartController>();
-        cartController.startEditingOrder(updatedOrder);
+        cartController.startEditingOrder(
+          updatedOrder,
+          clearWhenCashierCloses: true,
+        );
         Get.toNamed(Routes.CASHIER, arguments: updatedOrder);
       } else {
         showSafeSnackbar('error'.tr, 'load_items_error'.tr);

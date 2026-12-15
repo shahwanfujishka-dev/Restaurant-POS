@@ -163,6 +163,7 @@ class CartController extends GetxController {
   final selectedPriceGroupId = 0.obs;
   final editingOrderId = "".obs;
   final editingInvNo = "".obs;
+  bool clearEditingOnCashierClose = false;
   final editingBranchInv = "".obs;
   final wasDraft = false.obs;
   final originalTableId = "".obs;
@@ -412,7 +413,11 @@ class CartController extends GetxController {
     };
   }
 
-  void startEditingOrder(OrderModel order) {
+  void startEditingOrder(
+    OrderModel order, {
+    bool clearWhenCashierCloses = false,
+  }) {
+    clearEditingOnCashierClose = clearWhenCashierCloses;
     editingOrderId.value = order.id;
     editingInvNo.value = order.invNo;
     editingBranchInv.value = order.branchInv ?? ""; // ✅ Added
@@ -588,6 +593,7 @@ class CartController extends GetxController {
   }
 
   void stopEditing() {
+    clearEditingOnCashierClose = false;
     editingOrderId.value = "";
     editingTokenNo.value = "";
     _editingHubRevision = null;
@@ -1943,9 +1949,7 @@ class CartController extends GetxController {
       log("║ editingInvNo: ${editingInvNo.value}");
       log("║ totalCartItems: ${cartItems.length}");
       log("╚══════════════════════════════════════════");
-      final neverSynced = DeviceConfig.operationMode == OperationMode.local
-          ? await _isNeverSynced(editingOrderId.value)
-          : false;
+      final neverSynced = await _isNeverSynced(editingOrderId.value);
       if (neverSynced == null) return null;
 
       if (neverSynced) {
@@ -2596,6 +2600,7 @@ class CartController extends GetxController {
       final double finalDiscount = isCompliment ? totalWithTax : discountAmount;
       final body = {
         "usr_id": int.tryParse(AppState.userId) ?? 0,
+        if (neverSynced) "client_uuid": editingOrderId.value,
         "sales_cust_type": (registerCustEnabled == true) ? 1 : 0,
         "cust_type": customerData != null ? "0" : "1",
         "cust_id": customerData,
@@ -2822,10 +2827,14 @@ class CartController extends GetxController {
           final json = const JsonEncoder.withIndent('  ').convert(body);
           _debugPrintLong('updateOrder body (online):\n$json');
         }
-        final response = await _apiService.post(
-          ApiEndpoints.updateSalesOrder,
-          data: body,
-        );
+        final endpoint = neverSynced
+            ? ApiEndpoints.createSalesOrder
+            : ApiEndpoints.updateSalesOrder;
+        if (neverSynced) {
+          body['is_pos_edit'] = false;
+          body['sq_inv_no'] = 0;
+        }
+        final response = await _apiService.post(endpoint, data: body);
 
         if (response.statusCode == 200) {
           final raw = response.data is Map
@@ -2833,7 +2842,11 @@ class CartController extends GetxController {
               : Map<String, dynamic>.from(jsonDecode(response.data) as Map);
           if (_showOnlineOrderRejection(raw)) return null;
           final realResponse = _attachOrderRequestFallbacks(raw, body);
-          debugPrint("✅ Order updated online: ${editingOrderId.value}");
+          debugPrint(
+            neverSynced
+                ? "✅ Local order created online: ${editingOrderId.value}"
+                : "✅ Order updated online: ${editingOrderId.value}",
+          );
 
           try {
             final message = realResponse['message'];
@@ -2842,10 +2855,44 @@ class CartController extends GetxController {
                 realResponse['preview'] ??
                 realResponse;
             if (preview is Map) {
+              if (neverSynced) {
+                final serverId =
+                    (preview['sq_id'] ?? preview['sales_odr_id'] ?? '').toString();
+                final invNo =
+                    (preview['sq_inv_no'] ?? preview['sales_odr_inv_no'])?.toString();
+                final branchInv =
+                    (preview['sales_odr_sales_branch_inv'] ??
+                            preview['sales_odr_branch_inv'] ??
+                            preview['sq_branch_qt_no'])
+                        ?.toString();
+                if (serverId.isEmpty || serverId == '0') {
+                  showSafeSnackbar(
+                    'Order needs reconciliation',
+                    'The server accepted the order but returned no order ID. Retry settlement to reconcile it.',
+                  );
+                  return null;
+                }
+                final db = await _dbHelper.database;
+                final localRows = await db.query(
+                  'orders',
+                  where: 'uuid = ?',
+                  whereArgs: [editingOrderId.value],
+                  limit: 1,
+                );
+                if (localRows.isNotEmpty) {
+                  await _dbHelper.acknowledgeOrderUpload(
+                    localRows.first,
+                    serverId: serverId,
+                    invNo: invNo,
+                    branchInv: branchInv,
+                    includesPayment: (payType ?? 0) != 0,
+                  );
+                }
+              }
               await _dbHelper.cacheServerOrders([preview]);
             }
           } catch (e) {
-            debugPrint("Error caching online updated order locally: $e");
+            debugPrint("Error caching/reconciling online order locally: $e");
           }
 
           if (Get.isRegistered<OrdersController>()) {
