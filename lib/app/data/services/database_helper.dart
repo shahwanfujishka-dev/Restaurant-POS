@@ -2455,7 +2455,9 @@ CREATE TABLE orders (
               (_toDouble(row['total_amount']) - _toDouble(rawTotal)).abs() < 1.0;
 
           final toWrite = Map<String, dynamic>.of(values);
-          if (hasDetail && sameTotal) {
+          final incomingHasDetail = json['sales_order_sub'] is List ||
+              json['sale_items'] is List;
+          if (hasDetail && sameTotal && !incomingHasDetail) {
             toWrite.remove('payload');
             final captainName = json['agent_name']?.toString().trim() ?? '';
             final captainId = json['sale_agent'];

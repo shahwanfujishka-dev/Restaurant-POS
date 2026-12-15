@@ -418,8 +418,7 @@ class DashboardController extends GetxController {
                 'prd_id': json['id']?.toString() ?? '',
                 'prd_name': json['name'] ?? '',
                 'prd_cat_id': json['category_id']?.toString() ?? '',
-                'sale_rate':
-                    double.tryParse(json['price']?.toString() ?? '0') ?? 0.0,
+                'sale_rate': double.tryParse(json['price']?.toString() ?? '0') ?? 0.0,
                 'prd_tax': json['prd_tax'] ?? 0,
                 'prd_img_url': json['image'] ?? '',
                 'unit_display': json['unit_display']?.toString() ?? '',

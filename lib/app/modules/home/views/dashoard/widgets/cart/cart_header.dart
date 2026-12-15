@@ -180,7 +180,7 @@ class CartHeader extends StatelessWidget {
             buttonColor: Colors.red,
             cancelTextColor: Colors.grey.shade700,
             onConfirm: () {
-              controller.clearCart();
+              controller.discardCart();
               Get.back();
             },
           );

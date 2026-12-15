@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
+import 'dart:math' as math;
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/foundation.dart' show kDebugMode;
@@ -37,14 +38,16 @@ class OrdersController extends GetxController {
   final loadingOrderDetailsIds = <String>{}.obs;
   final printingOrderIds = <String>{}.obs;
   final detailsFailedIds = <String>{}.obs;
-  final Map<String, List<OrderItem>> _itemsCache = {};
-  final Map<String, double> _itemsCacheTotal = {};
+  final Map<String, OrderModel> _detailsCache = {};
   final selectedSoldDate = DateTime
       .now()
       .obs;
 
   Timer? _timer;
   int _activeOrdersRevision = 0;
+  final _missingActiveOrders = <String>{};
+  (int, OperationMode, DeviceRole, String?)? _activeListSource;
+  bool _hasActiveRemoteSnapshot = false;
   int _soldOrdersRevision = 0;
   final currentTime = DateTime
       .now()
@@ -78,17 +81,29 @@ class OrdersController extends GetxController {
 
   void _rememberItems(OrderModel o) {
     if (o.items.isEmpty) return;
-    _itemsCache[_orderKey(o)] = List<OrderItem>.from(o.items);
-    _itemsCacheTotal[_orderKey(o)] = o.totalAmount;
+    _detailsCache[_orderKey(o)] = o.copyWith(items: List.of(o.items));
   }
 
-  /// Cached items, only if the order hasn't changed since (same total).
+  String? _serverSyncTime(Map? row) {
+    final value = row?['server_sync_time']?.toString();
+    return value == null || value.isEmpty || value == '0' ? null : value;
+  }
+
+  bool _matchesDetails(OrderModel summary, OrderModel details) =>
+      (summary.serverSyncTime == null ||
+          summary.serverSyncTime == details.serverSyncTime) &&
+      (summary.totalAmount - details.totalAmount).abs() < 0.01 &&
+      (summary.totalTax - details.totalTax).abs() < 0.01 &&
+      summary.status.value == details.status.value &&
+      summary.chairNumber == details.chairNumber &&
+      summary.tableId == details.tableId &&
+      (summary.captainId == null || summary.captainId == details.captainId);
+
   List<OrderItem>? _cachedItemsFor(OrderModel o) {
-    final key = _orderKey(o);
-    final items = _itemsCache[key];
-    final total = _itemsCacheTotal[key];
-    if (items == null || total == null) return null;
-    return (total - o.totalAmount).abs() < 0.01 ? items : null;
+    final details = _detailsCache[_orderKey(o)];
+    return details != null && _matchesDetails(o, details)
+        ? List.of(details.items)
+        : null;
   }
 
   /// Single source of truth for "the best version of this order we have".
@@ -268,6 +283,12 @@ class OrdersController extends GetxController {
     Future<void>? onlineSoldRefresh,
   }) async {
     final revision = ++_activeOrdersRevision;
+    final source = (
+      AppState.sessionVersion,
+      DeviceConfig.operationMode,
+      DeviceConfig.role,
+      DeviceConfig.isLocal && DeviceConfig.isClient ? DeviceConfig.hostIp : null,
+    );
     try {
       final isHubClient = DeviceConfig.isLocal && DeviceConfig.isClient;
       final ordersData = isHubClient
@@ -314,6 +335,7 @@ class OrdersController extends GetxController {
                 allProcessingOrders.add(
                   OrderModel(
                     id: (processing['sales_odr_id'] ?? '').toString(),
+                    serverSyncTime: _serverSyncTime(processing),
                     tableId: (processing['sales_odr_table_id'] ?? table.id)
                         .toString(),
                     invNo: (processing['sales_odr_inv_no'] ?? '').toString(),
@@ -386,8 +408,7 @@ class OrdersController extends GetxController {
       }
 
       List<OrderModel> fetchedOrders = [];
-      bool hubFetchFailed = false;
-      bool loadedOnlineOrders = false;
+      var loadedRemoteOrders = false;
 
       if (DeviceConfig.operationMode == OperationMode.local) {
         if (DeviceConfig.role == DeviceRole.client) {
@@ -402,20 +423,12 @@ class OrdersController extends GetxController {
                 hostIp: hostIp,
                 port: DeviceConfig.hostPort,
               );
-              final List<dynamic> rows = hubResult['data'] ?? [];
-              fetchedOrders = rows
-                  .whereType<Map>()
-                  .map(
-                    (row) =>
-                    _mapJsonToOrderModel(Map<String, dynamic>.from(row)),
-              )
-                  .toList();
+              final rows = _readOrderList(hubResult, idField: 'uuid');
+              fetchedOrders = rows.map(_mapJsonToOrderModel).toList();
+              loadedRemoteOrders = true;
             } catch (e) {
               debugPrint("fetchOrders: Local Hub fetch failed (client): $e");
-              hubFetchFailed = true;
             }
-          } else {
-            hubFetchFailed = true;
           }
         }
       } else {
@@ -426,12 +439,9 @@ class OrdersController extends GetxController {
           );
 
           if (response.statusCode == 200) {
-            final body = response.data;
-            final rows = body is Map ? body['data'] : null;
-            if (rows is! List || body['success'] == false) {
-              throw const FormatException('Cloud did not return an active order list');
-            }
-            final data = rows.where(_isActiveServerOrder).toList();
+            final data = _readOrderList(response.data)
+                .where(_isActiveServerOrder)
+                .toList();
             try {
               await _dbHelper.cacheServerOrders(data);
             } catch (e) {
@@ -462,6 +472,8 @@ class OrdersController extends GetxController {
 
               return OrderModel(
                 id: (json['sales_odr_id'] ?? '').toString(),
+                serverSyncTime: _serverSyncTime(json) ??
+                    processingOrder?.serverSyncTime,
                 tableId:
                 (json['sales_odr_table_id'] ??
                     processingOrder?.tableId ??
@@ -556,14 +568,12 @@ class OrdersController extends GetxController {
                     .toString(),
               );
             }).toList();
-            loadedOnlineOrders = true;
+            loadedRemoteOrders = true;
           }
         } catch (e) {
           debugPrint("fetchOrders: Could not load order list (offline?): $e");
         }
       }
-
-      if (isHubClient && hubFetchFailed) return;
 
       // Include settlements confirmed by the cloud during this refresh.
       await onlineSoldRefresh;
@@ -582,15 +592,54 @@ class OrdersController extends GetxController {
           paidIds.contains(order.id) || paidInvoices.contains(order.invNo);
 
       // A refresh started before a submitted order can have an older snapshot.
-      if (revision != _activeOrdersRevision) return;
-      finalOrders.removeWhere(isPaid);
-      if (loadedOnlineOrders) {
-        final liveOrders = [...fetchedOrders, ...allProcessingOrders];
-        finalOrders.removeWhere(
-          (order) => !order.isUnsynced &&
-              !liveOrders.any((live) => _sameOrder(order, live)),
-        );
+      if (revision != _activeOrdersRevision || isClosed ||
+          AppState.sessionVersion != source.$1) {
+        return;
       }
+
+      final sameSource = _activeListSource == source;
+      if (!sameSource) {
+        _activeListSource = source;
+        _hasActiveRemoteSnapshot = false;
+        _missingActiveOrders.clear();
+      }
+      final previousOrders = sameSource
+          ? orders.where((order) => _isVisibleOrder(order) && !isPaid(order))
+          : const <OrderModel>[];
+      finalOrders.removeWhere(isPaid);
+
+      if (DeviceConfig.isOnline || isHubClient) {
+        final liveOrders = [
+          ...fetchedOrders,
+          if (!isHubClient) ...allProcessingOrders,
+        ];
+        if (!isHubClient && (loadedRemoteOrders || _hasActiveRemoteSnapshot)) {
+          finalOrders.removeWhere(
+            (order) => !order.isUnsynced &&
+                !liveOrders.any((live) => _sameOrder(order, live)),
+          );
+        }
+
+        // A single incomplete response should not remove an order already on screen.
+        final missing = <String>{};
+        for (final order in previousOrders) {
+          if (liveOrders.any((live) => _sameOrder(order, live)) ||
+              finalOrders.any((local) => _sameOrder(order, local))) {
+            continue;
+          }
+          final key = _orderKey(order);
+          if (!loadedRemoteOrders || !_missingActiveOrders.contains(key)) {
+            finalOrders.add(order);
+          }
+          if (loadedRemoteOrders) missing.add(key);
+        }
+        _missingActiveOrders
+          ..clear()
+          ..addAll(missing);
+        _hasActiveRemoteSnapshot = _hasActiveRemoteSnapshot || loadedRemoteOrders;
+      }
+
+      final detailsToRefresh = <OrderModel>[];
 
       void reconcileOrder(OrderModel serverOrder) {
         if (!_isVisibleOrder(serverOrder) || isPaid(serverOrder)) return;
@@ -598,14 +647,43 @@ class OrdersController extends GetxController {
           (order) => _sameOrder(order, serverOrder),
         );
 
-        if (existingIndex != -1) {
-          finalOrders[existingIndex].isUnsynced = false;
-          final localOrder = finalOrders[existingIndex];
-          if (localOrder.items.isNotEmpty && serverOrder.items.isEmpty) {} else
-          if (serverOrder.items.isNotEmpty) {
-            localOrder.items.clear();
-            localOrder.items.addAll(serverOrder.items);
+        final localOrder = existingIndex < 0 ? null : finalOrders[existingIndex];
+        if (localOrder != null && (isHubClient || localOrder.isUnsynced)) {
+          return;
+        }
+
+        if (serverOrder.items.isNotEmpty) {
+          _rememberItems(serverOrder);
+          if (existingIndex < 0) {
+            finalOrders.add(serverOrder);
+          } else {
+            finalOrders[existingIndex] = serverOrder;
           }
+          return;
+        }
+
+        final previous = orders.firstWhereOrNull(
+          (order) => _sameOrder(order, serverOrder) && order.items.isNotEmpty,
+        );
+        final details = localOrder != null && localOrder.items.isNotEmpty
+            ? localOrder
+            : previous ?? _detailsCache[_orderKey(serverOrder)];
+        if (DeviceConfig.isOnline &&
+            details != null &&
+            _isRealInvNo(serverOrder.invNo) &&
+            (!_matchesDetails(serverOrder, details) ||
+                (!silent && serverOrder.serverSyncTime == null))) {
+          _rememberItems(details);
+          detailsToRefresh.add(serverOrder);
+          if (existingIndex < 0) {
+            finalOrders.add(serverOrder);
+          } else {
+            finalOrders[existingIndex] = serverOrder;
+          }
+          return;
+        }
+
+        if (localOrder != null) {
           localOrder.discount = serverOrder.discount;
           localOrder.roundOff = serverOrder.roundOff;
           localOrder.subTotal = serverOrder.subTotal;
@@ -616,6 +694,9 @@ class OrdersController extends GetxController {
           finalOrders[existingIndex] = localOrder.copyWith(
             captainName: serverOrder.captainName,
             captainId: serverOrder.captainId,
+            tokenNo: serverOrder.tokenNo,
+            totalAmount: serverOrder.totalAmount,
+            totalTax: serverOrder.totalTax,
             sales_odr_pos_status: DeviceConfig.isOnline
                 ? serverOrder.sales_odr_pos_status
                 : null,
@@ -663,11 +744,23 @@ class OrdersController extends GetxController {
       }
       for (final o in visibleOrders) {
         if (o.items.isEmpty) {
+          if (detailsToRefresh.contains(o)) continue;
           final cached = _cachedItemsFor(o);
           if (cached != null) o.items.addAll(cached);
         }
       }
       orders.assignAll(visibleOrders.where(_isVisibleOrder));
+      final pending = detailsToRefresh.where(orders.contains).iterator;
+      Future<void> refreshDetails() async {
+        while (revision == _activeOrdersRevision && pending.moveNext()) {
+          await fetchOrderDetails(pending.current);
+        }
+      }
+
+      await Future.wait(List.generate(
+        math.min(4, detailsToRefresh.length),
+        (_) => refreshDetails(),
+      ));
     } catch (e) {
       debugPrint("Error fetching active orders: $e");
     }
@@ -838,20 +931,47 @@ class OrdersController extends GetxController {
     return flag == 1 || parent > 0;
   }
 
+  List<Map<String, dynamic>> _readOrderList(
+    dynamic response, {
+    String idField = 'sales_odr_id',
+  }) {
+    final rows = response is Map ? response['data'] : null;
+    if (rows is! List || response['success'] == false) {
+      throw const FormatException('Invalid order list response');
+    }
+    return rows.map((row) {
+      if (row is! Map || (row[idField]?.toString().trim() ?? '').isEmpty) {
+        throw const FormatException('Order list contains a row without an ID');
+      }
+      return Map<String, dynamic>.from(row);
+    }).toList();
+  }
+
   Future<void> _fetchSoldOrders({bool silent = false}) async {
     final revision = ++_soldOrdersRevision;
     if (!silent) isLoadingPaidOrders.value = true;
     final dateStr = DateFormat('yyyy-MM-dd').format(selectedSoldDate.value);
+    final session = AppState.sessionVersion;
 
-    Future<void> publish(List<OrderModel> remoteOrders) async {
+    Future<void> publish(
+      List<OrderModel> remoteOrders, {
+      bool keepPrevious = false,
+    }) async {
       // Settlement or sync may have committed while the request was in flight.
       final cachedRows = await _dbHelper.getOrdersByStatus(['paid']);
-      if (revision != _soldOrdersRevision || isClosed) return;
+      if (revision != _soldOrdersRevision || isClosed ||
+          AppState.sessionVersion != session) {
+        return;
+      }
 
       final merged = <OrderModel>[];
       for (final order in [
         ...remoteOrders,
         ...cachedRows.map(_mapJsonToOrderModel),
+        if (keepPrevious)
+          ...soldOrders.where(
+            (order) => DateFormat('yyyy-MM-dd').format(order.createdAt) == dateStr,
+          ),
       ]) {
         if (!_isVisibleOrder(order) ||
             merged.any((existing) => _sameOrder(existing, order))) {
@@ -878,12 +998,8 @@ class OrdersController extends GetxController {
               port: DeviceConfig.hostPort,
               date: dateStr,
             );
-            final List<dynamic> rows = hubResult['data'] ?? [];
-            final hubSoldOrders = rows
-                .whereType<Map>()
-                .map((row) => _mapJsonToOrderModel(Map<String, dynamic>.from(row)))
-                .toList();
-            await publish(hubSoldOrders);
+            final rows = _readOrderList(hubResult, idField: 'uuid');
+            await publish(rows.map(_mapJsonToOrderModel).toList());
           } catch (e) {
             log("OrdersController: Local Hub sold fetch failed: $e");
           }
@@ -903,7 +1019,7 @@ class OrdersController extends GetxController {
         );
 
         if (response.statusCode == 200) {
-          final data = (response.data['data'] as List? ?? [])
+          final data = _readOrderList(response.data)
               .where(_isVisibleServerOrder)
               .toList();
 
@@ -975,11 +1091,11 @@ class OrdersController extends GetxController {
             unawaited(_backgroundFetchSoldOrderDetails(apiSoldOrders));
           }
         } else {
-          await publish([]);
+          await publish([], keepPrevious: true);
         }
       } catch (e) {
         log("OrderController: API fetch failed (Sold), using cache: $e");
-        await publish([]);
+        await publish([], keepPrevious: true);
       }
     } catch (e) {
       debugPrint("Error fetching sold orders: $e");
@@ -1087,7 +1203,10 @@ class OrdersController extends GetxController {
                   payload['sales_odr_order_type'] as num? ??
                   orderType)
                   .toInt();
-          discount = (payload['tot_disc'] ?? payload['discount'] ?? discount)
+          discount = (payload['tot_disc'] ??
+                  payload['sales_odr_discount'] ??
+                  payload['discount'] ??
+                  discount)
               .toDouble();
           roundOff = (payload['sales_odr_roundoff'] ?? roundOff).toDouble();
           subTotal = (payload['tot_rate'] ?? payload['sub_total'] ?? subTotal)
@@ -1111,6 +1230,7 @@ class OrdersController extends GetxController {
           customerName =
               (payload['sq_cust_name'] ??
                   payload['customer_name'] ??
+                  payload['sales_odr_cust_name'] ??
                   payload['cust_name'] ??
                   '')
                   ?.toString();
@@ -1465,6 +1585,7 @@ class OrdersController extends GetxController {
       priceGroupId: priceGroupId,
       sales_odr_order_type: orderType,
       offlineSeq: offlineSeq,
+      serverSyncTime: _serverSyncTime(payloadMap) ?? _serverSyncTime(json),
     );
   }
 
@@ -1577,7 +1698,9 @@ class OrdersController extends GetxController {
   }
 
   String? _captainName(Map data) {
+    final agent = data['agent'];
     final name = _firstNonEmptyValue([
+      if (agent is Map) agent['ledger_name'],
       data['agent_name'],
       data['sale_agent_name'],
       data['captain_name'],
@@ -1601,10 +1724,17 @@ class OrdersController extends GetxController {
   }
 
   int? _captainId(Map data) {
-    final id = int.tryParse(
-      (data['sale_agent'] ?? data['sales_odr_sale_agent'] ?? '').toString(),
-    );
-    return id != null && id > 0 ? id : null;
+    final agent = data['agent'];
+    for (final value in [
+      if (agent is Map) agent['ledger_id'],
+      data['sales_odr_agent_ledger_id'],
+      data['sale_agent'],
+      data['sales_odr_sale_agent'],
+    ]) {
+      final id = int.tryParse(value?.toString() ?? '');
+      if (id != null && id > 0) return id;
+    }
+    return null;
   }
 
   String _resolveName(Map<String, dynamic> data, int type, String fallback) {
@@ -1713,7 +1843,8 @@ class OrdersController extends GetxController {
         status: updatedOrder.status.value,
         qrLink: updatedOrder.qrLink,
         offlineSeq: updatedOrder.offlineSeq,
-        branchInv: updatedOrder.branchInv!.isNotEmpty
+        serverSyncTime: updatedOrder.serverSyncTime,
+        branchInv: updatedOrder.branchInv?.isNotEmpty == true
             ? updatedOrder.branchInv
             : existingOrder.branchInv,
       );
@@ -1767,7 +1898,8 @@ class OrdersController extends GetxController {
         status: updatedOrder.status.value,
         qrLink: updatedOrder.qrLink,
         offlineSeq: updatedOrder.offlineSeq,
-        branchInv: updatedOrder.branchInv!.isNotEmpty
+        serverSyncTime: updatedOrder.serverSyncTime,
+        branchInv: updatedOrder.branchInv?.isNotEmpty == true
             ? updatedOrder.branchInv
             : existingOrder.branchInv,
       );
@@ -1785,12 +1917,17 @@ class OrdersController extends GetxController {
   }
 
   Future<void> fetchOrderDetails(OrderModel order) {
-    final key = _orderKey(order);
+    final activeSnapshot = DeviceConfig.isOnline
+        ? orders.firstWhereOrNull((active) => _sameOrder(active, order))
+        : null;
+    final current = activeSnapshot ?? order;
+    final key = _orderKey(current);
     return _detailRequests.putIfAbsent(
       key,
-      () => _fetchOrderDetails(order).whenComplete(() {
-        _detailRequests.remove(key);
-      }),
+      () => _fetchOrderDetails(current, activeSnapshot: activeSnapshot)
+          .whenComplete(() {
+            _detailRequests.remove(key);
+          }),
     );
   }
 
@@ -1798,7 +1935,11 @@ class OrdersController extends GetxController {
     OrderModel order, {
     CancelToken? cancelToken,
     bool downloadFromCloud = false,
+    OrderModel? activeSnapshot,
   }) async {
+    bool isCurrent() =>
+        activeSnapshot == null || orders.contains(activeSnapshot);
+    var fetchedCloudDetails = false;
     final loadingKeys = {order.id, if (_isRealInvNo(order.invNo)) order.invNo};
     detailsFailedIds.remove(order.id);
     loadingOrderDetailsIds.addAll(loadingKeys);
@@ -1870,7 +2011,7 @@ class OrdersController extends GetxController {
             data: requestData,
             cancelToken: cancelToken,
           );
-          if (cancelToken?.isCancelled == true) return;
+          if (cancelToken?.isCancelled == true || !isCurrent()) return;
 
           if (response.statusCode == 200) {
             final data = response.data['data'];
@@ -1879,14 +2020,31 @@ class OrdersController extends GetxController {
                   ? data['preview']
                   : data;
               if (preview is Map) {
+                final expectedVersion = int.tryParse(order.serverSyncTime ?? '');
+                final receivedVersion = int.tryParse(
+                  _serverSyncTime(preview) ?? '',
+                );
+                if (activeSnapshot != null &&
+                    expectedVersion != null &&
+                    receivedVersion != null &&
+                    receivedVersion < expectedVersion) {
+                  return;
+                }
                 final detail = {
                   ...preview,
+                  if (_serverSyncTime(preview) == null &&
+                      order.serverSyncTime != null)
+                    'server_sync_time': order.serverSyncTime,
                   if (preview['no_seats'] == null &&
                       preview['sales_odr_no_seats'] == null &&
                       order.chairNumber > 0)
                     'no_seats': order.chairNumber,
                   if (_captainName(preview) == null) 'agent_name': order.captainName,
                   if (_captainId(preview) == null) 'sale_agent': order.captainId,
+                  if (preview['sales_odr_token_no'] == null &&
+                      preview['sales_odr_token'] == null &&
+                      order.tokenNo != null)
+                    'sales_odr_token_no': order.tokenNo,
                 };
                 if (hostRow != null) {
                   final detailedOrder = _mapJsonToOrderModel({
@@ -1928,10 +2086,11 @@ class OrdersController extends GetxController {
                   tax: authoritativeTax,
                 );
 
+                if (!isCurrent()) return;
                 if (updated == 0 && !isPaid) {
                   await _dbHelper.cacheServerOrders([detail]);
                 }
-
+                fetchedCloudDetails = true;
               }
             }
           }
@@ -1941,13 +2100,20 @@ class OrdersController extends GetxController {
         }
       }
 
-      // 3. Load from local DB (which now has the full payload with items)
-      await _loadOrderDetailsFromLocal(order);
+      await _loadOrderDetailsFromLocal(
+        order,
+        canApply: isCurrent,
+        requireMatchingDetails: activeSnapshot != null && !fetchedCloudDetails,
+      );
     } catch (e) {
       debugPrint("Error in fetchOrderDetails: $e");
-      await _loadOrderDetailsFromLocal(order);
+      await _loadOrderDetailsFromLocal(
+        order,
+        canApply: isCurrent,
+        requireMatchingDetails: activeSnapshot != null,
+      );
     } finally {
-      if (cancelToken?.isCancelled != true &&
+      if (isCurrent() && cancelToken?.isCancelled != true &&
           resolveOrder(order).items.isEmpty) {
         detailsFailedIds.add(order.id);
       }
@@ -1963,7 +2129,11 @@ class OrdersController extends GetxController {
   //   }
   // }
 
-  Future<bool> _loadOrderDetailsFromLocal(OrderModel order) async {
+  Future<bool> _loadOrderDetailsFromLocal(
+    OrderModel order, {
+    bool Function()? canApply,
+    bool requireMatchingDetails = false,
+  }) async {
     try {
       final db = await _dbHelper.database;
       final rows = await db.query(
@@ -1979,6 +2149,10 @@ class OrdersController extends GetxController {
       if (payloadStr == null || payloadStr.isEmpty) return false;
 
       final mappedOrder = _mapJsonToOrderModel(row);
+      if (canApply?.call() == false ||
+          (requireMatchingDetails && !_matchesDetails(order, mappedOrder))) {
+        return false;
+      }
 
       if (mappedOrder.items.isNotEmpty) {
         _rememberItems(mappedOrder);
@@ -2408,6 +2582,7 @@ class OrdersController extends GetxController {
           .toInt(),
       isUnsynced: isOffline,
       sales_odr_order_type: orderType,
+      serverSyncTime: _serverSyncTime(preview),
     );
   }
 
@@ -3066,5 +3241,4 @@ class OrdersController extends GetxController {
       ),
     );
   }
-
 }

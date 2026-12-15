@@ -351,6 +351,7 @@ void main() {
         tableName: 'Cash Customer',
         customerName: 'Cash Customer',
         captainName: 'Captain Raj',
+        tokenNo: '92',
       ),
     ]);
 
@@ -364,6 +365,10 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Captain Raj'), findsOneWidget);
+    expect(find.text('Token #92'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '92');
+    await tester.pumpAndSettle();
+    expect(find.text('BR-100'), findsOneWidget);
     expect(find.text('On hold'), findsOneWidget);
     expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
     expect(find.text('PAY'), findsNothing);
@@ -372,6 +377,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(BottomSheet), findsOneWidget);
     expect(find.text('Rice bowl'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.text('Token #92'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('SETTLE ORDER'), findsNothing);
 
     orders._active.single.status.value = OrderStatus.pending;

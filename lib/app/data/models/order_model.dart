@@ -93,6 +93,7 @@ class OrderModel {
   int sales_odr_order_type;
   bool isUnsynced;
   final int? offlineSeq;
+  final String? serverSyncTime;
 
   OrderModel({
     required this.id,
@@ -134,6 +135,7 @@ class OrderModel {
     this.sales_odr_order_type = 0,
     this.isUnsynced = false,
     this.offlineSeq,
+    this.serverSyncTime,
   }) : status = status.obs;
 
   /// Returns the branch invoice if available, otherwise standard invNo
@@ -187,6 +189,7 @@ class OrderModel {
     int? sales_odr_order_type,
     bool? isUnsynced,
     int? offlineSeq,
+    String? serverSyncTime,
   }) {
     return OrderModel(
       id: id ?? this.id,
@@ -228,6 +231,7 @@ class OrderModel {
       sales_odr_order_type: sales_odr_order_type ?? this.sales_odr_order_type,
       isUnsynced: isUnsynced ?? this.isUnsynced,
       offlineSeq: offlineSeq ?? this.offlineSeq,
+      serverSyncTime: serverSyncTime ?? this.serverSyncTime,
     );
   }
 }
