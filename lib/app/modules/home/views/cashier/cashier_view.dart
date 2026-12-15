@@ -710,7 +710,23 @@ class _CashierViewState extends State<CashierView> {
           controller.updateSplitCount,
           colors,
           isNumber: true,
+          inputFormatters: [
+            FilteringTextInputFormatter.digitsOnly,
+            TextInputFormatter.withFunction((previous, next) =>
+                controller.acceptSplitCount(next.text) ? next : previous),
+          ],
         ),
+        if (controller.splitLimitExceeded.value)
+          Semantics(
+            liveRegion: true,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                'checkout_split_limit'.trParams({'max': '${CashierController.maxSplitCount}'}),
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          ),
         SizedBox(height: 8),
         Text(
           "individual_amounts".tr,

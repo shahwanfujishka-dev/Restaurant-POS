@@ -313,7 +313,8 @@ class AppState {
   }) async {
     if (isChangingUser || !isLoggedIn) return;
     final sync = Get.find<SyncService>();
-    if (sync.isMasterSyncing.value ||
+    if (sync.switchingOnline ||
+        sync.isMasterSyncing.value ||
         sync.isSyncing.value ||
         sync.isHubSyncing.value ||
         LocalHubServer.instance.hasActiveDataRequests) {

@@ -1132,6 +1132,12 @@ class CartController extends GetxController {
         whereArgs: [id, id],
         limit: 1,
       );
+      if (rows.isEmpty && DeviceConfig.isOnline) {
+        // A cache miss is not proof that a live order needs creating.
+        if ((int.tryParse(editingInvNo.value) ?? 0) > 0) return false;
+        showSafeSnackbar('error'.tr, HubOrderConflict.message);
+        return null;
+      }
       if (rows.isEmpty) return true;
       final sid = rows.first['server_id']?.toString() ?? '';
       return sid.isEmpty || sid.startsWith('ORD-');
@@ -1949,8 +1955,27 @@ class CartController extends GetxController {
       log("║ editingInvNo: ${editingInvNo.value}");
       log("║ totalCartItems: ${cartItems.length}");
       log("╚══════════════════════════════════════════");
-      final neverSynced = await _isNeverSynced(editingOrderId.value);
+      final editingId = editingOrderId.value;
+      final neverSynced = await _isNeverSynced(editingId);
       if (neverSynced == null) return null;
+
+      Map<String, dynamic>? uploadSnapshot;
+      if (neverSynced && operationMode == OperationMode.online) {
+        final db = await _dbHelper.database;
+        final rows = await db.query(
+          'orders',
+          where: 'uuid = ? AND is_synced = 0',
+          whereArgs: [editingId],
+        );
+        final checkpoint = await _dbHelper.getSetting('sync_step1_$editingId');
+        final sid = rows.isEmpty ? '' : rows.single['server_id']?.toString() ?? '';
+        if (rows.isEmpty || (sid.isNotEmpty && !sid.startsWith('ORD-')) ||
+            checkpoint?.isNotEmpty == true ||
+            const {'paid', 'cancelled'}.contains(rows.single['status'])) {
+          return {'order_conflict': true};
+        }
+        uploadSnapshot = rows.single;
+      }
 
       if (neverSynced) {
         final built = await _buildCreateItems(
@@ -2600,7 +2625,7 @@ class CartController extends GetxController {
       final double finalDiscount = isCompliment ? totalWithTax : discountAmount;
       final body = {
         "usr_id": int.tryParse(AppState.userId) ?? 0,
-        if (neverSynced) "client_uuid": editingOrderId.value,
+        if (neverSynced) "client_uuid": editingId,
         "sales_cust_type": (registerCustEnabled == true) ? 1 : 0,
         "cust_type": customerData != null ? "0" : "1",
         "cust_id": customerData,
@@ -2834,13 +2859,16 @@ class CartController extends GetxController {
           body['is_pos_edit'] = false;
           body['sq_inv_no'] = 0;
         }
+        if (editingOrderId.value != editingId || !DeviceConfig.isOnline) {
+          return {'order_conflict': true};
+        }
         final response = await _apiService.post(endpoint, data: body);
 
         if (response.statusCode == 200) {
           final raw = response.data is Map
               ? Map<String, dynamic>.from(response.data)
               : Map<String, dynamic>.from(jsonDecode(response.data) as Map);
-          if (_showOnlineOrderRejection(raw)) return null;
+          if (_showOnlineOrderRejection(raw) || raw['success'] == false) return null;
           final realResponse = _attachOrderRequestFallbacks(raw, body);
           debugPrint(
             neverSynced
@@ -2854,10 +2882,11 @@ class CartController extends GetxController {
                 (message is Map ? message['preview'] : null) ??
                 realResponse['preview'] ??
                 realResponse;
+            if (neverSynced && preview is! Map) return null;
             if (preview is Map) {
               if (neverSynced) {
                 final serverId =
-                    (preview['sq_id'] ?? preview['sales_odr_id'] ?? '').toString();
+                    (preview['sq_id'] ?? preview['sales_odr_id'] ?? '').toString().trim();
                 final invNo =
                     (preview['sq_inv_no'] ?? preview['sales_odr_inv_no'])?.toString();
                 final branchInv =
@@ -2865,34 +2894,29 @@ class CartController extends GetxController {
                             preview['sales_odr_branch_inv'] ??
                             preview['sq_branch_qt_no'])
                         ?.toString();
-                if (serverId.isEmpty || serverId == '0') {
+                if ((int.tryParse(serverId) ?? 0) <= 0) {
                   showSafeSnackbar(
                     'Order needs reconciliation',
-                    'The server accepted the order but returned no order ID. Retry settlement to reconcile it.',
+                    'No order ID was returned. Check Paid Orders before taking payment again.',
                   );
                   return null;
                 }
-                final db = await _dbHelper.database;
-                final localRows = await db.query(
-                  'orders',
-                  where: 'uuid = ?',
-                  whereArgs: [editingOrderId.value],
-                  limit: 1,
+                final acknowledged = await _dbHelper.acknowledgeOrderUpload(
+                  uploadSnapshot!,
+                  serverId: serverId,
+                  invNo: invNo,
+                  branchInv: branchInv,
+                  includesPayment: (payType ?? 0) != 0,
                 );
-                if (localRows.isNotEmpty) {
-                  await _dbHelper.acknowledgeOrderUpload(
-                    localRows.first,
-                    serverId: serverId,
-                    invNo: invNo,
-                    branchInv: branchInv,
-                    includesPayment: (payType ?? 0) != 0,
-                  );
+                if (!acknowledged) {
+                  return {'order_conflict': true};
                 }
               }
               await _dbHelper.cacheServerOrders([preview]);
             }
           } catch (e) {
             debugPrint("Error caching/reconciling online order locally: $e");
+            if (neverSynced) return null;
           }
 
           if (Get.isRegistered<OrdersController>()) {

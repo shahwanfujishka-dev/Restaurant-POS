@@ -575,12 +575,12 @@ class ChairSelectionDialog extends GetView<TablesController> {
                 for (var count = 1; count <= available; count++)
                   ChoiceChip(
                     label: Text('$count'),
-                    selected: selected == count,
+                    selected: count <= selected,
                     showCheckmark: false,
                     selectedColor: accent.withValues(alpha: .16),
                     backgroundColor: colors.textField,
                     labelStyle: TextStyle(
-                      color: selected == count ? accent : colors.text,
+                      color: count <= selected ? accent : colors.text,
                       fontWeight: FontWeight.w700,
                     ),
                     onSelected: (_) => controller.selectedChairCount.value = count,

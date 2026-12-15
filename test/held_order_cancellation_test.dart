@@ -61,6 +61,7 @@ void main() {
       'status': 'pending',
     };
     await storage.createHostOrder(pending, items);
+    final beforeCancellation = hub.cancellationRevision;
     await expectLater(
       hub.cancelOrder('ORD-placed', expectedStatus: 'pending', expectedRevision: 'old'),
       throwsStateError,
@@ -69,8 +70,10 @@ void main() {
       hub.cancelOrder('ORD-paid', expectedStatus: 'pending'),
       throwsStateError,
     );
+    expect(hub.cancellationRevision, beforeCancellation);
     await hub.cancelOrder('ORD-placed', expectedStatus: 'pending',
         expectedRevision: pending['created_at']);
+    expect(hub.cancellationRevision, isNot(beforeCancellation));
     await hub.cancelOrder('ORD-placed', expectedStatus: 'pending');
     await expectLater(
       hub.updateOrder(payload: {'uuid': 'ORD-placed', 'res_status': 3}),

@@ -696,6 +696,7 @@ class CashierWidgets {
     dynamic colors, {
     bool isNumber = false,
     bool readOnly = false,
+    List<TextInputFormatter>? inputFormatters,
   }) {
     return SizedBox(
       height: 40.h,
@@ -703,6 +704,7 @@ class CashierWidgets {
         controller: ctrl,
         readOnly: readOnly,
         keyboardType: TextInputType.numberWithOptions(decimal: !isNumber),
+        inputFormatters: inputFormatters,
         onChanged: readOnly ? null : onChg,
         textAlign: TextAlign.right,
         style: AppTypography.cardTitle.copyWith(

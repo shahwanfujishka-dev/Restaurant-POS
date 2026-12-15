@@ -25,6 +25,10 @@ import 'api_services.dart';
 import 'database_helper.dart';
 import 'local_hub_client.dart';
 import 'local_hub_order_service.dart';
+import 'local_hub_server.dart';
+import '../../../helper/network_helper.dart';
+
+enum OnlineSwitchResult { switched, busy, editing, offline, pending, review }
 
 typedef OrderSyncIssue = ({
   String uuid,
@@ -56,6 +60,64 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   final ApiService _apiService = Get.find<ApiService>();
   final DatabaseHelper _dbHelper = DatabaseHelper.instance;
   final isSyncing = false.obs;
+  bool _switchingOnline = false;
+  bool get switchingOnline => _switchingOnline;
+
+  CartController? get _cart => Get.isRegistered<CartController>()
+      ? Get.find<CartController>()
+      : null;
+
+  // Hold the guard through the final database check and mode write. The hub
+  // rejects new writes during this interval but remains available on failure.
+  Future<OnlineSwitchResult> switchToOnline({
+    Future<bool> Function() checkConnection = NetworkHelper.hasInternetConnection,
+  }) async {
+    final hub = LocalHubServer.instance;
+    if (_switchingOnline || isSyncing.value || isHubSyncing.value ||
+        _inFlight.isNotEmpty || _inFlightPayments.isNotEmpty ||
+        isMasterSyncing.value || LocalHubOrderService.instance.isCancelling ||
+        hub.hasActiveWrites || _cart?.isProcessing.value == true ||
+        !AppState.isLoggedIn || AppState.isChangingUser || !DeviceConfig.isLocal) {
+      return OnlineSwitchResult.busy;
+    }
+    if (_cart?.isEditing == true) return OnlineSwitchResult.editing;
+
+    final session = AppState.sessionVersion;
+    final role = DeviceConfig.role;
+    final client = role == DeviceRole.client;
+    bool stillLocal() => AppState.isLoggedIn && !AppState.isChangingUser &&
+        AppState.sessionVersion == session && DeviceConfig.isLocal &&
+        DeviceConfig.role == role;
+    _switchingOnline = true;
+    try {
+      if (!await checkConnection()) return OnlineSwitchResult.offline;
+      if (!stillLocal()) return OnlineSwitchResult.busy;
+      if (await _dbHelper.getPendingSyncTotal(usesHub: client) > 0) {
+        if (client) {
+          await _syncPendingHubOrders();
+        } else {
+          await _syncPendingOrders();
+        }
+      }
+      // Sync may return normally after a rejection, timeout or recovery hold.
+      if (await _dbHelper.getPendingSyncTotal() != 0) {
+        if (DatabaseHelper.supportsRecovery &&
+            (await _dbHelper.getRecoveredOrdersForReview()).isNotEmpty) {
+          return OnlineSwitchResult.review;
+        }
+        return OnlineSwitchResult.pending;
+      }
+      if (!stillLocal() || _cart?.isProcessing.value == true || hub.hasActiveWrites) {
+        return OnlineSwitchResult.busy;
+      }
+      if (_cart?.isEditing == true) return OnlineSwitchResult.editing;
+      await DeviceConfig.setOperationMode(OperationMode.online);
+      return OnlineSwitchResult.switched;
+    } finally {
+      _switchingOnline = false;
+    }
+  }
+
   final isMasterSyncing = false.obs;
   final masterCatalogRevision = 0.obs;
   final masterSyncProgress = 0.0.obs;
@@ -279,14 +341,21 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   }
 
   Future<void> syncOrder(Map<String, dynamic> order) async {
+    if (_switchingOnline || _cart?.isProcessing.value == true) return;
     await _syncOrder(order);
   }
 
   Future<void> syncPayment(Map<String, dynamic> payment) async {
+    if (_switchingOnline || _cart?.isProcessing.value == true) return;
     await _syncPayment(payment);
   }
 
   Future<void> syncPendingHubOrders() async {
+    if (_switchingOnline || _cart?.isProcessing.value == true) return;
+    await _syncPendingHubOrders();
+  }
+
+  Future<void> _syncPendingHubOrders() async {
     if (isHubSyncing.value || !AppState.isLoggedIn || AppState.isChangingUser) return;
     if (!(DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client))
       return;
@@ -451,6 +520,11 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   }
 
   Future<void> syncPendingOrders() async {
+    if (_switchingOnline || _cart?.isProcessing.value == true) return;
+    await _syncPendingOrders();
+  }
+
+  Future<void> _syncPendingOrders() async {
     if (!AppState.isLoggedIn || AppState.isChangingUser) {
       log('SyncService: Live order sync skipped (no stable login session).');
       return;
@@ -534,7 +608,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         log('Order backup cleanup failed', error: error, stackTrace: stackTrace);
       }
       try {
-        await fillMissingProductUnits();
+        if (!_switchingOnline) await fillMissingProductUnits();
       } catch (e) {
         log("$e");
       }
@@ -611,7 +685,8 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     AreaModel area,
     TableModel table,
   ) async {
-    if (!AppState.isLoggedIn || AppState.isChangingUser || isSyncing.value ||
+    if (_switchingOnline || _cart?.isProcessing.value == true ||
+        !AppState.isLoggedIn || AppState.isChangingUser || isSyncing.value ||
         (DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client) ||
         _inFlight.contains(issue.uuid) ||
         orderSyncIssues[issue.uuid] != issue || !issue.canChangeTable) {
@@ -752,8 +827,8 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     if (!AppState.isLoggedIn || AppState.isChangingUser) {
       throw StateError('Sign in before syncing master data');
     }
-    if (isMasterSyncing.value) {
-      throw StateError('Master sync is already running');
+    if (_switchingOnline || isMasterSyncing.value) {
+      throw StateError('Mode change or master sync is already running');
     }
 
     final userId = AppState.userId;

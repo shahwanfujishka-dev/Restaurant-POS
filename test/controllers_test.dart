@@ -44,6 +44,19 @@ class _LocalModeSettings extends SettingsController {
   }
 }
 
+class _SwitchSync extends _SyncWithoutPolling {
+  int attempts = 0;
+
+  @override
+  Future<OnlineSwitchResult> switchToOnline({
+    Future<bool> Function()? checkConnection,
+  }) async {
+    if (++attempts == 1) return OnlineSwitchResult.offline;
+    GetStorage().writeInMemory('operation_mode', OperationMode.online.name);
+    return OnlineSwitchResult.switched;
+  }
+}
+
 class _ClientConnectionSettings extends _LocalModeSettings {
   final attemptedHosts = <String?>[];
 
@@ -136,6 +149,30 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(pathProvider, null);
     await storageDirectory.delete(recursive: true);
+  });
+
+  testWidgets('failed online switch stays local until a successful retry', (tester) async {
+    GetStorage().writeInMemory('operation_mode', OperationMode.local.name);
+    final sync = _SwitchSync();
+    Get.put<SyncService>(sync);
+    final controller = _LocalModeSettings();
+    await tester.pumpWidget(GetMaterialApp(
+      translations: AppTranslations(),
+      locale: const Locale('en', 'US'),
+      home: const Scaffold(),
+    ));
+
+    final switching = controller.changeOperationMode(false);
+    await tester.pumpAndSettle();
+    expect(controller.isLocalMode, isTrue);
+    expect(find.text('Still in Local mode'), findsOneWidget);
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    await switching;
+    expect(sync.attempts, 2);
+    expect(controller.isOnlineMode, isTrue);
+    expect(controller.isChangingRole.value, isFalse);
+    expect(find.byType(AlertDialog), findsNothing);
   });
 
   for (final startDownload in [false, true]) {
@@ -1053,6 +1090,66 @@ void main() {
     });
   }
 
+  testWidgets('cashier rejects excess splits and confirms complimentary orders', (tester) async {
+    const size = Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = size;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    late _ConfirmCashier cashier;
+    await tester.pumpWidget(GetMaterialApp(
+      theme: AppTheme.lightTheme,
+      translations: AppTranslations(),
+      locale: const Locale('en', 'US'),
+      builder: (context, child) {
+        ScreenUtil.init(context, designSize: size);
+        return child!;
+      },
+      home: const SizedBox.shrink(),
+      getPages: [
+        GetPage(
+          name: '/cashier-check',
+          binding: BindingsBuilder(() {
+            cashier = _ConfirmCashier();
+            Get.put<CashierController>(cashier);
+          }),
+          page: () => const CashierView(),
+        ),
+      ],
+    ));
+    Get.toNamed('/cashier-check', arguments: _order(id: '42', invoice: 'INV-42'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Split Amount'));
+    await tester.pumpAndSettle();
+    final field = find.byWidgetPredicate(
+      (widget) => widget is TextField && widget.controller == cashier.splitCountController,
+    );
+    await tester.ensureVisible(field);
+    await tester.enterText(field, '3');
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '101');
+    await tester.pumpAndSettle();
+    expect(find.text('Split count cannot exceed 100.'), findsOneWidget);
+    expect(cashier.splitCountController.text, '3');
+    expect(cashier.splitAmounts, hasLength(3));
+    await tester.enterText(field, '4');
+    await tester.pumpAndSettle();
+    expect(find.text('Split count cannot exceed 100.'), findsNothing);
+
+    await tester.tap(find.text('Complimentary'));
+    await tester.pumpAndSettle();
+    expect(find.text('Make this order complimentary?'), findsOneWidget);
+    expect(cashier.complimentaryOrders, 0);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(cashier.complimentaryOrders, 0);
+    await tester.tap(find.text('Complimentary'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Make complimentary'));
+    await tester.pumpAndSettle();
+    expect(cashier.complimentaryOrders, 1);
+  });
+
   test('checkout validates optional customer VAT and GSTIN formats', () {
     final normalize = CashierController.normalizeCustomerTaxId;
 
@@ -1110,10 +1207,24 @@ void main() {
       expect(controller.currentSplitVatTotal, closeTo(9, 0.001));
       controller.updateSplitAmount(0, '20');
       expect(controller.splitDifference, 9.84);
+      controller.updateSplitCount('100');
+      expect(controller.splitAmounts, hasLength(100));
+      controller.updateSplitCount('999999999999999999999999');
+      expect(controller.splitCount.value, 100);
+      expect(controller.splitAmounts, hasLength(100));
       controller.updateSplitCount('0');
       expect(controller.splitAmounts, [89.5]);
     },
   );
+}
+
+class _ConfirmCashier extends _CashierForLayout {
+  int complimentaryOrders = 0;
+
+  @override
+  Future<void> settleOrder({bool isComp = false, bool exactCash = false}) async {
+    if (isComp) complimentaryOrders++;
+  }
 }
 
 class _CashierForLayout extends CashierController {

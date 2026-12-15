@@ -66,7 +66,9 @@ class CashierController extends GetxController {
   final TextEditingController roundOffController = TextEditingController();
   final isSplit = false.obs;
   final TextEditingController splitCountController = TextEditingController();
+  static const maxSplitCount = 100;
   final splitCount = 1.obs;
+  final splitLimitExceeded = false.obs;
   final splitAmounts = <double>[].obs;
   final splitControllers = <TextEditingController>[].obs;
   final isProcessing = false.obs;
@@ -306,6 +308,7 @@ class CashierController extends GetxController {
   }
 
   void toggleSplit(bool value) {
+    splitLimitExceeded.value = false;
     isSplit.value = value;
     if (isSplit.value) {
       _generateSplitAmounts(splitCount.value);
@@ -389,7 +392,14 @@ class CashierController extends GetxController {
     }
   }
 
+  bool acceptSplitCount(String value) {
+    final count = value.isEmpty ? 1 : int.tryParse(value, radix: 10);
+    splitLimitExceeded.value = count == null || count > maxSplitCount;
+    return !splitLimitExceeded.value;
+  }
+
   void updateSplitCount(String value) {
+    if (!acceptSplitCount(value)) return;
     final count = int.tryParse(value) ?? 1;
     splitCount.value = count <= 0 ? 1 : count;
     _generateSplitAmounts(splitCount.value);
@@ -443,8 +453,35 @@ class CashierController extends GetxController {
     return totalVat;
   }
 
+  bool _confirmingCompliment = false;
+
   Future<void> handleCompliment() async {
-    await settleOrder(isComp: true);
+    if (_confirmingCompliment || isProcessing.value || _alreadyPaid) return;
+    _confirmingCompliment = true;
+    try {
+      final confirmed = await Get.dialog<bool>(
+        AlertDialog(
+          scrollable: true,
+          title: Text('checkout_confirm_comp_title'.tr),
+          content: Text('checkout_confirm_comp_message'.trParams({
+            'order': order.displayInvNo.isEmpty ? order.id : order.displayInvNo,
+          })),
+          actions: [
+            TextButton(
+              onPressed: () => Get.back(result: false),
+              child: Text('cancel'.tr),
+            ),
+            FilledButton(
+              onPressed: () => Get.back(result: true),
+              child: Text('checkout_confirm_comp_action'.tr),
+            ),
+          ],
+        ),
+      );
+      if (confirmed == true && !isClosed) await settleOrder(isComp: true);
+    } finally {
+      _confirmingCompliment = false;
+    }
   }
 
   static final _vatNumber = RegExp(r'^[0-9]{15}$');
@@ -644,7 +681,7 @@ class CashierController extends GetxController {
 
       if (result?['print_blocked'] == true) return;
       final conflict = result?['order_conflict'] == true;
-      if (conflict || (result == null && DeviceConfig.isLocal)) {
+      if (conflict || (result == null && (DeviceConfig.isLocal || cartController.isEditing))) {
         _alreadyPaid = result?['already_paid'] == true;
         await submission.showSettlementFailure(
           conflict: conflict,
@@ -764,7 +801,8 @@ class CashierController extends GetxController {
       }
     } catch (e) {
       log("Settle Error: $e");
-      if (result == null && DeviceConfig.isLocal) {
+      if (result == null && (DeviceConfig.isLocal || cartController.isEditing)) {
+        // An interrupted online edit may already have been charged by the server.
         await submission.showSettlementFailure(conflict: false);
       } else if (result == null && !requiresPrinting) {
         await _savePaymentLocally(isComp: isComp);

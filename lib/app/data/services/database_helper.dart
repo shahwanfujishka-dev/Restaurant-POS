@@ -2573,6 +2573,10 @@ CREATE TABLE orders (
         'server_id': serverId,
         if (invNo != null && invNo.isNotEmpty) 'inv_no': invNo,
       };
+      // sqflite rejects null bind arguments on some platforms. Keep the
+      // snapshot comparison null-safe without converting null to an empty value.
+      String matches(String column) =>
+          uploaded[column] == null ? '$column IS NULL' : '$column IS ?';
       final changed = await txn.update(
         'orders',
         {
@@ -2581,10 +2585,11 @@ CREATE TABLE orders (
           if (branchInv != null && branchInv.isNotEmpty) 'branch_inv': branchInv,
         },
         where: 'uuid = ? AND local_id = ? AND is_synced = 0 '
-            'AND payload IS ? AND updated_at IS ? AND status IS ?',
+            "AND ${matches('payload')} AND ${matches('updated_at')} AND ${matches('status')}",
         whereArgs: [
-          uuid, uploaded['local_id'], uploaded['payload'],
-          uploaded['updated_at'], uploaded['status'],
+          uuid, uploaded['local_id'],
+          for (final column in ['payload', 'updated_at', 'status'])
+            if (uploaded[column] != null) uploaded[column],
         ],
       );
       if (changed == 0) {
@@ -2593,8 +2598,11 @@ CREATE TABLE orders (
           'orders',
           identity,
           where: 'uuid = ? AND local_id = ? AND is_synced = 0 '
-              'AND server_id IS ?',
-          whereArgs: [uuid, uploaded['local_id'], uploaded['server_id']],
+              "AND ${matches('server_id')}",
+          whereArgs: [
+            uuid, uploaded['local_id'],
+            if (uploaded['server_id'] != null) uploaded['server_id'],
+          ],
         );
       } else if (includesPayment) {
         await txn.update(

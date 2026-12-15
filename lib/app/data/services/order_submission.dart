@@ -5,6 +5,7 @@ import '../../../helper/network_helper.dart';
 import '../../../helper/snackbar_helper.dart';
 import '../../modules/cart/controller/cart_controller.dart';
 import '../Device_Roles/device_roles.dart';
+import 'sync_service.dart';
 
 typedef SaveOrder =
     Future<Map<String, dynamic>?> Function({
@@ -71,6 +72,14 @@ class OrderSubmission {
 
   bool tryBegin() {
     if (cart.isProcessing.value) return false;
+    if (Get.isRegistered<SyncService>()) {
+      final sync = Get.find<SyncService>();
+      if (sync.switchingOnline ||
+          (cart.isEditing && (sync.isSyncing.value || sync.isHubSyncing.value))) {
+        showSafeSnackbar('sync_in_progress'.tr, 'settings_orders_syncing_wait'.tr);
+        return false;
+      }
+    }
     cart.isProcessing.value = true;
     return true;
   }

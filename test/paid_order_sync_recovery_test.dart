@@ -7,6 +7,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' hide Response;
 import 'package:get_storage/get_storage.dart';
+import 'package:restaurant_pos/app/data/Device_Roles/device_roles.dart';
 import 'package:restaurant_pos/app/data/services/api_endpoints.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/database_helper.dart';
@@ -100,6 +101,7 @@ void main() {
     addTearDown(() async {
       Get.reset();
       await GetStorage().erase();
+      await GetStorage().save();
       await db.close();
       messenger.setMockMethodCallHandler(pathProvider, null);
     });
@@ -107,6 +109,16 @@ void main() {
     final api = _SeatConflictApi();
     Get.put<ApiService>(api);
     final sync = SyncService();
+    await DeviceConfig.setRole(DeviceRole.server);
+    await DeviceConfig.setOperationMode(OperationMode.local);
+    Future<OnlineSwitchResult> switchOnline() =>
+        sync.switchToOnline(checkConnection: () async => true);
+    expect(await sync.switchToOnline(checkConnection: () async {
+      expect(await switchOnline(), OnlineSwitchResult.busy);
+      return false;
+    }), OnlineSwitchResult.offline);
+    expect(DeviceConfig.isLocal, isTrue);
+    expect(sync.switchingOnline, isFalse);
     const uuid = 'ORD-paid';
     final create = {
       'pos_odr_type': 0,
@@ -131,7 +143,8 @@ void main() {
       'method': 'cash',
       'amount': 25.0,
     });
-    await sync.syncPendingOrders();
+    expect(await switchOnline(), OnlineSwitchResult.pending);
+    expect(DeviceConfig.isLocal, isTrue);
     final issue = sync.orderSyncIssues[uuid]!;
     expect(issue.canChangeTable, isTrue);
     expect(api.updates, isEmpty);
@@ -171,8 +184,12 @@ void main() {
     expect((await storage.getUnsyncedOrders()).single['server_id'], '42');
     expect(await storage.getUnsyncedPayments(), hasLength(1));
 
+    expect(await switchOnline(), OnlineSwitchResult.pending);
+    expect(DeviceConfig.isLocal, isTrue);
+    expect(api.updates, hasLength(1));
     api.soldOrderVisible = true;
-    await sync.syncPendingOrders();
+    expect(await switchOnline(), OnlineSwitchResult.switched);
+    expect(DeviceConfig.isOnline, isTrue);
     expect(api.creates, hasLength(2));
     expect(api.updates, hasLength(1));
     final savedOrder = (await db.query('orders')).single;
@@ -195,13 +212,16 @@ void main() {
         ],
       }),
     });
+    await DeviceConfig.setOperationMode(OperationMode.local);
     api.failNextUpdate = true;
-    await sync.syncPendingOrders();
+    expect(await switchOnline(), OnlineSwitchResult.pending);
+    expect(DeviceConfig.isLocal, isTrue);
 
     expect((await storage.getUnsyncedOrders()).single['uuid'], uuid);
     expect(sync.orderSyncIssues[uuid]?.reason, contains('connectionTimeout'));
 
-    await sync.syncPendingOrders();
+    expect(await switchOnline(), OnlineSwitchResult.switched);
+    expect(DeviceConfig.isOnline, isTrue);
 
     expect(api.creates, hasLength(2));
     final edit = api.updates.last;
@@ -210,5 +230,15 @@ void main() {
     expect(edit['sale_items'].single['sales_ord_sub_id'], 10);
     expect(await storage.getUnsyncedOrders(), isEmpty);
     expect(sync.orderSyncIssues, isEmpty);
+
+    await DeviceConfig.setOperationMode(OperationMode.local);
+    await DeviceConfig.setRole(DeviceRole.client);
+    await db.update('orders', {'hub_synced': 0});
+    expect(await switchOnline(), OnlineSwitchResult.pending);
+    expect(DeviceConfig.isLocal, isTrue);
+    expect(api.creates, hasLength(2));
+    await storage.markOrderHubSynced(uuid);
+    expect(await switchOnline(), OnlineSwitchResult.switched);
+    expect(DeviceConfig.isOnline, isTrue);
   });
 }

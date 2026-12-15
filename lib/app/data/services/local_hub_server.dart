@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:get/get.dart' show Get, Inst;
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
@@ -12,6 +13,7 @@ import 'api_endpoints.dart';
 import 'database_helper.dart';
 import 'local_hub_network.dart';
 import 'local_hub_order_service.dart';
+import 'sync_service.dart';
 
 class LocalHubServer {
   static final LocalHubServer instance = LocalHubServer._internal();
@@ -28,6 +30,8 @@ class LocalHubServer {
   bool get isRunning => _ready;
   String? get hostAddress => lanIp;
   int _activeDataRequests = 0;
+  int _activeWrites = 0;
+  bool get hasActiveWrites => _activeWrites > 0;
   bool get hasActiveDataRequests => _activeDataRequests > 0;
   final Map<String, String> _deviceTokens = {};
   final Map<String, Map<String, dynamic>> _deviceInfo = {}; // ← new
@@ -101,6 +105,7 @@ class LocalHubServer {
               _isAuthorized(request)) ...{
             'vat_type': await DatabaseHelper.instance.getSetting('vat_type'),
             'catalog_revision': await DatabaseHelper.instance.getSetting('catalog_revision'),
+            'cancellation_revision': LocalHubOrderService.instance.cancellationRevision,
           },
           'timestamp': DateTime.now().toIso8601String(),
         });
@@ -270,8 +275,11 @@ class LocalHubServer {
           return _errorResponse('Unauthorized', statusCode: 401);
         }
         try {
-          final result = await LocalHubOrderService.instance.fetchOrders();
-          return _jsonResponse(result);
+          final service = LocalHubOrderService.instance;
+          // A cancellation during the query must still trigger the next check.
+          final revision = service.cancellationRevision;
+          final result = await service.fetchOrders();
+          return _jsonResponse({...result, 'cancellation_revision': revision});
         } catch (e) {
           debugPrint('[LocalHubServer] GET /orders/list exception: $e');
           return _errorResponse('Failed to fetch orders: $e', statusCode: 500);
@@ -478,10 +486,17 @@ class LocalHubServer {
             if (!canServe || AppState.isChangingUser) {
               return _errorResponse('POS user session unavailable', statusCode: 503);
             }
+            final writing = request.method == 'POST';
+            if (writing && (DeviceConfig.isOnline ||
+                (Get.isRegistered<SyncService>() && Get.find<SyncService>().switchingOnline))) {
+              return _errorResponse('Host is switching online. Retry later.', statusCode: 503);
+            }
+            if (writing) _activeWrites++;
             _activeDataRequests++;
             try {
               return await router.call(request);
             } finally {
+              if (writing) _activeWrites--;
               _activeDataRequests--;
             }
           });

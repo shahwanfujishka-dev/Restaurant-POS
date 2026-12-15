@@ -166,6 +166,17 @@ void main() {
       final twoSeats = find.widgetWithText(ChoiceChip, '2');
       await tester.ensureVisible(twoSeats);
       await tester.pumpAndSettle();
+      bool highlighted(int count) => tester.widget<ChoiceChip>(
+        find.widgetWithText(ChoiceChip, '$count'),
+      ).selected;
+      await tester.tap(twoSeats);
+      await tester.pumpAndSettle();
+      expect([highlighted(1), highlighted(2), highlighted(3)], [true, true, false]);
+
+      await tester.tap(find.widgetWithText(ChoiceChip, '1'));
+      await tester.pumpAndSettle();
+      expect([highlighted(1), highlighted(2), highlighted(3)], [true, false, false]);
+
       await tester.tap(twoSeats);
       await tester.pumpAndSettle();
       await tester.tap(confirm);

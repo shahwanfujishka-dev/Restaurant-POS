@@ -4,6 +4,7 @@ import 'package:get/get.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:intl/intl.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart' show Transaction;
+import '../models/order_model.dart' show OrderModel;
 import '../models/order_type.dart';
 import '../utils/AppState.dart';
 import 'database_helper.dart';
@@ -39,6 +40,10 @@ class LocalHubOrderService {
 
   final DatabaseHelper _db = DatabaseHelper.instance;
   final _cancelling = <String>{};
+  // A new host process must also invalidate snapshots held by connected clients.
+  final _hostEpoch = DateTime.now().microsecondsSinceEpoch;
+  int _cancellationCount = 0;
+  String get cancellationRevision => '$_hostEpoch:$_cancellationCount';
   bool get isCancelling => _cancelling.isNotEmpty;
 
   Future<T> _step<T>(String name, Future<T> Function() fn) async {
@@ -416,6 +421,9 @@ class LocalHubOrderService {
       throw HubOrderConflict(alreadyPaid: ex['status'] == 'paid');
     }
     payload = Map.of(payload)..remove('expected_hub_revision');
+    // Edits and settlement can omit the token assigned when the order was placed.
+    final token = OrderModel.tokenFrom(payload) ?? _storedToken(ex);
+    if (token != null) payload['sales_odr_token_no'] = token;
     final existingBranchInv = ex['branch_inv']?.toString();
     final existingServerId = ex['server_id']?.toString();
     final existingInvNo = ex['inv_no']?.toString();
@@ -537,7 +545,8 @@ class LocalHubOrderService {
   }) async {
     final rows = await _findOrder(id);
     final uuid = rows.isEmpty ? id : rows.single['uuid'].toString();
-    if (Get.isRegistered<SyncService>() && Get.find<SyncService>().isSyncing.value) {
+    if (Get.isRegistered<SyncService>() &&
+        (Get.find<SyncService>().isSyncing.value || Get.find<SyncService>().switchingOnline)) {
       throw StateError('Order sync is running. Retry cancellation after sync.');
     }
     if (!_cancelling.add(uuid)) throw StateError('Cancellation already in progress');
@@ -551,6 +560,7 @@ class LocalHubOrderService {
           clearEditing: false,
         ),
       );
+      if (deletedUuid != null) _cancellationCount++;
       if (Get.isRegistered<OrdersController>()) {
         final controller = Get.find<OrdersController>();
         controller.removeCancelledOrderById(id);
@@ -886,14 +896,18 @@ class LocalHubOrderService {
     }
   }
 
-  Map<String, dynamic> _duplicateOrderResponse(Map<String, dynamic> order) {
-    String? token;
+  String? _storedToken(Map<String, dynamic> order) {
     try {
       final payload = jsonDecode(order['payload']?.toString() ?? '{}');
-      if (payload is Map) token = payload['sales_odr_token_no']?.toString();
+      if (payload is Map) return OrderModel.tokenFrom(payload);
     } on FormatException {
       // Legacy orders can still be acknowledged without a decoded token.
     }
+    return null;
+  }
+
+  Map<String, dynamic> _duplicateOrderResponse(Map<String, dynamic> order) {
+    final token = _storedToken(order);
     return {
       'success': true,
       'duplicate': true,
