@@ -107,6 +107,17 @@ class _Printer extends PrinterController {
 }
 
 void main() {
+  test('order tokens use cloud and local fields without losing leading zeros', () {
+    expect(OrderModel.tokenFrom({'sales_odr_token_no': 92}), '92');
+    expect(OrderModel.tokenFrom({'sales_odr_token': ' 007 '}), '007');
+    expect(OrderModel.tokenFrom({
+      'sales_odr_token_no': 0,
+      'sales_odr_token': 'null',
+      'token_no': 'o-4',
+    }), 'o-4');
+    expect(OrderModel.tokenFrom({'token_no': ' '}), isNull);
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async {
     const channel = MethodChannel('plugins.flutter.io/path_provider');

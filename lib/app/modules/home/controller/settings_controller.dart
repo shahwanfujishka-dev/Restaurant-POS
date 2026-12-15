@@ -145,6 +145,10 @@ class SettingsController extends GetxController {
         return false;
       }
       isHubConnected.value = true;
+      final revision = status['cancellation_revision'];
+      if (isClient && revision is String && Get.isRegistered<OrdersController>()) {
+        unawaited(Get.find<OrdersController>().checkHostCancellations(revision));
+      }
       if (Get.isRegistered<DashboardController>()) {
         final dashboard = Get.find<DashboardController>();
         await dashboard.applyHostVat(status, ip);
@@ -235,7 +239,11 @@ class SettingsController extends GetxController {
         localMessage = '$localMessage $result';
       }
 
-      await DeviceConfig.setOperationMode(newMode);
+      if (local) {
+        await DeviceConfig.setOperationMode(newMode);
+      } else if (!await _syncAndSwitchOnline()) {
+        return;
+      }
       operationMode.value = newMode;
 
       if (local) {
@@ -262,6 +270,70 @@ class SettingsController extends GetxController {
     } finally {
       isChangingRole.value = false;
     }
+  }
+
+  Future<bool> _syncAndSwitchOnline() async {
+    final session = AppState.sessionVersion;
+    while (!isClosed && AppState.sessionVersion == session && DeviceConfig.isLocal) {
+      final navigator = Get.key.currentState!;
+      final progress = DialogRoute<void>(
+        context: navigator.context,
+        barrierDismissible: false,
+        builder: (_) => PopScope(
+          canPop: false,
+          child: AlertDialog(
+            title: Text('online_switch_checking'.tr),
+            content: const LinearProgressIndicator(),
+          ),
+        ),
+      );
+      final dialog = navigator.push(progress);
+      late final OnlineSwitchResult result;
+      try {
+        result = await _syncService.switchToOnline();
+      } finally {
+        if (progress.isActive) navigator.removeRoute(progress);
+        await dialog;
+      }
+      if (result == OnlineSwitchResult.switched) return true;
+      if (isClosed || AppState.sessionVersion != session) return false;
+      var remaining = 0;
+      if (result == OnlineSwitchResult.pending || result == OnlineSwitchResult.review) {
+        await refreshPendingCount();
+        remaining = await DatabaseHelper.instance.getPendingSyncTotal();
+        if (isClosed || AppState.sessionVersion != session) return false;
+      }
+      final message = switch (result) {
+        OnlineSwitchResult.busy => 'online_switch_busy'.tr,
+        OnlineSwitchResult.editing => 'online_switch_editing'.tr,
+        OnlineSwitchResult.offline => 'check_network_msg'.tr,
+        OnlineSwitchResult.review => 'settings_recovered_sales_need_review'.tr,
+        OnlineSwitchResult.pending => 'online_switch_pending'.trParams({
+          'count': '$remaining',
+        }),
+        OnlineSwitchResult.switched => throw StateError('Already online'),
+      };
+      final retry = await Get.dialog<bool>(
+        AlertDialog(
+          scrollable: true,
+          title: Text('online_switch_stayed'.tr),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Get.back(result: false),
+              child: Text('online_switch_stay'.tr),
+            ),
+            if (result != OnlineSwitchResult.editing && result != OnlineSwitchResult.review)
+              FilledButton(
+                onPressed: () => Get.back(result: true),
+                child: Text('retry'.tr),
+              ),
+          ],
+        ),
+      );
+      if (retry != true) return false;
+    }
+    return false;
   }
 
   Future<String?> _offerActiveOrderDownload() async {

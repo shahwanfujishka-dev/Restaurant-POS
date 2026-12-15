@@ -529,9 +529,15 @@ class _OrderCard extends StatelessWidget {
                       runSpacing: 5,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        if (_token(order) case final token?)
-                          _Chip(_tokenLabel(token), color: accent),
+                        _Chip(_tokenLabel(order), color: accent),
                         _Status(status),
+                      ],
+                    ),
+                    Wrap(
+                      spacing: 8,
+                        runSpacing: 5,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
                         Text(
                           time,
                           style: TextStyle(color: colors.subtext, fontSize: 12),
@@ -540,7 +546,7 @@ class _OrderCard extends StatelessWidget {
                         if (order.isUnsynced)
                           _Chip('pending_sync'.tr, color: _warning(context)),
                       ],
-                    ),
+                    )
                   ],
                 ),
               ),
@@ -722,8 +728,7 @@ class _OrderDetails extends StatelessWidget {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         type.badge(context),
-                        if (_token(current) case final token?)
-                          _Chip(_tokenLabel(token), color: accent),
+                        _Chip(_tokenLabel(current), color: accent),
                         if (status != OrderStatus.paid) _Status(status),
                         if (_canEdit(status))
                           _Age(controller: controller, order: current),
@@ -1219,16 +1224,10 @@ bool _canPay(OrderStatus status) =>
     !AppState.isCaptain && _canEdit(status) && status != OrderStatus.draft;
 String _invoice(OrderModel order) =>
     order.displayInvNo.isEmpty ? order.id : order.displayInvNo;
-String? _token(OrderModel order) {
-  final token = order.tokenNo?.trim();
-  return token == null || token.isEmpty || token == '0' ||
-          token.toLowerCase() == 'null'
-      ? null
-      : token;
-}
+String? _token(OrderModel order) => OrderModel.validToken(order.tokenNo);
 
-String _tokenLabel(String token) =>
-    'orders_token'.trParams({'token': token});
+String _tokenLabel(OrderModel order) =>
+    'orders_token'.trParams({'token': _token(order) ?? '—'});
 
 String _identifier(OrderModel order) {
   if (order.status.value != OrderStatus.paid) {

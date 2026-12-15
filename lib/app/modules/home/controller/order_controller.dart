@@ -153,6 +153,17 @@ class OrdersController extends GetxController {
 
   Future<void> fetchOrders() => _refreshOrders(silent: false);
 
+  String? _hostCancellationRevision;
+
+  Future<void> checkHostCancellations(String revision) async {
+    if (revision.isEmpty || revision == _hostCancellationRevision ||
+        !DeviceConfig.isLocal || !DeviceConfig.isClient ||
+        AppState.isChangingUser) {
+      return;
+    }
+    await refreshOrdersInBackground();
+  }
+
   Future<void> refreshOrdersInBackground() async {
     if (isClosed || _isRefreshingInBackground ||
         isLoading.value || isLoadingPaidOrders.value) {
@@ -356,7 +367,7 @@ class OrdersController extends GetxController {
                         processing['cust_name'] ??
                         '')
                         ?.toString(),
-                    tokenNo: processing['sales_odr_token_no']?.toString(),
+                    tokenNo: OrderModel.tokenFrom(processing),
                     chairNumber: (processing['sales_odr_no_seats'] as num? ?? 0)
                         .toInt(),
                     sales_odr_pos_status: posStatus,
@@ -412,6 +423,7 @@ class OrdersController extends GetxController {
 
       List<OrderModel> fetchedOrders = [];
       var loadedRemoteOrders = false;
+      String? cancellationRevision;
 
       if (DeviceConfig.operationMode == OperationMode.local) {
         if (DeviceConfig.role == DeviceRole.client) {
@@ -427,6 +439,7 @@ class OrdersController extends GetxController {
                 port: DeviceConfig.hostPort,
               );
               final rows = _readOrderList(hubResult, idField: 'uuid');
+              cancellationRevision = hubResult['cancellation_revision']?.toString();
               fetchedOrders = rows.map(_mapJsonToOrderModel).toList();
               loadedRemoteOrders = true;
             } catch (e) {
@@ -500,9 +513,7 @@ class OrdersController extends GetxController {
                     json['cust_name'] ??
                     processingOrder?.customerName)
                     ?.toString(),
-                tokenNo:
-                (json['sales_odr_token_no'] ?? processingOrder?.tokenNo)
-                    ?.toString(),
+                tokenNo: OrderModel.tokenFrom(json) ?? processingOrder?.tokenNo,
                 chairNumber:
                 (json['sales_odr_no_seats'] as num? ??
                     processingOrder?.chairNumber ??
@@ -756,6 +767,13 @@ class OrdersController extends GetxController {
         }
       }
       orders.assignAll(visibleOrders.where(_isVisibleOrder));
+      if (isHubClient && loadedRemoteOrders) {
+        // Keep polling until a second snapshot confirms any missing orders.
+        final needsConfirmation = orders.any(
+          (order) => _missingActiveOrders.contains(_orderKey(order)),
+        );
+        _hostCancellationRevision = needsConfirmation ? null : cancellationRevision;
+      }
       final pending = detailsToRefresh.where(orders.contains).iterator;
       Future<void> refreshDetails() async {
         while (revision == _activeOrdersRevision && pending.moveNext()) {
@@ -1049,7 +1067,7 @@ class OrdersController extends GetxController {
                   json['cust_name'] ??
                   '')
                   ?.toString(),
-              tokenNo: json['sales_odr_token_no']?.toString(),
+              tokenNo: OrderModel.tokenFrom(json),
               chairNumber: 0,
               sales_odr_pos_status: (json['sales_odr_pos_status'] as num? ?? 3)
                   .toInt(),
@@ -1143,7 +1161,7 @@ class OrdersController extends GetxController {
     List<OrderItem> localItems = [];
     String tableName = json['customer_name'] ?? 'offline_order'.tr;
     String? customerName;
-    String? tokenNo = json['token_no']?.toString();
+    String? tokenNo = OrderModel.tokenFrom(json);
     int chairNumber = 0;
     int? areaId;
     String? areaName;
@@ -1188,6 +1206,7 @@ class OrdersController extends GetxController {
         final dynamic decoded = jsonDecode(payloadStr);
         if (decoded is Map<String, dynamic>) {
           payloadMap = decoded;
+          tokenNo = OrderModel.tokenFrom(decoded) ?? tokenNo;
           final Map<String, dynamic> payload = decoded;
           final String imageBaseUrl = payload['image_url']?.toString() ?? '';
           payloadPosStatus =
@@ -1242,11 +1261,6 @@ class OrdersController extends GetxController {
                   ?.toString();
           captainName = _captainName(payload);
           captainId = _captainId(payload);
-          tokenNo =
-              (payload['sales_odr_token_no'] ??
-                  payload['sales_odr_token'] ??
-                  tokenNo)
-                  ?.toString();
           tableName = _resolveName(payload, orderType, tableName);
 
           if (payload['sq_inv_no'] != null &&
@@ -2050,8 +2064,7 @@ class OrdersController extends GetxController {
                     'no_seats': order.chairNumber,
                   if (_captainName(preview) == null) 'agent_name': order.captainName,
                   if (_captainId(preview) == null) 'sale_agent': order.captainId,
-                  if (preview['sales_odr_token_no'] == null &&
-                      preview['sales_odr_token'] == null &&
+                  if (OrderModel.tokenFrom(preview) == null &&
                       order.tokenNo != null)
                     'sales_odr_token_no': order.tokenNo,
                 };
@@ -2465,9 +2478,8 @@ class OrdersController extends GetxController {
         '')
         ?.toString();
     final String? captainName = _captainName(preview);
-    final String? tokenNo =
-    (preview['sales_odr_token_no'] ?? preview['sales_odr_token'])
-        ?.toString();
+    final tokenNo = OrderModel.tokenFrom(preview) ??
+        OrderModel.tokenFrom(responseJson);
 
     final int cartChairFallback = fallbackChairCount > 0
         ? fallbackChairCount

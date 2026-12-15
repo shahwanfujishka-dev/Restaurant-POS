@@ -54,6 +54,21 @@ class OrderItem {
 }
 
 class OrderModel {
+  static String? validToken(Object? value) {
+    final token = value?.toString().trim();
+    if (token == null || token.isEmpty || token == '0' ||
+        token.toLowerCase() == 'null') {
+      return null;
+    }
+    return token;
+  }
+
+  static String? tokenFrom(Map row) =>
+      validToken(row['sales_odr_token_no']) ??
+      validToken(row['sales_odr_token']) ??
+      validToken(row['token_no']);
+
+
   final String id;
   final String invNo;
   final String? branchInv; // ✅ Added for branch specific invoice number
