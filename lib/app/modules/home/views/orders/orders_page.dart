@@ -257,6 +257,7 @@ class _OrdersPageState extends State<OrdersPage> {
                       (order) =>
                           order.invNo.toLowerCase().contains(query) ||
                           _invoice(order).toLowerCase().contains(query) ||
+                          (_token(order)?.toLowerCase().contains(query) ?? false) ||
                           (order.sales_odr_order_type == OrderType.dineIn.id &&
                               order.tableName.toLowerCase().contains(query)),
                     )
@@ -528,6 +529,8 @@ class _OrderCard extends StatelessWidget {
                       runSpacing: 5,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        if (_token(order) case final token?)
+                          _Chip(_tokenLabel(token), color: accent),
                         _Status(status),
                         Text(
                           time,
@@ -719,6 +722,8 @@ class _OrderDetails extends StatelessWidget {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         type.badge(context),
+                        if (_token(current) case final token?)
+                          _Chip(_tokenLabel(token), color: accent),
                         if (status != OrderStatus.paid) _Status(status),
                         if (_canEdit(status))
                           _Age(controller: controller, order: current),
@@ -1214,6 +1219,17 @@ bool _canPay(OrderStatus status) =>
     !AppState.isCaptain && _canEdit(status) && status != OrderStatus.draft;
 String _invoice(OrderModel order) =>
     order.displayInvNo.isEmpty ? order.id : order.displayInvNo;
+String? _token(OrderModel order) {
+  final token = order.tokenNo?.trim();
+  return token == null || token.isEmpty || token == '0' ||
+          token.toLowerCase() == 'null'
+      ? null
+      : token;
+}
+
+String _tokenLabel(String token) =>
+    'orders_token'.trParams({'token': token});
+
 String _identifier(OrderModel order) {
   if (order.status.value != OrderStatus.paid) {
     final captain = order.captainName?.trim() ?? '';

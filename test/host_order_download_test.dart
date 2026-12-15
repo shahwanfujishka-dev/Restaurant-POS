@@ -25,6 +25,8 @@ class _TablesWithoutPolling extends TablesController {
 
 class _CloudWithTableOrder extends ApiService {
   bool offline = false;
+  int orderProductId = 7;
+  int? orderVersion;
   List<Map<String, dynamic>> activeOrders = [];
   List<Map<String, dynamic>> soldOrders = [];
   final detailRequests = <Object?>[];
@@ -73,10 +75,13 @@ class _CloudWithTableOrder extends ApiService {
       ApiEndpoints.getOrderDetails => {
         'preview': {
           'tot_amount': 12,
+          if (orderVersion != null) 'server_sync_time': orderVersion,
+          'sales_odr_agent_ledger_id': 365,
+          'agent': {'ledger_id': 365, 'ledger_name': 'caption1'},
           'sales_order_sub': [
             {
               'sales_ord_sub_id': 1,
-              'sales_ord_sub_prod_id': 7,
+              'sales_ord_sub_prod_id': orderProductId,
               'sales_ord_sub_qty': 1,
               'sales_ord_sub_rate': 12,
             },
@@ -144,6 +149,8 @@ void main() {
     await hostOrders.fetchOrders();
     final order = hostOrders.orders.single;
     expect(order.sales_odr_order_type, OrderType.dineIn.id);
+    expect(order.captainId, 365);
+    expect(order.captainName, 'caption1');
     expect(order.items, hasLength(1));
     await hostOrders.fetchOrderDetails(order);
 
@@ -213,6 +220,67 @@ void main() {
     expect(updatedOrder.sales_odr_pos_status, 2);
     expect(orders.orders.map((order) => order.id), contains('client-order'));
     expect(orders.orders.map((order) => order.id), isNot(contains('88')));
+
+    // A remote edit can replace an item without changing the total.
+    cloud.orderProductId = 8;
+    cloud.orderVersion = 2;
+    cloud.activeOrders = [
+      {
+        ...billed,
+        'sales_odr_total': 12,
+        'sales_odr_table_id': 3,
+        'sales_odr_no_seats': 2,
+        'server_sync_time': 2,
+      },
+    ];
+    final requestsBeforeEdit = cloud.detailRequests.length;
+    await orders.refreshOrdersInBackground();
+    final refreshed = orders.resolveOrder(updatedOrder);
+    expect(refreshed.totalAmount, 12);
+    expect(refreshed.items.single.product.id, '8');
+    expect(refreshed.serverSyncTime, '2');
+    expect(cloud.detailRequests.length, requestsBeforeEdit + 1);
+    await orders.refreshOrdersInBackground();
+    expect(cloud.detailRequests.length, requestsBeforeEdit + 1);
+
+    cloud.orderProductId = 9;
+    cloud.orderVersion = null;
+    cloud.activeOrders = [
+      {...cloud.activeOrders.single}..remove('server_sync_time'),
+    ];
+    await orders.fetchOrders();
+    expect(orders.resolveOrder(refreshed).items.single.product.id, '9');
+    expect(cloud.detailRequests.length, requestsBeforeEdit + 2);
+
+    final billedSnapshot = cloud.activeOrders.single;
+    const delivery = {
+      'sales_odr_id': 77,
+      'sales_odr_inv_no': 6177,
+      'sales_odr_pos_status': 1,
+      'sales_odr_order_type': 1,
+    };
+    cloud.activeOrders = [billedSnapshot, delivery];
+    await orders.fetchOrders();
+    expect(orders.deliveryOrders.map((order) => order.id), ['77']);
+
+    cloud.activeOrders = [];
+    await orders.fetchOrders();
+    expect(orders.deliveryOrders.map((order) => order.id), ['77']);
+
+    cloud.offline = true;
+    await orders.fetchOrders();
+    expect(orders.deliveryOrders.map((order) => order.id), ['77']);
+
+    cloud.offline = false;
+    cloud.activeOrders = [billedSnapshot, delivery];
+    await orders.fetchOrders();
+    expect(orders.deliveryOrders.map((order) => order.id), ['77']);
+
+    cloud.activeOrders = [billedSnapshot];
+    await orders.fetchOrders();
+    expect(orders.deliveryOrders.map((order) => order.id), ['77']);
+    await orders.fetchOrders();
+    expect(orders.deliveryOrders, isEmpty);
 
     cloud.activeOrders = [];
     cloud.soldOrders = [{...billed, 'sales_odr_pos_status': 3}];

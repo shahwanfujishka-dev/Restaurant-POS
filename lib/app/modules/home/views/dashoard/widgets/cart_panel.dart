@@ -189,10 +189,8 @@ class CartPanel extends GetView<CartController> {
         ],
       ),
     );
-    if (context.mounted &&
-        confirmed == true &&
-        !controller.blockIfProcessing()) {
-      controller.clearCart();
+    if (context.mounted && confirmed == true) {
+      controller.discardCart();
     }
   }
 }

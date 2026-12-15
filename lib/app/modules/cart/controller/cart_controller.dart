@@ -1058,6 +1058,15 @@ class CartController extends GetxController {
     cartItems.refresh();
   }
 
+  void discardCart() {
+    if (blockIfProcessing()) return;
+    if (isEditing) {
+      stopEditing();
+    } else {
+      clearCart();
+    }
+  }
+
   void clearCart() {
     cartItems.clear();
     _pendingOrderUuid = null;
@@ -1774,16 +1783,6 @@ class CartController extends GetxController {
           ApiEndpoints.createSalesOrder,
           data: body,
         );
-        void debugPrintLong(String text, {int chunkSize = 800}) {
-          for (int i = 0; i < text.length; i += chunkSize) {
-            final end = (i + chunkSize < text.length)
-                ? i + chunkSize
-                : text.length;
-
-            debugPrint(text.substring(i, end));
-          }
-        }
-
         if (response.statusCode == 200) {
           final raw = response.data is Map
               ? Map<String, dynamic>.from(response.data)
@@ -1815,7 +1814,7 @@ class CartController extends GetxController {
             '  ',
           ).convert(responseData);
 
-          debugPrintLong(fullResponse);
+          _debugPrintLong(fullResponse);
 
           debugPrint('======== END FULL RESPONSE ========');
           debugPrint('======================================');
@@ -1843,6 +1842,13 @@ class CartController extends GetxController {
   }
 
   Map<String, dynamic>? editingOrderFullData;
+  void _debugPrintLong(String text, {int chunkSize = 800}) {
+    for (int i = 0; i < text.length; i += chunkSize) {
+      final end = math.min(i + chunkSize, text.length);
+      debugPrint(text.substring(i, end));
+    }
+  }
+
   Future<Map<String, dynamic>?> updateOrder({
     bool isDraft = false,
     int? payType,
@@ -2702,6 +2708,10 @@ class CartController extends GetxController {
         String resolvedBranchInv = editingBranchInv.value;
 
         try {
+          if (kDebugMode) {
+            final json = const JsonEncoder.withIndent('  ').convert(hubPayload);
+            _debugPrintLong('updateOrder body (local hub):\n$json');
+          }
           if (DeviceConfig.role == DeviceRole.server) {
             final res = await LocalHubOrderService.instance.updateOrder(
               payload: hubPayload,
@@ -2772,6 +2782,10 @@ class CartController extends GetxController {
       // ONLINE
 
       try {
+        if (kDebugMode) {
+          final json = const JsonEncoder.withIndent('  ').convert(body);
+          _debugPrintLong('updateOrder body (online):\n$json');
+        }
         final response = await _apiService.post(
           ApiEndpoints.updateSalesOrder,
           data: body,
