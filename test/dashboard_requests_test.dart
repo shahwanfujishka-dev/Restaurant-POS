@@ -219,7 +219,16 @@ void main() {
         jsonEncode(
           respondWithError
               ? {'success': true}
-              : {'success': true, 'data': products},
+              : {
+                  'success': true,
+                  'data': request.url.path == ApiEndpoints.hubCategories
+                      ? [{'id': '2', 'name': 'Drinks', 'cat_pos': '1'}]
+                      : products,
+                  'vat_type': '1',
+                  'captains': [
+                    {'ledger_id': 365, 'ledger_name': 'Captain One'},
+                  ],
+                },
         ),
         200,
         headers: {'content-type': 'application/json'},
@@ -263,12 +272,73 @@ void main() {
     ));
 
     paths.clear();
+    await storage.saveSetting('vat_type', '0');
     await http.runWithClient(dashboard.refreshDashboard, () => client);
+    expect(dashboard.vatType.value, 1);
+    final reopened = DashboardController();
+    await reopened.fetchVatType();
+    expect(reopened.vatType.value, 1);
+    await reopened.applyHostVat({'success': true}, '127.0.0.1');
+    expect(reopened.vatType.value, 1);
+    await reopened.applyHostVat({'success': true, 'vat_type': 0}, '127.0.0.1');
+    expect(reopened.vatType.value, 0);
+    expect(await storage.getSetting('vat_type'), '0');
     expect(paths.map((uri) => uri.path), [
       ApiEndpoints.hubCategories,
       ApiEndpoints.hubProducts,
     ]);
     expect(dashboard.isRefreshingHostCatalog.value, isFalse);
+    expect((await storage.getCaptains()).single['ledger_id'], 365);
+    expect((await storage.getCategories()).single['name'], 'Drinks');
+
+    paths.clear();
+    Future<void> poll(String revision) => http.runWithClient(
+      () => dashboard.refreshHostCatalogIfChanged(
+        {'catalog_revision': revision},
+        '127.0.0.1',
+      ),
+      () => client,
+    );
+    await poll('1');
+    expect(paths, hasLength(2));
+    await poll('1');
+    expect(paths, hasLength(2));
+    respondWithError = true;
+    await poll('2');
+    expect((await storage.getCategories()).single['name'], 'Drinks');
+    respondWithError = false;
+    await poll('2');
+    expect(paths, hasLength(6));
+
+    final cart = Get.find<CartController>();
+    cart.selectedTableId.value = '1';
+    final item = FoodItemModel(
+      id: '321',
+      name: 'Rice',
+      categoryId: '2',
+      price: 10,
+      prd_tax: 0,
+      image: '',
+      unitDisplay: 'Each',
+    );
+    final unitsClient = MockClient((request) async {
+      expect(request.url.path, ApiEndpoints.hubProductUnits);
+      expect(request.url.queryParameters['product_id'], '321');
+      return http.Response(jsonEncode({
+        'success': true,
+        'source': 'bulk',
+        'data': [
+          {'produnit_unit_id': 1, 'rate': 25, 'unit_base_qty': 1},
+        ],
+      }), 200);
+    });
+    await http.runWithClient(() async {
+      dashboard.onProductTapped(item);
+      await dashboard.isLoadingDetails.stream
+          .firstWhere((loading) => !loading)
+          .timeout(const Duration(seconds: 5));
+    }, () => unitsClient);
+    expect(cart.cartItems.single.unitPrice, 25);
   });
 }
 

@@ -80,6 +80,13 @@ Future<void> submitCartOrder({
       'save with required printing=${timing.elapsedMilliseconds - readinessMs}ms',
     );
     if (responseData?['print_blocked'] == true) return;
+    if (responseData?['order_conflict'] == true) {
+      await submission.showSettlementFailure(
+        conflict: true,
+        alreadyPaid: responseData?['already_paid'] == true,
+      );
+      return;
+    }
     if (responseData == null) {
       if (DeviceConfig.isOnline &&
           !await NetworkHelper.hasInternetConnection()) {

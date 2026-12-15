@@ -364,6 +364,42 @@ void main() {
   });
 
   group('CartController', () {
+    test('host settlement clears only the matching cart edit', () {
+      final cart = CartController();
+      cart.editingOrderId.value = '42';
+      cart.editingInvNo.value = 'LOCAL';
+      cart.editingTokenNo.value = 'o-4';
+      cart.selectedTableId.value = '59';
+      cart.captainsList.add({'ledger_id': 12, 'ledg_name_only': 'Default'});
+      cart.setCaption(365, 'Captain');
+      final item = CartItem(product: _product(), unit: _unit(), qty: 2);
+      cart.cartItems.add(item);
+      cart.originalItems.add(OrderItem(
+        product: _product(),
+        unit: _unit(),
+        quantity: 2,
+        priceAtOrder: 20,
+      ));
+      cart.isProcessing.value = true;
+
+      cart.stopEditingPaidOrder('43');
+      expect(cart.totalItemsCount, 2);
+      expect(cart.editingOrderId.value, '42');
+
+      cart.stopEditingPaidOrder('42');
+      expect(cart.isEditing, isFalse);
+      expect(cart.cartItems, isEmpty);
+      expect(cart.originalItems, isEmpty);
+      expect(cart.editingTokenNo.value, isEmpty);
+      expect(cart.hasSelectedTable, isFalse);
+      expect(cart.selectedCaptainId.value, isNot(365));
+      expect(cart.grandTotal, 0);
+
+      cart.cartItems.add(item);
+      cart.stopEditingPaidOrder('42');
+      expect(cart.totalItemsCount, 2);
+    });
+
     test('editing preserves the assigned captain independently of the customer', () {
       final cart = CartController();
       cart.captainsList.assignAll([

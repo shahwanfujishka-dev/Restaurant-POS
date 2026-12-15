@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:restaurant_pos/app/data/services/database_helper.dart';
+import 'package:restaurant_pos/app/data/services/local_hub_order_service.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -50,6 +51,34 @@ void main() {
     await expectLater(storage.createHostOrder(draft, items), throwsStateError);
     await expectLater(
       storage.saveOrderOffline({...draft, 'status': 'pending'}, items),
+      throwsStateError,
+    );
+
+    final hub = LocalHubOrderService.instance;
+    const pending = {
+      'uuid': 'ORD-placed',
+      'created_at': '2026-12-15T11:13:54',
+      'status': 'pending',
+    };
+    await storage.createHostOrder(pending, items);
+    await expectLater(
+      hub.cancelOrder('ORD-placed', expectedStatus: 'pending', expectedRevision: 'old'),
+      throwsStateError,
+    );
+    await expectLater(
+      hub.cancelOrder('ORD-paid', expectedStatus: 'pending'),
+      throwsStateError,
+    );
+    await hub.cancelOrder('ORD-placed', expectedStatus: 'pending',
+        expectedRevision: pending['created_at']);
+    await hub.cancelOrder('ORD-placed', expectedStatus: 'pending');
+    await expectLater(
+      hub.updateOrder(payload: {'uuid': 'ORD-placed', 'res_status': 3}),
+      throwsA(isA<HubOrderConflict>()),
+    );
+    await expectLater(storage.createHostOrder(pending, items), throwsStateError);
+    await expectLater(
+      hub.cancelOrder('unknown', expectedStatus: 'pending'),
       throwsStateError,
     );
 

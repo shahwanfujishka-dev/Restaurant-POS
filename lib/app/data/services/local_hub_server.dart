@@ -86,7 +86,7 @@ class LocalHubServer {
       lanIp = addresses.first;
       final router = Router();
 
-      router.get(ApiEndpoints.hubStatus, (Request request) {
+      router.get(ApiEndpoints.hubStatus, (Request request) async {
         debugPrint('[LocalHubServer] GET /hub/status called');
         return _jsonResponse({
           'success': true,
@@ -97,6 +97,11 @@ class LocalHubServer {
           'port': port,
           'hubUrl': serverUrl,
           'hostDeviceId': DeviceConfig.deviceId,
+          if (_ready && AppState.isLoggedIn && !AppState.isChangingUser &&
+              _isAuthorized(request)) ...{
+            'vat_type': await DatabaseHelper.instance.getSetting('vat_type'),
+            'catalog_revision': await DatabaseHelper.instance.getSetting('catalog_revision'),
+          },
           'timestamp': DateTime.now().toIso8601String(),
         });
       });
@@ -220,6 +225,12 @@ class LocalHubServer {
           return _jsonResponse(result);
         } on HubSeatUnavailable {
           return _errorResponse(HubSeatUnavailable.message, statusCode: 409);
+        } on HubOrderConflict catch (conflict) {
+          return _jsonResponse({
+            'success': false,
+            'message': HubOrderConflict.message,
+            'already_paid': conflict.alreadyPaid,
+          }, statusCode: 412);
         } catch (e) {
           debugPrint('[LocalHubServer] POST /orders/update exception: $e');
           return _errorResponse('Failed to update order: $e', statusCode: 500);
@@ -236,7 +247,11 @@ class LocalHubServer {
           if (id is! String || id.trim().isEmpty) {
             return _errorResponse('Order ID required', statusCode: 400);
           }
-          await LocalHubOrderService.instance.cancelHeldOrder(id.trim());
+          await LocalHubOrderService.instance.cancelOrder(
+            id.trim(),
+            expectedStatus: body['expected_status']?.toString() ?? 'draft',
+            expectedRevision: body['expected_hub_revision']?.toString(),
+          );
           return _jsonResponse({'success': true});
         } on FormatException {
           return _errorResponse('Invalid cancellation request', statusCode: 400);
@@ -244,7 +259,7 @@ class LocalHubServer {
           return _errorResponse(e.message, statusCode: 409);
         } catch (e) {
           debugPrint('[LocalHubServer] POST /orders/cancel exception: $e');
-          return _errorResponse('Failed to cancel held order', statusCode: 500);
+          return _errorResponse('Failed to cancel order', statusCode: 500);
         }
       });
 
@@ -341,7 +356,11 @@ class LocalHubServer {
         try {
           final result = await LocalHubOrderService.instance
               .fetchMasterCategories();
-          return _jsonResponse(result);
+          return _jsonResponse({
+            ...result,
+            'vat_type': await DatabaseHelper.instance.getSetting('vat_type'),
+            'captains': await DatabaseHelper.instance.getCaptains(),
+          });
         } catch (e) {
           debugPrint('[LocalHubServer] GET /master/categories exception: $e');
           return _errorResponse(

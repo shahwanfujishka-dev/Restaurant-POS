@@ -18,6 +18,7 @@ import '../../../data/services/api_endpoints.dart';
 import '../../../data/services/api_services.dart';
 import '../../../data/services/database_helper.dart';
 import '../../../data/services/local_hub_client.dart';
+import '../../../data/services/local_hub_order_service.dart';
 import '../../../data/services/sync_service.dart';
 import '../../../data/utils/AppState.dart';
 import '../../../routes/app_pages.dart';
@@ -173,7 +174,9 @@ class OrdersController extends GetxController {
       await Future.wait([
         _fetchActiveOrders(
           silent: silent,
-          onlineSoldRefresh: DeviceConfig.isOnline ? soldRefresh : null,
+          soldRefresh: DeviceConfig.isOnline || DeviceConfig.isClient
+              ? soldRefresh
+              : null,
         ),
         soldRefresh,
       ]);
@@ -280,7 +283,7 @@ class OrdersController extends GetxController {
 
   Future<void> _fetchActiveOrders({
     required bool silent,
-    Future<void>? onlineSoldRefresh,
+    Future<void>? soldRefresh,
   }) async {
     final revision = ++_activeOrdersRevision;
     final source = (
@@ -575,10 +578,13 @@ class OrdersController extends GetxController {
         }
       }
 
-      // Include settlements confirmed by the cloud during this refresh.
-      await onlineSoldRefresh;
+      // Host payments may only appear in the client's Paid Orders list.
+      await soldRefresh;
       final paidRows = await _dbHelper.getOrdersByStatus(['paid']);
       final paidIds = {
+        if (isHubClient && _activeListSource == source)
+          for (final order in soldOrders)
+            if (order.id != '0') order.id,
         for (final row in paidRows) ...[
           row['uuid']?.toString(),
           row['server_id']?.toString(),
@@ -1586,6 +1592,7 @@ class OrdersController extends GetxController {
       sales_odr_order_type: orderType,
       offlineSeq: offlineSeq,
       serverSyncTime: _serverSyncTime(payloadMap) ?? _serverSyncTime(json),
+      hubRevision: (json['updated_at'] ?? json['created_at'])?.toString(),
     );
   }
 
@@ -1844,6 +1851,7 @@ class OrdersController extends GetxController {
         qrLink: updatedOrder.qrLink,
         offlineSeq: updatedOrder.offlineSeq,
         serverSyncTime: updatedOrder.serverSyncTime,
+        hubRevision: updatedOrder.hubRevision,
         branchInv: updatedOrder.branchInv?.isNotEmpty == true
             ? updatedOrder.branchInv
             : existingOrder.branchInv,
@@ -1899,6 +1907,7 @@ class OrdersController extends GetxController {
         qrLink: updatedOrder.qrLink,
         offlineSeq: updatedOrder.offlineSeq,
         serverSyncTime: updatedOrder.serverSyncTime,
+        hubRevision: updatedOrder.hubRevision,
         branchInv: updatedOrder.branchInv?.isNotEmpty == true
             ? updatedOrder.branchInv
             : existingOrder.branchInv,
@@ -2583,6 +2592,7 @@ class OrdersController extends GetxController {
       isUnsynced: isOffline,
       sales_odr_order_type: orderType,
       serverSyncTime: _serverSyncTime(preview),
+      hubRevision: preview['hub_revision']?.toString(),
     );
   }
 
@@ -2991,37 +3001,29 @@ class OrdersController extends GetxController {
         ),
       );
       if (confirm != true) return;
-      if (DeviceConfig.isLocal &&
-          DeviceConfig.isClient &&
-          order.status.value == OrderStatus.draft) {
+      final requiresPrinting = DeviceConfig.requireOrderPrinting;
+      if (DeviceConfig.isLocal ||
+          (order.isUnsynced && !_isRealInvNo(order.invNo))) {
+        final local = DeviceConfig.isLocal;
+        final client = local && DeviceConfig.isClient;
         final hostIp = DeviceConfig.hostIp?.trim();
-        if (hostIp == null || hostIp.isEmpty) {
+        final port = DeviceConfig.hostPort;
+        final expectedStatus = order.status.value;
+        final shouldPrint = expectedStatus != OrderStatus.draft;
+        if (client && (hostIp == null || hostIp.isEmpty)) {
           showSafeSnackbar('error'.tr, 'order_cancel_error'.tr);
           return;
         }
-        await LocalHubClient.instance.cancelHeldOrder(
-          orderId: order.id,
-          hostIp: hostIp,
-          port: DeviceConfig.hostPort,
-        );
-        await _dbHelper.deleteOrder(order.id);
-        await _refreshAfterCancellation(order);
-        showSafeSnackbar('success'.tr, 'offline_cancel_success'.tr);
-        return;
-      }
-
-      final requiresPrinting = DeviceConfig.requireOrderPrinting;
-      if (order.isUnsynced &&
-          (DeviceConfig.isLocal || !_isRealInvNo(order.invNo))) {
-        if (order.items.isEmpty) {
-          await _loadOrderDetailsFromLocal(order);
+        if (shouldPrint && order.items.isEmpty) {
+          await fetchOrderDetails(order);
         }
-        final updatedOrder = (orders + soldOrders).firstWhere(
-          (o) => o.id == order.id,
-          orElse: () => order,
-        );
-
-        final shouldPrint = updatedOrder.status.value != OrderStatus.draft;
+        final updatedOrder = resolveOrder(order);
+        if (updatedOrder.status.value != expectedStatus ||
+            (local && order.hubRevision != null &&
+                updatedOrder.hubRevision != order.hubRevision)) {
+          showSafeSnackbar('error'.tr, HubOrderConflict.message);
+          return;
+        }
         if (requiresPrinting && shouldPrint &&
             !await _printCancellation(updatedOrder)) {
           showSafeSnackbar(
@@ -3031,8 +3033,25 @@ class OrdersController extends GetxController {
           return;
         }
 
-        await _dbHelper.deleteOrder(order.id);
-        await _refreshAfterCancellation(order);
+        if (client) {
+          await LocalHubClient.instance.cancelOrder(
+            orderId: order.id,
+            expectedStatus: expectedStatus.name,
+            expectedRevision: updatedOrder.hubRevision,
+            hostIp: hostIp!,
+            port: port,
+          );
+          await _dbHelper.deleteOrder(order.id);
+        } else if (local) {
+          await LocalHubOrderService.instance.cancelOrder(
+            order.id,
+            expectedStatus: expectedStatus.name,
+            expectedRevision: updatedOrder.hubRevision,
+          );
+        } else {
+          await _dbHelper.deleteOrder(order.id);
+        }
+        await _refreshAfterCancellation(order, matchInvoice: local);
         showSafeSnackbar('success'.tr, 'offline_cancel_success'.tr);
         if (!requiresPrinting && shouldPrint) {
           unawaited(_printCancellation(updatedOrder));

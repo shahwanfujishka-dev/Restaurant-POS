@@ -450,8 +450,10 @@ class CashierController extends GetxController {
         : null;
   }
 
+  bool _alreadyPaid = false;
+
   Future<void> settleOrder({bool isComp = false, bool exactCash = false}) async {
-    if (isProcessing.value) return;
+    if (isProcessing.value || _alreadyPaid) return;
     final isVat = AppState.cmpTaxType == 1;
     final taxId = normalizeCustomerTaxId(
       customerVatController.text,
@@ -634,6 +636,18 @@ class CashierController extends GetxController {
       );
 
       if (result?['print_blocked'] == true) return;
+      final conflict = result?['order_conflict'] == true;
+      if (conflict || (result == null && DeviceConfig.isLocal)) {
+        _alreadyPaid = result?['already_paid'] == true;
+        await submission.showSettlementFailure(
+          conflict: conflict,
+          alreadyPaid: _alreadyPaid,
+        );
+        if (_alreadyPaid && !isClosed && Get.currentRoute == Routes.CASHIER) {
+          Get.back();
+        }
+        return;
+      }
       log('Settlement response status: ${result?['status']}');
 
       if (result != null && result['no_change'] != true) {
@@ -743,7 +757,9 @@ class CashierController extends GetxController {
       }
     } catch (e) {
       log("Settle Error: $e");
-      if (result == null && !requiresPrinting && !cartController.isLocalHubClient) {
+      if (result == null && DeviceConfig.isLocal) {
+        await submission.showSettlementFailure(conflict: false);
+      } else if (result == null && !requiresPrinting) {
         await _savePaymentLocally(isComp: isComp);
       } else if (result == null) {
         showSafeSnackbar('error'.tr, 'unexpected_error'.tr);

@@ -8,6 +8,7 @@ import 'package:get_storage/get_storage.dart';
 import 'package:restaurant_pos/app/data/services/api_endpoints.dart';
 import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/local_hub_client.dart';
+import 'package:restaurant_pos/app/data/services/local_hub_order_service.dart';
 
 class _LoopbackHttpOverrides extends HttpOverrides {}
 
@@ -47,7 +48,18 @@ void main() {
     final requests = <String, Map<String, dynamic>>{};
     server.listen((request) async {
       final body = await utf8.decoder.bind(request).join();
-      requests[request.uri.toString()] = jsonDecode(body) as Map<String, dynamic>;
+      final payload = jsonDecode(body) as Map<String, dynamic>;
+      if (request.uri.path == ApiEndpoints.hubUpdateOrder &&
+          payload.containsKey('uuid')) {
+        request.response.statusCode = 412;
+        request.response.write(jsonEncode({
+          'success': false,
+          if (payload['uuid'] == 'settled') 'already_paid': true,
+        }));
+        await request.response.close();
+        return;
+      }
+      requests[request.uri.toString()] = payload;
       request.response.headers.contentType = ContentType.json;
       request.response.write(jsonEncode({
         'status': 200,
@@ -76,6 +88,21 @@ void main() {
       );
       await hub.createOrder(order: {'uuid': 'new'}, hostIp: host, port: port);
       await hub.updateOrder(order: {'usr_id': 17}, hostIp: host, port: port);
+      for (final id in ['settled', 'edited']) {
+        await expectLater(
+          hub.updateOrder(order: {'uuid': id}, hostIp: host, port: port),
+          throwsA(isA<HubOrderConflict>().having(
+            (error) => error.alreadyPaid, 'already paid', id == 'settled',
+          )),
+        );
+      }
+      await hub.cancelOrder(
+        orderId: 'ORD-placed',
+        expectedStatus: 'pending',
+        expectedRevision: 'rev-1',
+        hostIp: host,
+        port: port,
+      );
     }, _LoopbackHttpOverrides());
 
     expect(requests['/${ApiEndpoints.downloadCategories}'], {
@@ -89,5 +116,14 @@ void main() {
     expect(requests[ApiEndpoints.hubRegisterDevice]?['usr_id'], 42);
     expect(requests[ApiEndpoints.hubCreateOrder], {'uuid': 'new', 'usr_id': 42});
     expect(requests[ApiEndpoints.hubUpdateOrder], {'usr_id': 17});
+    final cancellation = requests.entries.singleWhere(
+      (entry) => Uri.parse(entry.key).path == ApiEndpoints.hubCancelOrder,
+    );
+    expect(cancellation.value, {
+      'id': 'ORD-placed',
+      'expected_status': 'pending',
+      'expected_hub_revision': 'rev-1',
+      'usr_id': 42,
+    });
   });
 }

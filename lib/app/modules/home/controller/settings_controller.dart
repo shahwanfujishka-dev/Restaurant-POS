@@ -134,7 +134,7 @@ class SettingsController extends GetxController {
       return false;
     }
     try {
-      await LocalHubClient.instance
+      final status = await LocalHubClient.instance
           .testConnection(hostIp: ip, port: port)
           .timeout(const Duration(seconds: 3));
       if (!isLocalMode ||
@@ -145,6 +145,11 @@ class SettingsController extends GetxController {
         return false;
       }
       isHubConnected.value = true;
+      if (Get.isRegistered<DashboardController>()) {
+        final dashboard = Get.find<DashboardController>();
+        await dashboard.applyHostVat(status, ip);
+        unawaited(dashboard.refreshHostCatalogIfChanged(status, ip));
+      }
       return true;
     } catch (_) {
       if (hostIp.value == ip && hostPort.value == port &&

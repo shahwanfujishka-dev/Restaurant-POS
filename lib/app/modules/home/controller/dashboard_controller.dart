@@ -165,6 +165,33 @@ class DashboardController extends GetxController {
     return mode == OperationMode.local && role == DeviceRole.client;
   }
 
+  String? _loadedHostCatalog;
+
+  Future<void> refreshHostCatalogIfChanged(Map status, String ip) async {
+    final revision = status['catalog_revision']?.toString();
+    if (revision == null || revision.isEmpty || isDisposed ||
+        !refreshesCatalogFromHost || DeviceConfig.hostIp != ip ||
+        isRefreshingHostCatalog.value || isLoadingCategories.value ||
+        isLoadingProducts.value || AppState.isChangingUser) return;
+    final key = '${status['hostDeviceId'] ?? ip}:$revision';
+    if (_loadedHostCatalog == key) return;
+
+    final session = AppState.sessionVersion;
+    isRefreshingHostCatalog.value = true;
+    _hostCatalogRefreshFailed = false;
+    try {
+      await refreshDashboardData();
+      if (!_hostCatalogRefreshFailed && !isDisposed &&
+          session == AppState.sessionVersion && DeviceConfig.hostIp == ip) {
+        _loadedHostCatalog = key;
+      }
+    } catch (error) {
+      debugPrint('Host catalog refresh failed: $error');
+    } finally {
+      if (!isDisposed) isRefreshingHostCatalog.value = false;
+    }
+  }
+
   Future<void> refreshDashboard() async {
     if (isDisposed || isRefreshingHostCatalog.value) return;
     if (!refreshesCatalogFromHost) {
@@ -187,9 +214,37 @@ class DashboardController extends GetxController {
     }
   }
 
+  String get _hostVatKey =>
+      'hub_vat_type_${DeviceConfig.hostIp}_${DeviceConfig.hostPort}';
+
+  String? _savedHostVatKey;
+  int? _savedHostVat;
+
+  Future<void> applyHostVat(Map response, String hostIp) async {
+    if (isDisposed || AppState.isChangingUser || !DeviceConfig.isLocal ||
+        !DeviceConfig.isClient || DeviceConfig.hostIp != hostIp ||
+        response['success'] != true) return;
+    final value = int.tryParse(response['vat_type']?.toString() ?? '');
+    if (value == null || (value != 0 && value != 1)) return;
+    final key = _hostVatKey;
+    vatType.value = value;
+    if (_savedHostVatKey == key && _savedHostVat == value) return;
+    try {
+      await _dbHelper.saveSetting(key, value.toString());
+      _savedHostVatKey = key;
+      _savedHostVat = value;
+    } catch (error) {
+      debugPrint('Could not cache host VAT setting: $error');
+    }
+  }
+
   Future<void> fetchVatType() async {
     try {
-      final String? localVat = await _dbHelper.getSetting('vat_type');
+      final generation = _catalogGeneration;
+      final client = DeviceConfig.isLocal && DeviceConfig.isClient;
+      final hostVat = client ? await _dbHelper.getSetting(_hostVatKey) : null;
+      final localVat = hostVat ?? await _dbHelper.getSetting('vat_type');
+      if (isDisposed || generation != _catalogGeneration) return;
       if (localVat != null) {
         vatType.value = int.tryParse(localVat) ?? 0;
       } else if (DeviceConfig.operationMode != OperationMode.local ||
@@ -257,7 +312,10 @@ class DashboardController extends GetxController {
   Future<void> fetchCategories({bool isLoadMore = false}) async {
     if (isDisposed) return;
     final request = ++_categoryRequest;
-    bool isCurrent() => !isDisposed && request == _categoryRequest;
+    final session = AppState.sessionVersion;
+    final host = DeviceConfig.hostIp;
+    bool isCurrent() => !isDisposed && request == _categoryRequest &&
+        session == AppState.sessionVersion && host == DeviceConfig.hostIp;
 
     isLoadingCategories.value = true;
     try {
@@ -285,7 +343,19 @@ class DashboardController extends GetxController {
           if (!isCurrent()) return;
           final data = hubResult['data'];
           if (hubResult['success'] == true && data is List) {
-            await _dbHelper.insertCategories(data.cast<Map<String, dynamic>>());
+            await applyHostVat(hubResult, hostIp);
+            if (!isCurrent()) return;
+            final categories = data.cast<Map<String, dynamic>>();
+            if (categories.any((row) => row['id'] == null)) {
+              throw const FormatException('Missing host category ID');
+            }
+            await _dbHelper.insertCategories(categories, replaceAll: true);
+            final captains = hubResult['captains'];
+            if (captains is List && isCurrent()) {
+              await _dbHelper.insertCaptains(captains.cast<Map<String, dynamic>>());
+              if (isCurrent()) await cartController.loadCaptains();
+            }
+            if (!isCurrent()) return;
             final updatedLocal = await _dbHelper.getCategories();
             fetchedCategories.assignAll(
               updatedLocal.map(
@@ -347,6 +417,10 @@ class DashboardController extends GetxController {
         ...fetchedCategories.where((cat) => cat.cat_pos == "1"),
       ]);
 
+      if (refreshesCatalogFromHost &&
+          !categories.any((category) => category.id == selectedCategoryId.value)) {
+        selectedCategoryId.value = '';
+      }
       allCategoriesForPrinters.assignAll(fetchedCategories);
     } catch (e) {
       if (isCurrent() && isRefreshingHostCatalog.value) {
@@ -453,6 +527,7 @@ class DashboardController extends GetxController {
             await _dbHelper.reconcileHubProducts(
               data.cast<Map<String, dynamic>>(),
               isCurrent: isCurrent,
+              requestedPriceGroup: pgId,
             );
             if (isCurrent()) await loadLocalProducts();
           } else if (isRefreshingHostCatalog.value) {
@@ -571,8 +646,45 @@ class DashboardController extends GetxController {
       final int productId = int.tryParse(product.id) ?? 0;
       final int pgId = cartController.selectedPriceGroupId.value;
 
-      final List<Map<String, dynamic>> localBulkUnits = await _dbHelper
-          .getBulkProductUnits(productId);
+      final key = (AppState.userId, pgId, productId);
+      final generation = _catalogGeneration;
+      final host = DeviceConfig.hostIp;
+      final useHub = refreshesCatalogFromHost && host != null &&
+          host.isNotEmpty && DeviceConfig.hasAuthToken;
+      final now = DateTime.now();
+      _fallbackDetails.removeWhere((_, item) => !now.isBefore(item.expiresAt));
+      final cached = _fallbackDetails[key];
+      Map<String, dynamic>? hostDetails;
+      if (useHub) {
+        hostDetails = cached?.data ?? await LocalHubClient.instance.fetchMasterProductUnits(
+          hostIp: host,
+          port: DeviceConfig.hostPort,
+          productId: productId,
+          priceGroupId: pgId,
+        );
+        if (isDisposed || generation != _catalogGeneration ||
+            host != DeviceConfig.hostIp || !refreshesCatalogFromHost ||
+            pgId != cartController.selectedPriceGroupId.value) return;
+        if (hostDetails['success'] != true || hostDetails['data'] is! List) {
+          throw const FormatException('Invalid host product details');
+        }
+        if (hostDetails['source'] == 'bulk') {
+          final rows = hostDetails['data'] as List;
+          for (final row in rows) {
+            final addons = row['common_addons'];
+            if (addons is String && addons.isNotEmpty) {
+              final decoded = jsonDecode(addons);
+              if (decoded is List && decoded.isNotEmpty) {
+                hostDetails['commonAddon'] = decoded;
+                break;
+              }
+            }
+          }
+        }
+      }
+      final localBulkUnits = useHub
+          ? const <Map<String, dynamic>>[]
+          : await _dbHelper.getBulkProductUnits(productId);
       if (localBulkUnits.isNotEmpty) {
         productUnits.clear();
         commonAddons.clear();
@@ -618,13 +730,11 @@ class DashboardController extends GetxController {
         }
       }
 
-      final key = (AppState.userId, pgId, productId);
-      final now = DateTime.now();
-      _fallbackDetails.removeWhere((_, item) => !now.isBefore(item.expiresAt));
-      final cached = _fallbackDetails[key];
-      final generation = _catalogGeneration;
       Map<String, dynamic> details;
-      if (cached != null) {
+      if (hostDetails != null && (hostDetails['data'] as List).isNotEmpty) {
+        source = 'hub';
+        details = hostDetails;
+      } else if (cached != null) {
         source = 'fallback-cache';
         details = cached.data;
       } else {
@@ -654,9 +764,12 @@ class DashboardController extends GetxController {
       final List<ProductUnit> resolvedUnits = [];
       for (var e in data) {
         final unit = ProductUnit.fromJson(e);
-        resolvedUnits.add(
-          await _applyStockRateOverride(unit, productId, pgId),
-        );
+        final resolved = source == 'hub'
+            ? unit
+            : await _applyStockRateOverride(unit, productId, pgId);
+        resolvedUnits.add(source == 'hub' && resolved.rate <= 0
+            ? resolved.copyWith(rate: product.price * resolved.unitBaseQty)
+            : resolved);
       }
       if (isDisposed ||
           generation != _catalogGeneration ||
@@ -690,6 +803,9 @@ class DashboardController extends GetxController {
       _showProductDetails(product, existingItem);
     } catch (e) {
       debugPrint("Error fetching product details: $e");
+      if (!isDisposed && refreshesCatalogFromHost) {
+        showSafeSnackbar('error'.tr, 'dashboard_host_refresh_failed'.tr);
+      }
     } finally {
       if (timer != null) {
         debugPrint('POS_PRODUCT_TAP source=$source ms=${timer.elapsedMilliseconds}');

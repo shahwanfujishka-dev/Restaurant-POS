@@ -181,6 +181,7 @@ class CartController extends GetxController {
       DeviceConfig.operationMode == OperationMode.local &&
       DeviceConfig.role == DeviceRole.server;
   final editingTokenNo = "".obs;
+  String? _editingHubRevision;
   DateTime? _lastBlockMsgAt;
 
   String _generateUuid() {
@@ -416,6 +417,7 @@ class CartController extends GetxController {
     editingInvNo.value = order.invNo;
     editingBranchInv.value = order.branchInv ?? ""; // ✅ Added
     editingTokenNo.value = order.tokenNo ?? "";
+    _editingHubRevision = order.hubRevision;
     wasDraft.value = order.sales_odr_pos_status == 0;
     setCaption(order.captainId, order.captainName ?? '');
     _ensureCaptainSelected();
@@ -580,8 +582,16 @@ class CartController extends GetxController {
     _rehydrateUnits();
   }
 
+  void stopEditingPaidOrder(String orderId) {
+    if (orderId.isEmpty || editingOrderId.value != orderId) return;
+    stopEditing();
+  }
+
   void stopEditing() {
     editingOrderId.value = "";
+    editingTokenNo.value = "";
+    _editingHubRevision = null;
+    originalRawSubItems = [];
     editingInvNo.value = "";
     editingBranchInv.value = ""; // ✅ Added
     wasDraft.value = false;
@@ -848,6 +858,9 @@ class CartController extends GetxController {
             (expectedHostId == null || hostId == expectedHostId)) {
           if (expectedHostId == null) {
             await DeviceConfig.setHostDeviceId(hostId);
+          }
+          if (Get.isRegistered<DashboardController>()) {
+            await Get.find<DashboardController>().applyHostVat(status, ip);
           }
           return true;
         }
@@ -1695,6 +1708,7 @@ class CartController extends GetxController {
             final hostOrder = result['order'] as Map<String, dynamic>?;
             resolvedBranchInv = hostOrder?['branch_inv']?.toString() ?? '';
             offlineToken = hostOrder?['token_no']?.toString();
+            body['hub_revision'] = hostOrder?['updated_at'] ?? hostOrder?['created_at'];
           } else {
             final hostIp = DeviceConfig.hostIp;
             if (hostIp == null || hostIp.trim().isEmpty) {
@@ -1731,6 +1745,7 @@ class CartController extends GetxController {
             final hostOrder = hubResponse['order'] as Map<String, dynamic>?;
             resolvedBranchInv = hostOrder?['branch_inv']?.toString() ?? '';
             offlineToken = hostOrder?['token_no']?.toString();
+            body['hub_revision'] = hostOrder?['updated_at'] ?? hostOrder?['created_at'];
           }
         } on HubSeatUnavailable catch (error) {
           _showOrderRejection(error.toString());
@@ -2701,6 +2716,7 @@ class CartController extends GetxController {
         final hubPayload = {
           ...body,
           "uuid": editingOrderId.value,
+          if (_editingHubRevision != null) 'expected_hub_revision': _editingHubRevision,
           "branch_inv": editingBranchInv.value,
           "agent_name": selectedCaptainName.value,
           "items": hubItems,
@@ -2716,6 +2732,7 @@ class CartController extends GetxController {
             final res = await LocalHubOrderService.instance.updateOrder(
               payload: hubPayload,
             );
+            body['hub_revision'] = res['hub_revision'];
             resolvedBranchInv =
                 res['branch_inv']?.toString() ?? resolvedBranchInv;
           } else {
@@ -2732,13 +2749,32 @@ class CartController extends GetxController {
               hostIp: hostIp,
               port: DeviceConfig.hostPort,
             );
-            if (res is Map) {
-              resolvedBranchInv =
-                  res['branch_inv']?.toString() ?? resolvedBranchInv;
-            }
+            body['hub_revision'] = res['hub_revision'];
+            resolvedBranchInv =
+                res['branch_inv']?.toString() ?? resolvedBranchInv;
           }
         } on HubSeatUnavailable catch (error) {
           _showOrderRejection(error.toString());
+          return null;
+        } on HubOrderConflict catch (error) {
+          final settling = payType != null && payType != 0;
+          final submittedId = hubPayload['uuid'].toString();
+          if (error.alreadyPaid) stopEditingPaidOrder(submittedId);
+          if (!settling) _showOrderRejection(error.toString());
+          if (Get.isRegistered<OrdersController>()) {
+            final controller = Get.find<OrdersController>();
+            if (error.alreadyPaid) {
+              controller.markOrderAsPaidLocally(submittedId);
+            }
+            unawaited(controller.fetchOrders());
+          }
+          if (settling) {
+            return {
+              'status': false,
+              'order_conflict': true,
+              'already_paid': error.alreadyPaid,
+            };
+          }
           return null;
         } catch (e) {
           log("❌ LOCAL updateOrder FAILED: $e");
@@ -2840,7 +2876,7 @@ class CartController extends GetxController {
     }
   }
 
-  Future<bool> cancelOrder(String invNo) async {
+  Future<bool> cancelOrder(String invNo, {bool clearEditing = true}) async {
     try {
       final invoice = int.tryParse(invNo);
       if (invoice == null || invoice <= 0) return false;
@@ -2867,7 +2903,7 @@ class CartController extends GetxController {
           : status.toString() == '1' || status.toString() == '200';
       if (!acknowledged) return false;
 
-      if (editingInvNo.value == invNo) {
+      if (clearEditing && editingInvNo.value == invNo) {
         stopEditing();
       }
       return true;
@@ -2950,6 +2986,7 @@ class CartController extends GetxController {
         "sales_odr_inv_no": null,
         "sales_odr_branch_inv": branchInv, // ✅ Added
         "sales_odr_token_no": tokenNo,
+        'hub_revision': body['hub_revision'],
         "sales_odr_date": dateStr,
         "agent_name": selectedCaptainName.value,
         "sale_agent": body["sale_agent"],
@@ -3102,6 +3139,7 @@ class CartController extends GetxController {
         "sales_odr_inv_no": realInvNo ?? editingInvNo.value,
         "sales_odr_branch_inv":
             branchInv ?? realBranchInv ?? editingBranchInv.value,
+        'hub_revision': body['hub_revision'],
         "sales_odr_token_no": editingTokenNo.value.isEmpty
             ? null
             : editingTokenNo.value,
