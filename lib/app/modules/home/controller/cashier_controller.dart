@@ -129,6 +129,13 @@ class CashierController extends GetxController {
 
   @override
   void onClose() {
+    if (Get.isRegistered<CartController>()) {
+      final cart = Get.find<CartController>();
+      if (cart.clearEditingOnCashierClose &&
+          cart.editingOrderId.value == order.id) {
+        cart.stopEditing();
+      }
+    }
     _customerCatalogWorker?.dispose();
     scrollController.dispose();
     for (var controller in splitControllers) {
