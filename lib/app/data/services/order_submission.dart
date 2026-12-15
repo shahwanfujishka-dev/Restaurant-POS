@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
 import '../../../helper/network_helper.dart';
@@ -34,6 +35,39 @@ class OrderSubmission {
   const OrderSubmission(this.cart);
 
   final CartController cart;
+
+  Future<void> showSettlementFailure({
+    required bool conflict,
+    bool alreadyPaid = false,
+  }) async {
+    final title = conflict ? 'Payment rejected' : 'Payment not confirmed';
+    final message = alreadyPaid
+        ? 'This order has already been paid. No additional payment was recorded.'
+        : conflict
+        ? 'This order was changed, cancelled, or already paid. '
+            'Return to Orders and refresh before taking payment.'
+        : 'Check the order in Orders and Paid Orders before trying again '
+            'to avoid collecting payment twice.';
+    final context = Get.overlayContext;
+    if (context == null || !context.mounted) {
+      showSafeSnackbar(title, message);
+      return;
+    }
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialog) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+  }
 
   bool tryBegin() {
     if (cart.isProcessing.value) return false;

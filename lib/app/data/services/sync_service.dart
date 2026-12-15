@@ -24,6 +24,7 @@ import 'api_endpoints.dart';
 import 'api_services.dart';
 import 'database_helper.dart';
 import 'local_hub_client.dart';
+import 'local_hub_order_service.dart';
 
 typedef OrderSyncIssue = ({
   String uuid,
@@ -456,6 +457,10 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
     if (DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client) {
       log('SyncService: Live order sync skipped (local client; upload runs on host).');
+      return;
+    }
+    if (LocalHubOrderService.instance.isCancelling) {
+      log('SyncService: Skipping upload during host cancellation.');
       return;
     }
     if (isSyncing.value) {

@@ -17,6 +17,8 @@ import 'package:restaurant_pos/app/modules/home/controller/order_controller.dart
 import 'package:restaurant_pos/app/modules/home/controller/table_controller.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+class _LoopbackOverrides extends HttpOverrides {}
+
 class _TablesWithoutPolling extends TablesController {
   @override
   void onInit() {}
@@ -157,6 +159,47 @@ void main() {
     expect(hostOrders.detailsState(order), OrderDetailsState.loaded);
     expect(cloud.detailRequests, [6139]);
     expect(tables.visibleTables.first.availableSeatCount, 2);
+
+    // A host settlement can reach Paid Orders before the client has a local
+    // payment row. It must override the one-refresh missing-order safeguard.
+    preferences.writeInMemory('device_role_override', DeviceRole.client.name);
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    preferences.writeInMemory('host_ip', server.address.address);
+    preferences.writeInMemory('host_port', server.port);
+    preferences.writeInMemory('hub_auth_token', 'test');
+    var paid = false;
+    server.listen((request) async {
+      if (request.uri.path == ApiEndpoints.hubTables) {
+        request.response.write(jsonEncode(
+          await LocalHubOrderService.instance.fetchMasterTables(),
+        ));
+        await request.response.close();
+        return;
+      }
+      final sold = request.uri.path == ApiEndpoints.hubListSoldOrders;
+      request.response.write(jsonEncode({
+        'success': true,
+        'data': [
+          if (sold && paid) {...row, 'status': 'paid'},
+        ],
+      }));
+      await request.response.close();
+    });
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final clientOrders = OrdersController();
+      await clientOrders.fetchOrders();
+      final other = order.copyWith(id: 'other-order', invNo: 'LOCAL');
+      clientOrders.orders.assignAll([order, other]);
+      paid = true;
+      await clientOrders.fetchOrders();
+      expect(clientOrders.soldOrders.map((item) => item.id), contains('42'));
+      expect(clientOrders.orders.map((item) => item.id), ['other-order']);
+    }, _LoopbackOverrides());
+    await server.close(force: true);
+    preferences.writeInMemory('hub_auth_token', '');
+    preferences.writeInMemory('host_ip', '');
+    preferences.writeInMemory('host_port', 8080);
+    preferences.writeInMemory('device_role_override', DeviceRole.server.name);
 
     await db.update(
       'orders',
@@ -334,6 +377,55 @@ void main() {
       throwsA(isA<HubSeatUnavailable>()),
     );
     expect((await hub.updateOrder(payload: dineIn(savedId, 7)))['success'], isTrue);
-    expect(await db.query('orders', where: 'table_id = ?', whereArgs: [30]), hasLength(1));
+    final saved = (await db.query('orders', where: 'table_id = ?', whereArgs: [30])).single;
+    final revision = saved['updated_at'];
+    Future<bool> edit(int seats) async {
+      try {
+        await hub.updateOrder(payload: {
+          ...dineIn(savedId, seats),
+          'expected_hub_revision': revision,
+        });
+        return true;
+      } on HubOrderConflict {
+        return false;
+      }
+    }
+
+    final edits = await Future.wait([edit(5), edit(6)]);
+    expect(edits.where((success) => success), hasLength(1));
+    expect(await edit(4), isFalse);
+    await expectLater(
+      hub.updateOrder(payload: dineIn('missing', 1)),
+      throwsA(isA<HubOrderConflict>()),
+    );
+    await hub.updateOrder(payload: {...dineIn(savedId, 5), 'res_status': 3});
+    await expectLater(
+      hub.updateOrder(payload: dineIn(savedId, 5)),
+      throwsA(isA<HubOrderConflict>()),
+    );
+    await expectLater(
+      hub.updateOrder(payload: {...dineIn(savedId, 5), 'res_status': 3}),
+      throwsA(isA<HubOrderConflict>().having(
+        (error) => error.alreadyPaid, 'already paid', isTrue,
+      )),
+    );
+    final settled = (await db.query('orders', where: 'uuid = ?', whereArgs: [savedId])).single;
+    expect(settled['status'], 'paid');
+    await db.insert('bulk_product_units', {
+      'produnit_id': 1,
+      'produnit_prod_id': 321,
+      'produnit_unit_id': 1,
+      'rate': 10,
+    });
+    await db.insert('stock_unit_rates', {
+      'sur_id': 1,
+      'sur_prd_id': 321,
+      'sur_unit_id': 1,
+      'price_group_id': 7,
+      'sur_unit_rate': 25,
+    });
+    final units = await hub.fetchMasterProductUnits(321, 7);
+    expect((units['data'] as List).single['rate'], 25);
+    expect(await DatabaseHelper.instance.findRecoverySnapshots(), isNotEmpty);
   });
 }

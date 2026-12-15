@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'dart:io';
@@ -97,6 +98,10 @@ class DatabaseHelper {
           whereArgs: ['$productSyncCheckpointPrefix*'],
         );
         await _copyMasterRows(snapshot, txn, 'app_settings');
+        await txn.insert('app_settings', {
+          'key': 'catalog_revision',
+          'value': DateTime.now().microsecondsSinceEpoch.toString(),
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
         checkSession();
       });
     } finally {
@@ -222,7 +227,7 @@ class DatabaseHelper {
 
     await _recoverInterruptedEncryption(path);
     if (!await File(path).exists() &&
-        (await findRecoverySnapshots()).isNotEmpty) {
+        (await _listRecoverySnapshots()).isNotEmpty) {
       throw StateError(
         'The local database is missing. Encrypted backups are available for recovery.',
       );
@@ -263,9 +268,25 @@ class DatabaseHelper {
     await _runBackupOperation(() => _backupLocalDatabase(force: force));
   }
 
-  Future<void> _backupCommittedSale() async {
+  Future<void>? _pendingSaleBackup;
+
+  Future<void> _backupCommittedSale() {
+    if (_isMasterStaging || _inspectPlaintextDatabase) return Future.value();
+    return _pendingSaleBackup ??= _queueSaleBackup();
+  }
+
+  Future<void> _queueSaleBackup() async {
     try {
-      await backupLocalDatabase(force: true);
+      var started = false;
+      await _runBackupOperation(() async {
+        // A retry must leave any newer queued backup in place.
+        if (!started) {
+          started = true;
+          await Future<void>.value();
+          _pendingSaleBackup = null;
+        }
+        await _backupLocalDatabase(force: true);
+      });
     } catch (error, stackTrace) {
       // The sale has already committed. A backup failure must not trigger a retry
       // of the sale itself.
@@ -667,6 +688,11 @@ class DatabaseHelper {
 
   Future<List<File>> findRecoverySnapshots() async {
     if (_inspectPlaintextDatabase) return [];
+    await _backupInProgress?.catchError((Object _) {});
+    return _listRecoverySnapshots();
+  }
+
+  Future<List<File>> _listRecoverySnapshots() async {
     final path = await _recoveryLivePath();
     final files = <File>[];
     for (final directory in [_recoveryBackupDirectory(path), dirname(path)]) {
@@ -2661,7 +2687,7 @@ CREATE TABLE orders (
       await _insertOrderItems(txn, uuid, items);
       return (order: saved, created: true);
     });
-    if (result.created) await _backupCommittedSale();
+    if (result.created) unawaited(_backupCommittedSale());
     return result;
   }
 
@@ -2681,6 +2707,7 @@ CREATE TABLE orders (
   Future<void> saveOrderOffline(
     Map<String, dynamic> orderValues,
     List<Map<String, dynamic>> itemValues, {
+    String? existingUuid,
     Future<void> Function(Transaction)? validate,
   }) async {
     final db = await instance.database;
@@ -2691,12 +2718,12 @@ CREATE TABLE orders (
       await validate?.call(txn);
       final nowIso = DateTime.now().toIso8601String();
 
-      // Try to find existing record to get its real UUID
+      // Prefer the exact UUID checked by the host. Older callers may use a server ID.
       final List<Map<String, dynamic>> existing = await txn.query(
         'orders',
         columns: ['uuid'],
-        where: 'uuid = ? OR server_id = ?',
-        whereArgs: [id, id],
+        where: existingUuid == null ? 'uuid = ? OR server_id = ?' : 'uuid = ?',
+        whereArgs: existingUuid == null ? [id, id] : [existingUuid],
         limit: 1,
       );
 
@@ -2714,6 +2741,7 @@ CREATE TABLE orders (
           whereArgs: [targetUuid],
         );
       } else {
+        if (existingUuid != null) throw StateError('Order no longer exists');
         targetUuid = orderValues['uuid'] ?? id;
         orderValues['uuid'] = targetUuid;
         orderValues['updated_at'] ??= orderValues['created_at'] ?? nowIso;
@@ -2732,7 +2760,7 @@ CREATE TABLE orders (
       );
       await _insertOrderItems(txn, targetUuid, itemValues);
     });
-    await _backupCommittedSale();
+    unawaited(_backupCommittedSale());
   }
 
   static const _heldOrderCancellationPrefix = 'held_order_cancelled:';
@@ -2757,21 +2785,44 @@ CREATE TABLE orders (
     }
   }
 
-  Future<String?> deleteHeldOrder(String id) async {
+  Future<String?> deleteHeldOrder(String id) =>
+      deleteHubOrder(id, expectedStatus: 'draft');
+
+  Future<String?> deleteHubOrder(
+    String id, {
+    required String expectedStatus,
+    String? expectedRevision,
+    Future<bool> Function(String invoice)? cancelLive,
+  }) async {
     final db = await database;
-    final deletedUuid = await db.transaction((txn) async {
+    Future<Map<String, Object?>?> checkOrder(Transaction txn) async {
       final rows = await txn.query(
         'orders',
-        columns: ['uuid', 'status', 'server_id', 'inv_no'],
+        columns: ['uuid', 'status', 'server_id', 'inv_no', 'created_at', 'updated_at'],
         where: 'uuid = ? OR server_id = ?',
         whereArgs: [id, id],
       );
-      // A retry after a committed cancellation should succeed.
-      if (rows.isEmpty) return null;
-      if (rows.length != 1 || rows.single['status'] != 'draft') {
-        throw StateError('Only held orders can be cancelled through the hub');
+      if (rows.isEmpty) {
+        final cancelled = await txn.query(
+          'app_settings',
+          columns: ['key'],
+          where: 'key = ?',
+          whereArgs: ['$_heldOrderCancellationPrefix$id'],
+        );
+        if (cancelled.isNotEmpty) return null;
+        throw StateError('Order not found on the host');
       }
-      final uuid = rows.single['uuid'] as String;
+      if (rows.length != 1 ||
+          !const {'draft', 'pending', 'billed'}.contains(expectedStatus) ||
+          rows.single['status'] != expectedStatus) {
+        throw StateError('Order status changed. Refresh Orders before cancelling.');
+      }
+      final row = rows.single;
+      final revision = (row['updated_at'] ?? row['created_at'])?.toString();
+      if (expectedRevision != null && expectedRevision != revision) {
+        throw StateError('Order changed. Refresh Orders before cancelling.');
+      }
+      final uuid = row['uuid'] as String;
       final holds = await txn.query(
         'app_settings',
         columns: ['key'],
@@ -2782,14 +2833,32 @@ CREATE TABLE orders (
         'payments',
         columns: ['order_uuid'],
         where: 'order_uuid IN (?, ?)',
-        whereArgs: [uuid, rows.single['server_id'] ?? uuid],
+        whereArgs: [uuid, row['server_id'] ?? uuid],
         limit: 1,
       );
       if (holds.isNotEmpty || payments.isNotEmpty) {
         throw StateError('This order needs review on the hub before cancellation');
       }
+      return row;
+    }
+
+    final original = await db.transaction(checkOrder);
+    if (original == null) return null;
+    final invoice = original['inv_no']?.toString() ?? '';
+    if ((int.tryParse(invoice) ?? 0) > 0 &&
+        (cancelLive == null || !await cancelLive(invoice))) {
+      throw StateError('Live cancellation was not confirmed');
+    }
+
+    final deletedUuid = await db.transaction((txn) async {
+      final row = await checkOrder(txn);
+      if (row == null) return null;
+      if (original.keys.any((key) => original[key] != row[key])) {
+        throw StateError('Order changed during cancellation');
+      }
+      final uuid = row['uuid'] as String;
       // Keep retries of an earlier create or edit from recreating the order.
-      final serverId = rows.single['server_id']?.toString();
+      final serverId = row['server_id']?.toString();
       final orderIds = {uuid, if (serverId != null && serverId.isNotEmpty) serverId};
       for (final orderId in orderIds) {
         await txn.insert('app_settings', {
@@ -2797,7 +2866,7 @@ CREATE TABLE orders (
           'value': uuid,
         });
       }
-      await _removeCachedTableOrders(txn, orderIds, {rows.single['inv_no']?.toString() ?? ''});
+      await _removeCachedTableOrders(txn, orderIds, {invoice});
       await txn.delete('order_items', where: 'order_uuid = ?', whereArgs: [uuid]);
       await txn.delete('orders', where: 'uuid = ?', whereArgs: [uuid]);
       return uuid;
@@ -3135,9 +3204,13 @@ CREATE TABLE orders (
   }
 
   // --- Master Data ---
-  Future<void> insertCategories(List<Map<String, dynamic>> categories) async {
+  Future<void> insertCategories(
+    List<Map<String, dynamic>> categories, {
+    bool replaceAll = false,
+  }) async {
     final db = await database;
     final batch = db.batch();
+    if (replaceAll) batch.delete('categories');
     for (var cat in categories) {
       batch.insert(
         'categories',
@@ -3178,6 +3251,7 @@ CREATE TABLE orders (
   Future<void> reconcileHubProducts(
     List<Map<String, dynamic>> products, {
     required bool Function() isCurrent,
+    int? requestedPriceGroup,
   }) async {
     final hostIds = <String>{};
     for (final product in products) {
@@ -3194,6 +3268,14 @@ CREATE TABLE orders (
       final localProducts = await txn.query('products', columns: ['id'], distinct: true);
       if (!isCurrent()) return;
       final batch = txn.batch();
+      // Remove obsolete overrides when the host now returns a fallback price.
+      if (requestedPriceGroup != null) {
+        batch.delete(
+          'products',
+          where: 'price_group_id = ?',
+          whereArgs: [requestedPriceGroup],
+        );
+      }
       for (final row in localProducts) {
         final id = row['id'];
         if (id == null || !hostIds.contains(id.toString())) {

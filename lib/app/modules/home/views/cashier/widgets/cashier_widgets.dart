@@ -572,10 +572,22 @@ class CashierWidgets {
 
   static final _roundOffPattern = RegExp(r'^0?(?:\.[0-9]{0,2})?$');
 
+  static final _roundOffDigits = RegExp(r'^[0-9]{1,2}$');
+
   static final roundOffFormatter = TextInputFormatter.withFunction(
-    (oldValue, newValue) => _roundOffPattern.hasMatch(newValue.text)
-        ? newValue
-        : oldValue,
+    (oldValue, newValue) {
+      final replacingAll = oldValue.selection.start == 0 &&
+          oldValue.selection.end == oldValue.text.length;
+      if ((oldValue.text.isEmpty || replacingAll) &&
+          _roundOffDigits.hasMatch(newValue.text)) {
+        final text = '.${newValue.text}';
+        return TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+      }
+      return _roundOffPattern.hasMatch(newValue.text) ? newValue : oldValue;
+    },
   );
 
   static Widget minimalRoundOffInput(

@@ -5,7 +5,7 @@ import '../Device_Roles/device_roles.dart';
 import '../utils/AppState.dart';
 import 'api_debug_log.dart';
 import 'api_endpoints.dart';
-import 'local_hub_order_service.dart' show HubSeatUnavailable;
+import 'local_hub_order_service.dart' show HubOrderConflict, HubSeatUnavailable;
 
 class LocalHubClient {
   static final LocalHubClient instance = LocalHubClient._internal();
@@ -49,10 +49,14 @@ class LocalHubClient {
     int port = 8080,
   }) async {
     final url = _url(hostIp: hostIp, port: port, path: ApiEndpoints.hubStatus);
+    final paired = DeviceConfig.isLocal && DeviceConfig.isClient &&
+        DeviceConfig.hostIp == hostIp && DeviceConfig.hostPort == port &&
+        DeviceConfig.hasAuthToken;
     try {
       final response = await _request(
         'GET',
         url,
+        headers: paired ? _authenticatedHeaders() : null,
         timeout: const Duration(seconds: 5),
       );
       if (response.statusCode != 200)
@@ -232,6 +236,16 @@ class LocalHubClient {
         port: port,
       );
 
+      if (response.statusCode == 412) {
+        try {
+          final conflict = jsonDecode(response.body);
+          throw HubOrderConflict(
+            alreadyPaid: conflict is Map && conflict['already_paid'] == true,
+          );
+        } on FormatException {
+          throw const HubOrderConflict();
+        }
+      }
       if (response.statusCode == 409) throw const HubSeatUnavailable();
       if (response.statusCode != 200) {
         throw Exception('Hub returned HTTP ${response.statusCode}');
@@ -248,8 +262,10 @@ class LocalHubClient {
     }
   }
 
-  Future<void> cancelHeldOrder({
+  Future<void> cancelOrder({
     required String orderId,
+    required String expectedStatus,
+    String? expectedRevision,
     required String hostIp,
     required int port,
   }) async {
@@ -259,7 +275,11 @@ class LocalHubClient {
         'POST',
         url,
         headers: headers,
-        body: jsonEncode({'id': orderId}),
+        body: _orderBody({
+          'id': orderId,
+          'expected_status': expectedStatus,
+          if (expectedRevision != null) 'expected_hub_revision': expectedRevision,
+        }),
         timeout: const Duration(seconds: 15),
       ),
       hostIp: hostIp,
@@ -497,6 +517,34 @@ class LocalHubClient {
       debugPrint('LOCAL HUB FETCH MASTER PRODUCTS ERROR: $e');
       rethrow;
     }
+  }
+
+  Future<Map<String, dynamic>> fetchMasterProductUnits({
+    required String hostIp,
+    required int port,
+    required int productId,
+    required int priceGroupId,
+  }) async {
+    final url = _url(
+      hostIp: hostIp,
+      port: port,
+      path: ApiEndpoints.hubProductUnits,
+      queryParameters: {
+        'product_id': productId.toString(),
+        'price_group_id': priceGroupId.toString(),
+      },
+    );
+    final response = await _sendAuthenticatedRequest(
+      (headers) => _request(
+        'GET', url, headers: headers, timeout: const Duration(seconds: 5),
+      ),
+      hostIp: hostIp,
+      port: port,
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Hub returned ${response.statusCode}');
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
   }
 
   String _orderBody(Map<String, dynamic> order) {

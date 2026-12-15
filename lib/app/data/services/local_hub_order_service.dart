@@ -7,8 +7,22 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart' show Transaction;
 import '../models/order_type.dart';
 import '../utils/AppState.dart';
 import 'database_helper.dart';
+import 'sync_service.dart';
+import '../../modules/cart/controller/cart_controller.dart';
 import '../../modules/home/controller/order_controller.dart';
 import '../../modules/home/controller/table_controller.dart';
+
+class HubOrderConflict implements Exception {
+  const HubOrderConflict({this.alreadyPaid = false});
+
+  final bool alreadyPaid;
+
+  static const message =
+      'This order changed or is no longer open. Check Orders before retrying.';
+
+  @override
+  String toString() => message;
+}
 
 class HubSeatUnavailable implements Exception {
   const HubSeatUnavailable();
@@ -24,6 +38,8 @@ class LocalHubOrderService {
   LocalHubOrderService._internal();
 
   final DatabaseHelper _db = DatabaseHelper.instance;
+  final _cancelling = <String>{};
+  bool get isCancelling => _cancelling.isNotEmpty;
 
   Future<T> _step<T>(String name, Future<T> Function() fn) async {
     debugPrint('[LocalHubOrderService] → $name');
@@ -345,7 +361,10 @@ class LocalHubOrderService {
         final oc = Get.find<OrdersController>();
         oc.updateExistingOrder(
           oc.parseOrderResponse({
-            'preview': _buildPreviewMap(uuid, payload),
+            'preview': {
+              ..._buildPreviewMap(uuid, payload),
+              'hub_revision': saved.order['updated_at'],
+            },
             'offline': true,
           }),
         );
@@ -386,53 +405,21 @@ class LocalHubOrderService {
     }
 
     final existing = await _findOrder(uuid);
-    final Map<String, dynamic>? ex = existing.isNotEmpty
-        ? existing.first
-        : null;
-
-    final String? createdAt = ex?['created_at']?.toString();
-    final String? existingBranchInv = ex?['branch_inv']?.toString();
-    final String? existingServerId = ex?['server_id']?.toString();
-    final String? existingInvNo = ex?['inv_no']?.toString();
-
-    final int resStatus = _toInt(payload['res_status']);
-    final bool alreadySynced =
-        existingServerId != null &&
-        existingServerId.isNotEmpty &&
-        !existingServerId.startsWith('ORD-');
-
-    // ── Settle-only path: the server already has this order ─────────────────
-    // Don't overwrite the stored payload or mark it unsynced. _syncPayment will
-    // call settle_sales_order using the saved payments row.
-    // if (alreadySynced && resStatus == 3) {
-    //   final String realUuid = ex!['uuid'].toString();
-    //   await _db.updateOrderStatusByUuid(realUuid, 'paid', isSynced: 1);
-    //
-    //   if (Get.isRegistered<OrdersController>()) {
-    //     final oc = Get.find<OrdersController>();
-    //     Map<String, dynamic> stored = {};
-    //     try {
-    //       stored = Map<String, dynamic>.from(jsonDecode(ex['payload']?.toString() ?? '{}'));
-    //     } catch (_) {}
-    //     final previewMap = _buildPreviewMap(realUuid, {
-    //       ...stored,
-    //       'res_status': 3,
-    //       'status': 'paid',
-    //       'inv_no': ex['inv_no'],
-    //       'branch_inv': ex['branch_inv'],
-    //     });
-    //     oc.updateExistingOrder(oc.parseOrderResponse({'preview': previewMap, 'offline': true}));
-    //   }
-    //   if (Get.isRegistered<TablesController>()) {
-    //     Get.find<TablesController>().fetchTables(silent: true);
-    //   }
-    //   debugPrint('[LocalHubOrderService] updateOrder settle-only for synced order: $realUuid');
-    //   return {
-    //     'success': true,
-    //     'message': 'Order settled locally, payment pending sync',
-    //     'branch_inv': ex['branch_inv']?.toString() ?? '',
-    //   };
-    // }
+    if (existing.isEmpty) throw const HubOrderConflict();
+    final ex = existing.single;
+    final storedUuid = ex['uuid'] as String;
+    final expected = payload['expected_hub_revision']?.toString();
+    final revision = (ex['updated_at'] ?? ex['created_at'])?.toString();
+    if (_cancelling.contains(storedUuid) ||
+        ex['status'] == 'paid' || ex['status'] == 'cancelled' ||
+        (expected != null && expected != revision)) {
+      throw HubOrderConflict(alreadyPaid: ex['status'] == 'paid');
+    }
+    payload = Map.of(payload)..remove('expected_hub_revision');
+    final existingBranchInv = ex['branch_inv']?.toString();
+    final existingServerId = ex['server_id']?.toString();
+    final existingInvNo = ex['inv_no']?.toString();
+    final resStatus = _toInt(payload['res_status']);
 
     // ── Branch number: SO format until paid, invoice format once paid ───────
     final String candidate =
@@ -468,10 +455,8 @@ class LocalHubOrderService {
         .toList();
 
     final Map<String, dynamic> orderRow = {
-      'uuid': uuid,
-      'server_id': (existingServerId?.isNotEmpty ?? false)
-          ? existingServerId
-          : payload['server_id'],
+      'uuid': storedUuid,
+      'server_id': existingServerId,
       'inv_no': (existingInvNo?.isNotEmpty ?? false)
           ? existingInvNo
           : (payload['inv_no'] ?? payload['sq_inv_no']?.toString()),
@@ -498,46 +483,86 @@ class LocalHubOrderService {
       'payload': jsonEncode(payload),
     };
 
-    if (createdAt != null) {
-      orderRow['created_at'] = createdAt;
-    }
     await _db.saveOrderOffline(
       orderRow,
       items,
-      validate: (txn) => _validateSeats(txn, payload, editingId: uuid),
+      existingUuid: storedUuid,
+      validate: (txn) async {
+        // Compare again under the write lock, including requests from older clients.
+        final rows = await txn.query(
+          'orders',
+          columns: ['updated_at', 'status', 'payload', 'server_id', 'inv_no'],
+          where: 'uuid = ?',
+          whereArgs: [storedUuid],
+        );
+        if (_cancelling.contains(storedUuid) || rows.isEmpty ||
+            rows.single.keys.any((key) => rows.single[key] != ex[key])) {
+          throw HubOrderConflict(
+            alreadyPaid: rows.isNotEmpty && rows.single['status'] == 'paid',
+          );
+        }
+        await _validateSeats(txn, payload, editingId: storedUuid);
+      },
     );
 
-    if (Get.isRegistered<OrdersController>()) {
-      final oc = Get.find<OrdersController>();
-      final previewMap = _buildPreviewMap(uuid, payload);
-      oc.updateExistingOrder(
-        oc.parseOrderResponse({'preview': previewMap, 'offline': true}),
-      );
-    }
-
-    if (Get.isRegistered<TablesController>()) {
-      Get.find<TablesController>().fetchTables(silent: true);
+    try {
+      if (Get.isRegistered<OrdersController>()) {
+        final oc = Get.find<OrdersController>();
+        final preview = _buildPreviewMap(storedUuid, payload);
+        preview['hub_revision'] = orderRow['updated_at'];
+        oc.updateExistingOrder(
+          oc.parseOrderResponse({'preview': preview, 'offline': true}),
+        );
+      }
+      if (Get.isRegistered<TablesController>()) {
+        Get.find<TablesController>().fetchTables(silent: true);
+      }
+    } catch (error) {
+      debugPrint('Host display refresh failed after saving order: $error');
     }
 
     debugPrint('[LocalHubOrderService] updateOrder success for uuid: $uuid');
     return {
       'success': true,
       'message': 'Order updated successfully on local hub',
+      'hub_revision': orderRow['updated_at'],
       'branch_inv': resolvedBranchInv,
     };
   }
 
-  Future<void> cancelHeldOrder(String id) async {
-    final deletedUuid = await _db.deleteHeldOrder(id);
-    if (Get.isRegistered<OrdersController>()) {
-      final controller = Get.find<OrdersController>();
-      controller.removeCancelledOrderById(id);
-      if (deletedUuid != null && deletedUuid != id) {
-        controller.removeCancelledOrderById(deletedUuid);
-      }
+  Future<void> cancelOrder(
+    String id, {
+    required String expectedStatus,
+    String? expectedRevision,
+  }) async {
+    final rows = await _findOrder(id);
+    final uuid = rows.isEmpty ? id : rows.single['uuid'].toString();
+    if (Get.isRegistered<SyncService>() && Get.find<SyncService>().isSyncing.value) {
+      throw StateError('Order sync is running. Retry cancellation after sync.');
     }
-    if (Get.isRegistered<TablesController>()) {
-      await Get.find<TablesController>().fetchTables(silent: true);
+    if (!_cancelling.add(uuid)) throw StateError('Cancellation already in progress');
+    try {
+      final deletedUuid = await _db.deleteHubOrder(
+        id,
+        expectedStatus: expectedStatus,
+        expectedRevision: expectedRevision,
+        cancelLive: (invoice) => Get.find<CartController>().cancelOrder(
+          invoice,
+          clearEditing: false,
+        ),
+      );
+      if (Get.isRegistered<OrdersController>()) {
+        final controller = Get.find<OrdersController>();
+        controller.removeCancelledOrderById(id);
+        if (deletedUuid != null && deletedUuid != id) {
+          controller.removeCancelledOrderById(deletedUuid);
+        }
+      }
+      if (Get.isRegistered<TablesController>()) {
+        Get.find<TablesController>().fetchTables(silent: true);
+      }
+    } finally {
+      _cancelling.remove(uuid);
     }
   }
 
@@ -835,19 +860,24 @@ class LocalHubOrderService {
       final List<Map<String, dynamic>> localBulkUnits = await _db
           .getBulkProductUnits(productId);
 
-      if (localBulkUnits.isNotEmpty) {
-        return {'success': true, 'data': localBulkUnits, 'source': 'bulk'};
+      final bulk = localBulkUnits.isNotEmpty;
+      final units = bulk
+          ? localBulkUnits
+          : await _db.getProductUnits(productId.toString(), priceGroupId);
+      final priced = <Map<String, dynamic>>[];
+      for (final unit in units) {
+        final unitId = _toInt(unit['produnit_unit_id'] ?? unit['unit_id']);
+        final rates = await _db.getStockUnitRate(productId, unitId, priceGroupId);
+        final primary = rates?['sur_unit_rate'] ?? 0;
+        final rate = primary > 0 ? primary : rates?['sur_unit_rate2'] ?? 0;
+        priced.add({...unit, if (rate > 0) 'rate': rate});
       }
-
-      final units = await _db.getProductUnits(
-        productId.toString(),
-        priceGroupId,
-      );
+      if (bulk) return {'success': true, 'data': priced, 'source': 'bulk'};
       final commonAddons = await _db.getCommonAddons();
 
       return {
         'success': true,
-        'data': units,
+        'data': priced,
         'commonAddon': commonAddons,
         'source': 'standard',
       };

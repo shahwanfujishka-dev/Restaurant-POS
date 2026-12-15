@@ -7,6 +7,20 @@ import 'package:restaurant_pos/app/modules/home/views/cashier/widgets/cashier_wi
 import 'package:restaurant_pos/app/theme/app_theme.dart';
 
 void main() {
+  test('Round off inserts a decimal before the first digit', () {
+    final format = CashierWidgets.roundOffFormatter.formatEditUpdate;
+    const empty = TextEditingValue.empty;
+    final first = format(empty, const TextEditingValue(text: '0'));
+    expect(first.text, '.0');
+    expect(first.selection, const TextSelection.collapsed(offset: 2));
+    final second = format(first, const TextEditingValue(text: '.05'));
+    expect(second.text, '.05');
+    expect(format(second, empty).text, isEmpty);
+    expect(format(empty, const TextEditingValue(text: '5')).text, '.5');
+    expect(format(empty, const TextEditingValue(text: '50')).text, '.50');
+    expect(format(empty, const TextEditingValue(text: '0.50')).text, '0.50');
+  });
+
   test('Round off accepts only fractional amounts up to 0.99', () {
     final formatter = CashierWidgets.roundOffFormatter;
     const previous = TextEditingValue(text: '0.35');
