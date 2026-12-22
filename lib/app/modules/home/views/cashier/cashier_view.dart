@@ -16,6 +16,7 @@ class CashierView extends StatefulWidget {
 }
 
 class _CashierViewState extends State<CashierView> {
+  bool? _detailsExpanded;
   CashierController get controller => Get.find<CashierController>();
 
   static const _lightColors = AppColors(
@@ -111,7 +112,12 @@ class _CashierViewState extends State<CashierView> {
                     ),
                   ),
                   if (MediaQuery.sizeOf(context).width >= 960)
-                    CashierWidgets.checkoutProgress(headerText),
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: CashierWidgets.checkoutProgress(headerText),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -124,29 +130,39 @@ class _CashierViewState extends State<CashierView> {
             builder: (context, constraints) {
               final wide = constraints.maxWidth >= 900;
               final padding = wide ? 16.0 : 20.0;
-              return SingleChildScrollView(
-                controller: controller.scrollController,
-                padding: EdgeInsets.all(padding),
-                child: _bounded(
-                  wide
-                      ? Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              flex: 7,
-                              child: _payment(colors),
-                            ),
-                            const SizedBox(width: 24),
-                            Expanded(flex: 3, child: _summary(colors)),
-                          ],
-                        )
-                      : Column(
-                          children: [
-                            _payment(colors),
-                            const SizedBox(height: 16),
-                            _summary(colors),
-                          ],
-                        ),
+              return SizedBox.expand(
+                child: SingleChildScrollView(
+                  controller: controller.scrollController,
+                  padding: EdgeInsets.all(padding),
+                  child: _bounded(
+                    wide
+                        ? Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  children: [
+                                    _payment(colors),
+                                    _orderDetails(colors),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 24),
+                              SizedBox(
+                                width: (constraints.maxWidth * .3).clamp(360.0, 425.0),
+                                child: _summary(colors),
+                              ),
+                            ],
+                          )
+                        : Column(
+                            children: [
+                              _payment(colors),
+                              const SizedBox(height: 16),
+                              _summary(colors),
+                              _orderDetails(colors),
+                            ],
+                          ),
+                  ),
                 ),
               );
             },
@@ -164,6 +180,7 @@ class _CashierViewState extends State<CashierView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _payment(colors, compact: true),
+        _orderDetails(colors, compact: true),
         const SizedBox(height: 16),
         _summary(colors),
         const SizedBox(height: 16),
@@ -173,6 +190,112 @@ class _CashierViewState extends State<CashierView> {
       ],
     ),
   );
+
+  Widget _orderDetails(AppColors colors, {bool compact = false}) {
+    final order = controller.order;
+    final items = order.items
+        .where((item) => !item.isRemoved && item.quantity > 0)
+        .toList();
+    if (items.isEmpty) return const SizedBox.shrink();
+
+    final expanded = _detailsExpanded ?? !compact;
+    final count = items.fold<int>(0, (sum, item) => sum + item.quantity);
+    final token = order.tokenNo?.trim() ?? '';
+    final reference = [
+      if (order.displayInvNo.isNotEmpty) order.displayInvNo,
+      if (order.tableName.isNotEmpty) order.tableName,
+      if (token.isNotEmpty) 'orders_token'.trParams({'token': token}),
+    ].join('  ·  ');
+    final muted = TextStyle(color: colors.subtext, fontSize: 13);
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Material(
+        color: colors.card,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: colors.border),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          children: [
+            Semantics(
+              expanded: expanded,
+              child: ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+                leading: Icon(Icons.receipt_long_outlined,
+                    color: CashierWidgets.accent(colors)),
+                title: Text('${'order_details'.tr} ($count)',
+                    style: TextStyle(color: colors.text, fontWeight: FontWeight.w700)),
+                subtitle: reference.isEmpty ? null : Text(reference, style: muted),
+                trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+                onTap: () => setState(() => _detailsExpanded = !expanded),
+              ),
+            ),
+            if (expanded)
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * .38,
+                ),
+                child: ListView.builder(
+                  primary: false,
+                  shrinkWrap: true,
+                  padding: EdgeInsets.zero,
+                  itemCount: items.length,
+                  itemBuilder: (context, index) {
+                    final item = items[index];
+                    final unit = item.unit.unitDisplay.trim();
+                    return Column(
+                      children: [
+                        Divider(height: 1, color: colors.border),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(
+                                flex: 3,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(item.product.name, style: TextStyle(
+                                      color: colors.text, fontWeight: FontWeight.w600,
+                                    )),
+                                    Text([
+                                      if (unit.isNotEmpty) unit,
+                                      '${item.quantity} × ${item.priceAtOrder.toStringAsFixed(2)}',
+                                    ].join(' · '), style: muted),
+                                    for (final addon in item.selectedAddons)
+                                      if (addon.quantity.value > 0)
+                                        Text('+ ${addon.name} ×${addon.quantity.value} · '
+                                            '${(addon.price * addon.quantity.value).toStringAsFixed(2)}',
+                                            style: muted),
+                                    if (item.notes.trim().isNotEmpty)
+                                      Text(item.notes, style: muted),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Flexible(
+                                child: Align(
+                                  alignment: AlignmentDirectional.topEnd,
+                                  child: Text(item.subtotal.toStringAsFixed(2),
+                                      style: TextStyle(color: colors.text,
+                                          fontWeight: FontWeight.w700)),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _mobileBillActions(AppColors colors) => Obx(() {
     final busy = controller.isProcessing.value;

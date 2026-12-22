@@ -115,7 +115,6 @@ void main() {
         ),
       );
 
-      expect(find.text('Paired thermal printer'), findsOneWidget);
       expect(find.text('Grant Permissions'), findsNothing);
       printers.isBluetoothPermissionGranted.value = false;
       await tester.pump();
@@ -124,7 +123,7 @@ void main() {
       await tester.pump();
       expect(find.text('Open app settings'), findsOneWidget);
       printers.isBluetoothPermissionGranted.value = true;
-      printers.bluetoothPrinters.clear();
+      printers.bluetoothPermissionBlocked.value = false;
       await tester.pump();
 
       expect(find.text('Kitchen is offline'), findsOneWidget);
@@ -146,7 +145,16 @@ void main() {
         120,
         scrollable: find.byType(Scrollable).last,
       );
-      await tester.tap(candidate);
+      await tester.scrollUntilVisible(
+        find.text('Paired thermal printer'),
+        100,
+        scrollable: find.byType(Scrollable).last,
+      );
+      expect(find.text('Paired thermal printer'), findsOneWidget);
+      await tester.pumpAndSettle();
+      await Scrollable.ensureVisible(tester.element(candidate), alignment: 0.5);
+      await tester.pumpAndSettle();
+      await tester.tap(candidate.hitTestable());
       await tester.pumpAndSettle();
       expect(printers.savedToken, isNull);
       expect(find.text('The current assignment stays until you save.'), findsOneWidget);

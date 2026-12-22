@@ -135,6 +135,9 @@ void main() {
   });
 
   setUp(() {
+    // Widget tests reset platform handlers between cases.
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProvider, (_) async => storageDirectory.path);
     Get.testMode = true;
     Get.put(ApiService());
   });
@@ -143,6 +146,7 @@ void main() {
     Get.reset();
     Get.testMode = false;
     await GetStorage().erase();
+    await GetStorage().save();
   });
 
   tearDownAll(() async {
@@ -290,6 +294,61 @@ void main() {
     await tester.pumpAndSettle();
     await scanned;
     expect(controller.scannedConfig, config);
+  });
+
+  testWidgets('backup and token reset controls follow the hub role without restarting',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 2400);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    GetStorage().writeInMemory('device_role_override', DeviceRole.server.name);
+    GetStorage().writeInMemory('operation_mode', OperationMode.local.name);
+    Get.put<SyncService>(_SyncWithoutPolling());
+    final settings = Get.put<SettingsController>(_LocalModeSettings());
+    await tester.pumpWidget(ScreenUtilInit(
+      designSize: const Size(360, 812),
+      builder: (_, child) => GetMaterialApp(
+        locale: const Locale('en', 'US'),
+        translations: AppTranslations(),
+        home: const SettingsView(),
+      ),
+    ));
+    final labels = AppTranslations().keys['en_US']!;
+    void checkControls(Matcher expected) {
+      for (final key in [
+        'settings_backup_recovery',
+        'backup_health_now',
+        'backup_support_files',
+        'settings_restore_backup',
+        'settings_review_recovered_sales',
+      ]) {
+        expect(find.text(labels[key]!), expected, reason: key);
+      }
+    }
+
+    await tester.pumpAndSettle();
+    void checkTokenReset(Matcher expected) {
+      expect(find.text(labels['token_reset']!), expected);
+      expect(find.text(labels['opening_time']!), expected);
+    }
+
+    checkControls(findsOneWidget);
+    checkTokenReset(findsOneWidget);
+    settings.deviceRoleRx.value = DeviceRole.client;
+    await tester.pumpAndSettle();
+    checkControls(findsNothing);
+    checkTokenReset(findsNothing);
+    expect(find.text(labels['local_hub']!), findsOneWidget);
+    settings.deviceRoleRx.value = DeviceRole.server;
+    await tester.pumpAndSettle();
+    checkControls(findsOneWidget);
+    checkTokenReset(findsOneWidget);
+    settings.deviceRoleRx.value = DeviceRole.client;
+    settings.operationMode.value = OperationMode.online;
+    await tester.pumpAndSettle();
+    checkControls(findsOneWidget);
+    checkTokenReset(findsNothing);
   });
 
   testWidgets('Settings switches labels and time picker to Arabic', (tester) async {
@@ -938,6 +997,8 @@ void main() {
     (const Size(760, 1024), ThemeMode.light),
     (const Size(390, 844), ThemeMode.light),
     (const Size(390, 844), ThemeMode.dark),
+    (const Size(320, 640), ThemeMode.light),
+    (const Size(1280, 800), ThemeMode.dark),
   ]) {
     testWidgets('Checkout uses $themeMode and fits the footer at $viewport', (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -968,7 +1029,23 @@ void main() {
       );
       Get.toNamed(
         '/checkout-layout-test',
-        arguments: _order(id: '42', invoice: 'INV-42'),
+        arguments: _order(id: '42', invoice: 'INV-42', items: [
+          OrderItem(
+            product: _product(),
+            unit: _unit(),
+            quantity: 2,
+            priceAtOrder: 50,
+          ),
+          if (viewport.width == 1280 || viewport.width == 320)
+            for (var i = 0; i < 30; i++)
+              OrderItem(
+                product: _product(),
+                unit: _unit(),
+                quantity: 1,
+                priceAtOrder: 10,
+                notes: 'Extra instructions for item $i',
+              ),
+        ]),
       );
       await tester.pumpAndSettle();
 
@@ -995,23 +1072,25 @@ void main() {
       expect(find.text('checkout_payment_method').hitTestable(), findsOneWidget);
       expect(find.text('settle_order').hitTestable(), findsOneWidget);
 
+      final longOrder = viewport.width == 1280 || viewport.width == 320;
+      final details = find.text('order_details (${longOrder ? 32 : 2})');
+      expect(details, findsOneWidget);
+      expect(find.text('INV-42'), findsOneWidget);
+      final rate = find.textContaining('2 × 50.00');
       if (viewport.width < 600) {
-        expect(find.text('bill_summary'), findsNothing);
-        await tester.tap(find.text('checkout_bill_customer'));
+        expect(rate, findsNothing);
+        await tester.ensureVisible(details);
+        await tester.tap(details);
         await tester.pumpAndSettle();
-        expect(find.text('bill_summary').hitTestable(), findsOneWidget);
-        expect(find.text('checkout_payment_method'), findsNothing);
+        expect(rate, findsOneWidget);
+        expect(find.text('bill_summary'), findsOneWidget);
         expect(find.text('split_amount'), findsOneWidget);
-        await tester.tap(find.textContaining('checkout_back_to_payment'));
+        await tester.tap(details);
         await tester.pumpAndSettle();
+        expect(rate, findsNothing);
         expect(find.text('settle_order').hitTestable(), findsOneWidget);
-
-        await tester.tap(find.text('checkout_bill_customer'));
-        await tester.pumpAndSettle();
-        await tester.binding.handlePopRoute();
-        await tester.pumpAndSettle();
-        expect(find.text('checkout_payment_method').hitTestable(), findsOneWidget);
       } else {
+        expect(rate, findsOneWidget);
         expect(find.text('bill_summary').hitTestable(), findsOneWidget);
         final tile = find.descendant(
           of: find.byType(ExpansionTile),
@@ -1072,7 +1151,7 @@ void main() {
         await tester.ensureVisible(tile);
         await tester.tap(tile);
         await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+        expect(find.text('settle_order').hitTestable(), findsOneWidget);
         expect(cashField, findsOneWidget);
 
         await tester.enterText(cashField, '120.00');
@@ -1086,7 +1165,7 @@ void main() {
         expect(cashField, findsOneWidget);
         expect(controller.amountController.text, '120.00');
       }
-      expect(tester.takeException(), isNull);
+      expect(find.text('settle_order').hitTestable(), findsOneWidget);
     });
   }
 

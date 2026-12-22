@@ -193,6 +193,16 @@ class _TicketParser {
 
   void _escape() {
     switch (_read()) {
+      case 0x40: // ESC @ initializes the printer at the start of a receipt.
+        _runs.clear();
+        _x = 0;
+        _bold = _fontB = _kanji = false;
+        _align = _lineAlign = 0;
+        _widthMultiplier = _heightMultiplier = 1;
+      case 0x4A: // ESC J advances by dots, not full text lines.
+        final dots = _read();
+        if (_runs.isNotEmpty) _endLine();
+        if (dots > 0) _rows.add(_TextRow(const [], dots.toDouble()));
       case 0x24:
         _x = _short().toDouble();
       case 0x61:
@@ -211,7 +221,7 @@ class _TicketParser {
       case 0x2D:
         _read();
       default:
-        throw const FormatException('Unsupported ESC/POS escape command');
+        throw FormatException('Unsupported ESC/POS escape command 0x${bytes[_index - 1].toRadixString(16)}');
     }
   }
 

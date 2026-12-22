@@ -27,6 +27,21 @@ class DatabaseRecoveryApp extends StatefulWidget {
 }
 
 class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
+  // Recovery must not own the global GetX navigator. Otherwise the POS can
+  // inherit the recovery route when it starts, leaving "Opening POS" on screen.
+  late final Locale _locale;
+
+  @override
+  void initState() {
+    super.initState();
+    _locale = AppState.appLanguage == 'ar'
+        ? const Locale('ar', 'AR')
+        : const Locale('en', 'US');
+    Get.addTranslations(AppTranslations().keys);
+    Get.locale = _locale;
+    Get.fallbackLocale = const Locale('en', 'US');
+  }
+
   final _database = DatabaseHelper.instance;
   late final _snapshots = _loadBackups();
   late final _backupDirectory = _database.recoveryBackupDirectoryPath();
@@ -204,13 +219,9 @@ class _DatabaseRecoveryAppState extends State<DatabaseRecoveryApp> {
 
   @override
   Widget build(BuildContext context) {
-    return GetMaterialApp(
+    return MaterialApp(
       debugShowCheckedModeBanner: false,
-      translations: AppTranslations(),
-      locale: AppState.appLanguage == 'ar'
-          ? const Locale('ar', 'AR')
-          : const Locale('en', 'US'),
-      fallbackLocale: const Locale('en', 'US'),
+      locale: _locale,
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       supportedLocales: const [Locale('en', 'US'), Locale('ar', 'AR')],
       theme: AppTheme.lightTheme,

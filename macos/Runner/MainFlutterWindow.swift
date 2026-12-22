@@ -12,6 +12,18 @@ class MainFlutterWindow: NSWindow {
     self.setFrame(windowFrame, display: true)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    FlutterMethodChannel(name: "restaurant_pos/storage", binaryMessenger: flutterViewController.engine.binaryMessenger)
+      .setMethodCallHandler { call, result in
+        guard call.method == "availableBytes", let path = call.arguments as? String else {
+          result(FlutterMethodNotImplemented)
+          return
+        }
+        DispatchQueue.global(qos: .utility).async {
+          let attributes = try? FileManager.default.attributesOfFileSystem(forPath: path)
+          let available = (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
+          DispatchQueue.main.async { result(available) }
+        }
+      }
     bluetoothPrinter = MacBluetoothPrinter(messenger: flutterViewController.engine.binaryMessenger)
 
     super.awakeFromNib()
