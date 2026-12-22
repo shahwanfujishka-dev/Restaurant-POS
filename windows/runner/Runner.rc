@@ -90,11 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "com.example" "\0"
-            VALUE "FileDescription", "restaurant_pos" "\0"
+            VALUE "FileDescription", "FujiDine" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "restaurant_pos" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 com.example. All rights reserved." "\0"
             VALUE "OriginalFilename", "restaurant_pos.exe" "\0"
+            // Keep the existing secure storage directory used by path_provider_windows.
             VALUE "ProductName", "restaurant_pos" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END

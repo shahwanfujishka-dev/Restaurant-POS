@@ -273,7 +273,7 @@ class _StartupWorkspace extends StatelessWidget {
                       child: SingleChildScrollView(
                         physics: const NeverScrollableScrollPhysics(),
                         child: FoodItemShimmer(
-                          label: 'Loading Restaurant POS',
+                          label: 'Loading FujiDine',
                           columns: (viewport.maxWidth ~/ 190).clamp(2, 6),
                           tileHeight: viewport.maxWidth < 600 ? 152 : 188,
                           rows: viewport.maxHeight < 440 ? 1 : 2,
@@ -312,7 +312,7 @@ class MyApp extends StatelessWidget {
       builder: (context, child) {
         return Obx(
           () => GetMaterialApp(
-            title: 'Restaurant POS',
+            title: 'FujiDine',
             debugShowCheckedModeBanner: false,
             initialRoute: initialRoute,
             builder: (_, navigator) => BackupWarning(child: navigator!),
