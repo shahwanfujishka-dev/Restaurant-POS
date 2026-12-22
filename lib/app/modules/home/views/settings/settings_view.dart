@@ -9,7 +9,9 @@ import '../../../../data/services/sync_service.dart';
 import '../../../../data/utils/AppState.dart';
 import '../../../../theme/app_theme.dart';
 import '../../../../theme/app_typography.dart';
+import '../../../../widgets/backup_health_view.dart';
 import '../../controller/settings_controller.dart';
+import 'backup_files_view.dart';
 
 class SettingsView extends GetView<SettingsController> {
   const SettingsView({super.key});
@@ -48,7 +50,7 @@ class SettingsView extends GetView<SettingsController> {
                       _buildLocalHubCard(context),
                     ),
                     _section(context, 'order_visibility'.tr, _buildOrderVisibilityCard(context)),
-                    if (!isCaptain)
+                    if (controller.isHost)
                       _section(context, 'token_reset'.tr, _buildOpeningTimeCard(context)),
                   ],
                 );
@@ -66,7 +68,16 @@ class SettingsView extends GetView<SettingsController> {
                   );
                 }),
               if (!isCaptain)
-                _section(context, 'settings_backup_recovery'.tr, _buildBackupCard(context)),
+                Obx(() {
+                  if (controller.isLocalMode && controller.isClient) {
+                    return const SizedBox.shrink();
+                  }
+                  return _section(
+                    context,
+                    'settings_backup_recovery'.tr,
+                    _buildBackupCard(context),
+                  );
+                }),
               _section(
                 context,
                 'about_app'.tr,
@@ -145,6 +156,10 @@ class SettingsView extends GetView<SettingsController> {
   Widget _buildBackupCard(BuildContext context) {
     final colors = AppColors.of(context);
     return _settingsCard(context, [
+      if (DatabaseHelper.supportsRecovery) ...[
+        const BackupHealthTile(),
+        Divider(height: 1, color: colors.border),
+      ],
       Obx(() {
         final checking = controller.isCheckingOrderBackup.value;
         return ListTile(
@@ -161,6 +176,16 @@ class SettingsView extends GetView<SettingsController> {
         );
       }),
       if (DatabaseHelper.supportsRecovery) ...[
+        Divider(height: 1, color: colors.border),
+        ListTile(
+          leading: Icon(Icons.folder_outlined, color: colors.subtext),
+          title: Text('backup_support_files'.tr),
+          subtitle: Text('backup_support_hint'.tr),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(builder: (_) => const BackupFilesView()),
+          ),
+        ),
         Divider(height: 1, color: colors.border),
         ListTile(
           leading: Icon(Icons.settings_backup_restore, color: colors.subtext),
@@ -849,7 +874,11 @@ class SettingsView extends GetView<SettingsController> {
         children: [
           Obx(() {
             final count = controller.pendingCount.value;
-            final isSyncing = controller.isSyncingOrders.value;
+            final progress = controller.orderProgress;
+            final isSyncing = controller.isSyncingOrders.value || progress != null;
+            final fraction = progress == null || progress.total == 0
+                ? null
+                : progress.done / progress.total;
             return ListTile(
               onTap: (isSyncing || count == 0)
                   ? null
@@ -877,12 +906,56 @@ class SettingsView extends GetView<SettingsController> {
                 'sync_pending_orders'.tr,
                 style: TextStyle(color: colors.text),
               ),
-              subtitle: Text(
-                isSyncing
-                    ? 'syncing_orders'.trParams({'count': count.toString()})
-                    : 'pending_orders_msg'.trParams({'count': count.toString()}),
-                style: TextStyle(color: colors.subtext),
+              subtitle: progress == null
+                  ? Text(
+                      isSyncing
+                          ? 'syncing_orders'.trParams({'count': '$count'})
+                          : controller.uploadPaused && count > 0
+                              ? controller.pausedUploadMessage(count)
+                              : 'pending_orders_msg'.trParams({'count': '$count'}),
+                      style: TextStyle(color: colors.subtext),
+                    )
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 6, bottom: 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            fraction == null
+                                ? progress.stage.tr
+                                : '${progress.stage.tr} · ${progress.done}/${progress.total} '
+                                    '(${(fraction * 100).floor()}%)',
+                            style: TextStyle(color: colors.subtext),
+                          ),
+                          const SizedBox(height: 6),
+                          LinearProgressIndicator(
+                            value: fraction,
+                            color: Colors.blue,
+                            minHeight: 5,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                        ],
+                      ),
+                    ),
+            );
+          }),
+          Obx(() {
+            final last = controller.lastSuccessfulLiveSync;
+            final formats = MaterialLocalizations.of(context);
+            final time = last == null
+                ? 'settings_no_live_sync'.tr
+                : '${formats.formatFullDate(last)} · ${formats.formatTimeOfDay(
+                    TimeOfDay.fromDateTime(last),
+                    alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+                  )}';
+            return ListTile(
+              leading: const CircleAvatar(
+                backgroundColor: Colors.transparent,
+                child: Icon(Icons.history_rounded),
               ),
+              title: Text('settings_last_live_sync'.tr,
+                  style: TextStyle(color: colors.text)),
+              subtitle: Text(time, style: TextStyle(color: colors.subtext)),
             );
           }),
           if (DatabaseHelper.supportsRecovery)

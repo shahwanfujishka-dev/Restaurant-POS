@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
+import 'dart:io' show SocketException;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -56,10 +57,100 @@ extension OrderSyncIssueLocalization on OrderSyncIssue {
   }
 }
 
+class _SyncNetworkPause implements Exception {
+  const _SyncNetworkPause(this.reason);
+  final String reason;
+}
+
 class SyncService extends GetxService with WidgetsBindingObserver {
+  final uploadPaused = false.obs;
+  bool get uploadTimedOut => uploadPaused.value && _timedOut;
+  bool _timedOut = false;
+
+  // Limit only live sync traffic. Cancel the underlying request as well as
+  // bounding the caller's wait, including DNS, connect and response time.
+  Future<Response> _postForSync(
+    String path, {
+    required dynamic data,
+    ResponseType responseType = ResponseType.json,
+  }) async {
+    final cancel = CancelToken();
+    try {
+      return await _apiService.post(
+        path,
+        data: data,
+        cancelToken: cancel,
+        options: Options(
+          responseType: responseType,
+          sendTimeout: const Duration(seconds: 10),
+          receiveTimeout: const Duration(seconds: 12),
+        ),
+      ).timeout(const Duration(seconds: 15), onTimeout: () {
+        cancel.cancel('Sync deadline reached');
+        throw const _SyncNetworkPause('deadline');
+      });
+    } on DioException catch (error) {
+      if (error.type == DioExceptionType.connectionError ||
+          error.type == DioExceptionType.connectionTimeout ||
+          error.type == DioExceptionType.sendTimeout ||
+          error.type == DioExceptionType.receiveTimeout ||
+          error.error is SocketException || error.error is TimeoutException) {
+        throw _SyncNetworkPause(
+          error.error is TimeoutException ? 'timeout' : error.type.name,
+        );
+      }
+      rethrow;
+    } on SocketException {
+      throw const _SyncNetworkPause('connectionError');
+    } on TimeoutException {
+      throw const _SyncNetworkPause('timeout');
+    }
+  }
+
+  void _pauseUpload(_SyncNetworkPause failure) {
+    _timedOut = const {'deadline', 'timeout', 'receiveTimeout', 'sendTimeout'}
+        .contains(failure.reason);
+    uploadPaused.value = true;
+    log('SyncService: Upload paused (${failure.reason}). '
+        'Unconfirmed orders and payments remain queued.');
+  }
+
   final ApiService _apiService = Get.find<ApiService>();
   final DatabaseHelper _dbHelper = DatabaseHelper.instance;
   final isSyncing = false.obs;
+  final _lastLiveSync = Rxn<({String key, DateTime utc})>();
+
+  String get _liveSyncKey => 'last_live_order_sync_v1_${jsonEncode([
+    AppState.serverUrl,
+    AppState.companyCode,
+    GetStorage().read('branch_id')?.toString() ?? '',
+    AppState.userId,
+  ])}';
+
+  DateTime? get lastSuccessfulLiveSync {
+    final latest = _lastLiveSync.value;
+    if (!AppState.isLoggedIn || AppState.userId.isEmpty) return null;
+    final key = _liveSyncKey;
+    if (latest != null && latest.key == key) return latest.utc.toLocal();
+    final saved = GetStorage().read(key);
+    return saved is String ? DateTime.tryParse(saved)?.toLocal() : null;
+  }
+
+  Future<void> _recordLiveSync(int session, String key) async {
+    if (!AppState.isLoggedIn || AppState.isChangingUser ||
+        AppState.sessionVersion != session || AppState.userId.isEmpty ||
+        _liveSyncKey != key) return;
+    final utc = DateTime.now().toUtc();
+    _lastLiveSync.value = (key: key, utc: utc);
+    try {
+      await GetStorage().write(key, utc.toIso8601String());
+    } catch (error) {
+      // A display preference must never cause a completed sale to be retried.
+      log('Could not persist the last successful upload time: ${error.runtimeType}');
+    }
+  }
+
+  final orderProgress = Rxn<({String stage, int done, int total})>();
   bool _switchingOnline = false;
   bool get switchingOnline => _switchingOnline;
 
@@ -97,6 +188,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           await _syncPendingHubOrders();
         } else {
           await _syncPendingOrders();
+          if (uploadPaused.value) return OnlineSwitchResult.offline;
         }
       }
       // Sync may return normally after a rejection, timeout or recovery hold.
@@ -137,8 +229,8 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _startPeriodicSync();
     if (AppState.isLoggedIn) {
-      unawaited(_archiveOrderDays());
       unawaited(_backupLocalData());
+      unawaited(_archiveOrderDays());
     }
   }
 
@@ -153,6 +245,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed &&
         AppState.isLoggedIn && !AppState.isChangingUser) {
+      unawaited(_backupLocalData());
       unawaited(_archiveOrderDays());
       if (AppState.isBackgroundSyncEnabled) {
         log("SyncService: App resumed, triggering sync...");
@@ -267,7 +360,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     log(
       "SyncService: [STEP 1] add_sales_order for $uuid (branch_ref_no: ${create['branch_ref_no']})",
     );
-    final res = await _apiService.post(
+    final res = await _postForSync(
       ApiEndpoints.createSalesOrder,
       data: create,
     );
@@ -314,11 +407,17 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     };
     await _dbHelper.saveSetting('sync_step1_$uuid', jsonEncode(step1));
     final db = await _dbHelper.database;
+    final previousServerId = order['server_id'];
     await db.update(
       'orders',
       {'server_id': serverId, 'inv_no': invNo},
-      where: 'uuid = ? AND local_id = ? AND is_synced = 0 AND server_id IS ?',
-      whereArgs: [uuid, order['local_id'], order['server_id']],
+      where: 'uuid = ? AND local_id = ? AND is_synced = 0 AND '
+          'server_id IS ${previousServerId == null ? 'NULL' : '?'}',
+      whereArgs: [
+        uuid,
+        order['local_id'],
+        if (previousServerId != null) previousServerId,
+      ],
     );
     log("SyncService: [STEP 1] ✅ serverId: $serverId invNo: $invNo");
     return step1;
@@ -342,12 +441,20 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
   Future<void> syncOrder(Map<String, dynamic> order) async {
     if (_switchingOnline || _cart?.isProcessing.value == true) return;
-    await _syncOrder(order);
+    try {
+      await _syncOrder(order);
+    } on _SyncNetworkPause catch (failure) {
+      _pauseUpload(failure);
+    }
   }
 
   Future<void> syncPayment(Map<String, dynamic> payment) async {
     if (_switchingOnline || _cart?.isProcessing.value == true) return;
-    await _syncPayment(payment);
+    try {
+      await _syncPayment(payment);
+    } on _SyncNetworkPause catch (failure) {
+      _pauseUpload(failure);
+    }
   }
 
   Future<void> syncPendingHubOrders() async {
@@ -409,7 +516,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     final List items = (payload['sale_items'] as List?) ?? [];
 
     try {
-      final res = await _apiService.post(
+      final res = await _postForSync(
         ApiEndpoints.getOrderDetails,
         data: {
           "usr_id": payload['usr_id'],
@@ -513,6 +620,8 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         }
       }
       return true;
+    } on _SyncNetworkPause {
+      rethrow;
     } catch (e) {
       log("SyncService: _fillSubIdsFromServer failed: $e");
       return false;
@@ -542,7 +651,10 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       return;
     }
     isSyncing.value = true;
+    uploadPaused.value = false;
     try {
+      final session = AppState.sessionVersion;
+      final syncKey = _liveSyncKey;
       // ── PASS 1: create on server in PLACEMENT order (decides SO numbers) ──
       final all = await _dbHelper.getUnsyncedOrders();
       log('SyncService: Live order sync found ${all.length} pending local orders.');
@@ -562,8 +674,14 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           return (_toInt(a['local_id'])).compareTo(_toInt(b['local_id']));
         });
 
+      void report(String stage, int done, int total) {
+        orderProgress.value = (stage: stage, done: done, total: total);
+      }
+
       final attempted = <String>{};
+      var checked = 0;
       for (final o in byPlaced) {
+        report('orders_prepare', checked++, byPlaced.length);
         final sid = o['server_id']?.toString() ?? '';
         if (sid.isNotEmpty && !sid.startsWith('ORD-')) continue;
         final uuid = o['uuid'].toString();
@@ -585,19 +703,36 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         }
       }
 
+      if (checked > 0) report('orders_prepare', checked, byPlaced.length);
+
       // Settle or edit in last-touched order to preserve invoice numbering.
       final remaining = await _dbHelper.getUnsyncedOrders();
+      final toFinish = remaining
+          .where((o) => !attempted.contains(o['uuid']))
+          .length;
+      var finished = 0;
       for (final o in remaining) {
         if (attempted.contains(o['uuid'])) continue;
+        report('orders_finish', finished++, toFinish);
         await _syncOrder(o);
       }
 
+      if (finished > 0) report('orders_finish', finished, toFinish);
       final unsyncedPayments = await _dbHelper.getUnsyncedPayments();
+      var paid = 0;
       for (final p in unsyncedPayments) {
+        report('orders_payments', paid++, unsyncedPayments.length);
         await _syncPayment(p);
       }
+      if (paid > 0) report('orders_payments', paid, unsyncedPayments.length);
       final pendingOrders = await _dbHelper.getUnsyncedOrdersCount();
       final pendingPayments = await _dbHelper.getUnsyncedPaymentsCount();
+      // Idle polling, downloads and partial uploads must not advance the time.
+      if ((all.isNotEmpty || remaining.isNotEmpty || unsyncedPayments.isNotEmpty) &&
+          pendingOrders == 0 && pendingPayments == 0) {
+        await _recordLiveSync(session, syncKey);
+      }
+      report('orders_cleanup', 0, 0);
       log(
         'SyncService: Live order sync finished with $pendingOrders orders '
         'and $pendingPayments payments still pending.',
@@ -612,9 +747,12 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       } catch (e) {
         log("$e");
       }
+    } on _SyncNetworkPause catch (failure) {
+      _pauseUpload(failure);
     } catch (e) {
       log("SyncService Error: $e");
     } finally {
+      orderProgress.value = null;
       isSyncing.value = false;
     }
   }
@@ -623,6 +761,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     Map<String, dynamic> order,
     Object error,
   ) async {
+    if (error is _SyncNetworkPause) throw error;
     final status = error is DioException ? error.response?.statusCode : null;
     final details = error is DioException
         ? status == null ? error.type.name : 'HTTP $status'
@@ -1326,7 +1465,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         (i + chunkSize > missingIds.length) ? missingIds.length : i + chunkSize,
       );
       try {
-        final response = await _apiService.post(
+        final response = await _postForSync(
           ApiEndpoints.getProductUnitsAndAddons,
           data: {
             "usr_id": userId,
@@ -1343,6 +1482,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
             log("SyncService: Filled ${pageData.length} missing unit records.");
           }
         }
+      } on _SyncNetworkPause {
+        // Optional catalog refresh must not mark completed uploads as failed.
+        return;
       } catch (e) {
         log("SyncService: fillMissingProductUnits chunk failed: $e");
       }
@@ -1573,27 +1715,12 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     log('SyncService: [STEP 2] Settling $uuid (live invoice $sqInv)');
     final dynamic d2;
     int? responseStatus;
-    final responseOptions = Options(responseType: ResponseType.plain);
     try {
-      Response response;
-      try {
-        response = await _apiService.post(
-          ApiEndpoints.updateSalesOrder,
-          data: body,
-          options: responseOptions,
-        );
-      } on DioException catch (error) {
-        if (error.type != DioExceptionType.connectionTimeout) rethrow;
-        await Future<void>.delayed(const Duration(milliseconds: 500));
-        if (sessionVersion != AppState.sessionVersion || AppState.isChangingUser) {
-          return;
-        }
-        response = await _apiService.post(
-          ApiEndpoints.updateSalesOrder,
-          data: body,
-          options: responseOptions,
-        );
-      }
+      final response = await _postForSync(
+        ApiEndpoints.updateSalesOrder,
+        data: body,
+        responseType: ResponseType.plain,
+      );
       responseStatus = response.statusCode;
       if (responseStatus != 200) {
         await _reportUnconfirmedSettlement(order, body, sqInv);
@@ -1606,17 +1733,8 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       log('SyncService: Settlement response failed for $uuid '
           '(${error.type.name}, HTTP ${error.response?.statusCode ?? 'unavailable'}, '
           'cause: ${cause ?? 'unavailable'})');
-      if (error.type == DioExceptionType.connectionTimeout) {
-        await _dbHelper.saveSetting(checkpointKey, jsonEncode({
-          ...step1,
-          'settlement_unconfirmed': false,
-        }));
-        await _reportOrderRejection(order, body, {
-          'msg': 'Could not connect to settle live invoice $sqInv. '
-              'The sale is saved locally and will retry on the next sync.',
-        });
-        return;
-      }
+      // Transport failures bypass this handler and retain the checkpoint.
+      // Reconcile a potentially accepted settlement before sending it again.
       await _recoverSettlement(order, body, step1, sqId, sqInv);
       return;
     } on FormatException {
@@ -1660,7 +1778,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     required bool sold,
   }) async {
     try {
-      final response = await _apiService.post(
+      final response = await _postForSync(
         sold ? ApiEndpoints.getSoldOrderDetails : ApiEndpoints.getOrderDetails,
         data: {
           'usr_id': body['usr_id'],
@@ -1886,7 +2004,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       }
 
       log("SyncService: Posting order $uuid to $endpoint");
-      final response = await _apiService.post(endpoint, data: payload);
+      final response = await _postForSync(endpoint, data: payload);
 
       if (response.statusCode == 200) {
         dynamic data = response.data;
@@ -2070,7 +2188,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       }
 
       log("SyncService: Sending settlement for order $serverId...");
-      final response = await _apiService.post(
+      final response = await _postForSync(
         ApiEndpoints.settleSalesOrder,
         data: body,
       );
@@ -2090,6 +2208,8 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         await _dbHelper.updatePaymentSyncStatus(localPaymentId, 1);
         log("SyncService: ✅ Synced payment for order $serverId");
       }
+    } on _SyncNetworkPause {
+      rethrow;
     } catch (e) {
       log("SyncService: ❌ Payment sync failed: $e");
     } finally {

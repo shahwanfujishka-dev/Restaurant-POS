@@ -25,6 +25,7 @@ import 'app/data/services/sync_service.dart';
 import 'app/data/translations/app_translations.dart';
 import 'app/data/utils/AppState.dart';
 import 'app/modules/home/views/dashoard/widgets/dashboard_widgets/food_item_shimmer.dart';
+import 'app/widgets/backup_health_view.dart';
 import 'app/widgets/content_shimmer.dart';
 import 'app/widgets/database_recovery_app.dart';
 import 'app/routes/app_pages.dart';
@@ -314,6 +315,7 @@ class MyApp extends StatelessWidget {
             title: 'Restaurant POS',
             debugShowCheckedModeBanner: false,
             initialRoute: initialRoute,
+            builder: (_, navigator) => BackupWarning(child: navigator!),
             getPages: AppPages.routes,
             theme: AppTheme.lightTheme,
             darkTheme: AppTheme.darkTheme,

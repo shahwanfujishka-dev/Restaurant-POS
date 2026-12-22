@@ -132,6 +132,33 @@ void main() {
     });
   });
 
+  testWidgets('receipt reset and dot feed preserve item spacing', (tester) async {
+    Future<double> spacing(int dots) async {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 404, // 384 printer dots plus the preview padding.
+            child: EscPosTicket(
+              paperWidth: 384,
+              qrPlaceholder: '',
+              bytes: [
+                0x1B, 0x40,
+                ...'Rice'.codeUnits, 0x0A,
+                0x1B, 0x4A, dots,
+                ...'Tea'.codeUnits, 0x0A,
+              ],
+            ),
+          ),
+        ),
+      ));
+      return tester.getTopLeft(find.text('Tea')).dy -
+          tester.getTopLeft(find.text('Rice')).dy;
+    }
+
+    final baseline = await spacing(0);
+    expect(await spacing(4), closeTo(baseline + 4, 0.01));
+  });
+
   testWidgets('ticket preview renders a raster strip and hides the payment payload', (tester) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -263,9 +290,40 @@ void main() {
       final mixedText = String.fromCharCodes(mixed.single.bytes);
 
       expect(asciiText, contains('Rice bowl'));
-      expect(asciiText, isNot(contains(rasterCommand)));
       expect(mixedText, contains('Rice bowl'));
-      expect(rasterCommand.allMatches(mixedText), hasLength(1));
+      // Receipts use bitmap rules even for ASCII. Adjacent GS v 0 bands
+      // form one logical image on printers with small receive buffers.
+      List<int> imageHeights(String text) {
+        final heights = <int>[];
+        var end = 0;
+        while (true) {
+          final start = text.indexOf(rasterCommand, end);
+          if (start < 0) return heights;
+          int word(int i) => text.codeUnitAt(i) + 256 * text.codeUnitAt(i + 1);
+          final width = word(start + 4);
+          final height = word(start + 6);
+          expect(width, greaterThan(0));
+          expect(height, greaterThan(0));
+          if (start == end && heights.isNotEmpty) {
+            heights.last += height;
+          } else {
+            heights.add(height);
+          }
+          end = start + 8 + width * height;
+          expect(end, lessThanOrEqualTo(text.length));
+        }
+      }
+
+      final rules = imageHeights(asciiText);
+      if (kitchen) {
+        expect(rules, isEmpty);
+      } else {
+        expect(rules, isNotEmpty);
+        expect(rules, everyElement(lessThan(12)));
+      }
+      final images = imageHeights(mixedText);
+      expect(images.where((height) => height < 12), orderedEquals(rules));
+      expect(images.where((height) => height >= 12), hasLength(1));
     }
   });
 
@@ -417,6 +475,11 @@ void main() {
       Get.put<OrdersController>(orders);
       Get.put<DashboardController>(_Dashboard());
       final printer = Get.put<PrinterController>(_Printer());
+      // Render the shared receipt rule on the real engine clock. The preview
+      // then uses the printer's cached strip under the widget test clock.
+      await tester.runAsync(() => printer.buildOrderPrintPreview(
+        orders._active.first, kitchen: false,
+      ));
       printer.tokenPrinterAssignments.add(
         TokenPrinterAssignment(
           tokenPrinterId: 1,

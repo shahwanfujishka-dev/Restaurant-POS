@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.os.StatFs
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -20,6 +21,21 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        MethodChannel(
+            messenger, "restaurant_pos/storage", StandardMethodCodec.INSTANCE,
+            messenger.makeBackgroundTaskQueue()
+        ).setMethodCallHandler { call, result ->
+            val path = call.arguments as? String
+            if (call.method == "availableBytes" && path != null) {
+                try {
+                    result.success(StatFs(path).availableBytes)
+                } catch (error: IllegalArgumentException) {
+                    result.success(null)
+                }
+            } else {
+                result.notImplemented()
+            }
+        }
         MethodChannel(messenger, "restaurant_pos/bluetooth")
             .setMethodCallHandler { call, result ->
                 if (call.method == "openBluetoothSettings") {

@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:developer';
 import 'dart:math' as math;
 import 'package:collection/collection.dart';
-import 'package:dio/dio.dart' show CancelToken;
+import 'package:dio/dio.dart' show CancelToken, DioException;
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -790,6 +790,15 @@ class OrdersController extends GetxController {
     }
   }
 
+  void _traceDownload(OrderModel order, String message) {
+    if (!kDebugMode) return;
+    String safe(String value) => value.isEmpty
+        ? '<empty>'
+        : value.replaceAll(RegExp(r'[^a-zA-Z0-9_./-]'), '?').split('').take(64).join();
+    debugPrint('[OrderDownload] id=${safe(order.id)} '
+        'invoice=${safe(order.invNo)} $message');
+  }
+
   Future<int> cacheActiveOrdersForHost({
     required CancelToken cancelToken,
     required void Function(int checked, int total) onProgress,
@@ -860,15 +869,34 @@ class OrdersController extends GetxController {
     }
 
     await _dbHelper.cacheServerOrders(serverOrders);
-    final rows = await _dbHelper.getActiveLocalOrders();
+    final rows = await _dbHelper.ordersForDetailDownload(activeOnly: true);
+    // Only the current order and table responses define this download.
+    // A cached invoice can be reused, so match the persisted server ID.
+    bool isListed(Map<String, dynamic> row) {
+      final id = row['server_id']?.toString();
+      return id != null && id.isNotEmpty && listedIds.contains(id);
+    }
+
     final missingDetails = rows
+        .where(isListed)
         .map(_mapJsonToOrderModel)
         .where((order) => !order.isUnsynced && order.items.isEmpty)
         .toList();
-    final downloadable = missingDetails
-        .where((order) => _isRealInvNo(order.invNo))
-        .toList();
+    bool canRequest(OrderModel order) =>
+        _isRealInvNo(order.invNo) && (int.tryParse(order.invNo) ?? 0) > 0;
+    final downloadable = missingDetails.where(canRequest).toList();
 
+    if (kDebugMode) {
+      debugPrint('[OrderDownload] cloud=${serverOrders.length} '
+          'eligibleActive=${rows.length} missing=${missingDetails.length} '
+          'downloadable=${downloadable.length}');
+      for (final order in missingDetails) {
+        final action = canRequest(order)
+            ? 'request invoice=${order.invNo}'
+            : 'skipped: missing or invalid invoice';
+        _traceDownload(order, 'listedByCloud=true $action');
+      }
+    }
     onProgress(0, downloadable.length);
     for (var index = 0; index < downloadable.length; index++) {
       if (cancelToken.isCancelled) return 0;
@@ -885,15 +913,24 @@ class OrdersController extends GetxController {
     }
     if (missingDetails.isEmpty) return 0;
 
-    final cachedRows = await _dbHelper.getActiveLocalOrders();
-    final cachedKeys = cachedRows
+    // A payment or edit during the request takes priority over the download.
+    final cachedRows = await _dbHelper.ordersForDetailDownload(activeOnly: true);
+    final stillMissing = cachedRows
+        .where(isListed)
         .map(_mapJsonToOrderModel)
-        .where((order) => order.items.isNotEmpty)
-        .map(_orderKey)
+        .where((order) => order.items.isEmpty)
+        .map((order) => order.id)
         .toSet();
-    return missingDetails
-        .where((order) => !cachedKeys.contains(_orderKey(order)))
-        .length;
+    final unresolved = missingDetails
+        .where((order) => stillMissing.contains(order.id))
+        .toList();
+    if (kDebugMode) {
+      for (final order in unresolved) {
+        _traceDownload(order, 'UNRESOLVED: no matching active order with items after retry');
+      }
+      debugPrint('[OrderDownload] unresolved=${unresolved.length}');
+    }
+    return unresolved.length;
   }
 
   Future<void> downloadAllOrders({int soldDays = 1}) async {
@@ -923,13 +960,7 @@ class OrdersController extends GetxController {
           await _dbHelper.cacheSoldOrders(r.data['data'] ?? []);
       }
 
-      final db = await _dbHelper.database;
-      final rows = await db.query(
-        'orders',
-        where:
-        "is_synced = 1 AND (payload IS NULL OR payload NOT LIKE '%sales_order_sub%')",
-        limit: 200,
-      );
+      final rows = await _dbHelper.ordersForDetailDownload(activeOnly: false);
       for (final row in rows) {
         await fetchOrderDetails(_mapJsonToOrderModel(row));
       }
@@ -1963,6 +1994,7 @@ class OrdersController extends GetxController {
     bool isCurrent() =>
         activeSnapshot == null || orders.contains(activeSnapshot);
     var fetchedCloudDetails = false;
+    var stage = 'request';
     final loadingKeys = {order.id, if (_isRealInvNo(order.invNo)) order.invNo};
     detailsFailedIds.remove(order.id);
     loadingOrderDetailsIds.addAll(loadingKeys);
@@ -2036,6 +2068,17 @@ class OrdersController extends GetxController {
           );
           if (cancelToken?.isCancelled == true || !isCurrent()) return;
 
+          stage = 'decode';
+          if (kDebugMode && downloadFromCloud) {
+            final body = response.data;
+            final data = body is Map ? body['data'] : null;
+            final preview = data is Map && data['preview'] is Map ? data['preview'] : data;
+            String count(dynamic value) => value is List ? '${value.length}' : '${value.runtimeType}';
+            _traceDownload(order, 'HTTP=${response.statusCode} data=${data.runtimeType} '
+                'preview=${preview.runtimeType} '
+                'sale_items=${count(preview is Map ? preview['sale_items'] : null)} '
+                'sales_order_sub=${count(preview is Map ? preview['sales_order_sub'] : null)}');
+          }
           if (response.statusCode == 200) {
             final data = response.data['data'];
             if (data != null) {
@@ -2091,6 +2134,7 @@ class OrdersController extends GetxController {
                             0.0)
                         .toDouble();
 
+                stage = 'cache';
                 final updated = await _dbHelper.updateOrderStatusByUuid(
                   order.id,
                   order.status.value.name,
@@ -2109,6 +2153,9 @@ class OrdersController extends GetxController {
                 );
 
                 if (!isCurrent()) return;
+                if (kDebugMode && downloadFromCloud) {
+                  _traceDownload(order, 'updatedRows=$updated fallback=${updated == 0 && !isPaid}');
+                }
                 if (updated == 0 && !isPaid) {
                   await _dbHelper.cacheServerOrders([detail]);
                 }
@@ -2118,7 +2165,14 @@ class OrdersController extends GetxController {
           }
         } catch (e) {
           if (cancelToken?.isCancelled == true) return;
-          debugPrint("fetchOrderDetails: Online API fetch fallback failed: $e");
+          if (downloadFromCloud) {
+            if (kDebugMode) {
+              final http = e is DioException ? ' type=${e.type.name} HTTP=${e.response?.statusCode}' : '';
+              _traceDownload(order, 'failed stage=$stage error=${e.runtimeType}$http');
+            }
+          } else {
+            debugPrint("fetchOrderDetails: Online API fetch fallback failed: $e");
+          }
         }
       }
 

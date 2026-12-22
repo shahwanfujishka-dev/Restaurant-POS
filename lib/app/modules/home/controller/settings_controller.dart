@@ -49,6 +49,14 @@ class SettingsController extends GetxController {
   final pendingCount = 0.obs;
   final recoveredSalesCount = 0.obs;
   final isSyncingOrders = false.obs;
+  DateTime? get lastSuccessfulLiveSync => _syncService.lastSuccessfulLiveSync;
+  bool get uploadPaused => _syncService.uploadPaused.value;
+  String pausedUploadMessage(int count) => (_syncService.uploadTimedOut
+          ? 'settings_upload_unconfirmed'
+          : 'settings_upload_retry')
+      .trParams({'count': '$count'});
+  ({String stage, int done, int total})? get orderProgress =>
+      _syncService.orderProgress.value;
   final requireOrderPrinting = DeviceConfig.requireOrderPrinting.obs;
 
   Future<void> setRequireOrderPrinting(bool value) async {
@@ -927,6 +935,14 @@ class SettingsController extends GetxController {
     try {
       await _syncService.syncPendingOrders();
       await refreshPendingCount();
+      if (uploadPaused && pendingCount.value > 0) {
+        showSafeSnackbar(
+          'settings_upload_paused'.tr,
+          pausedUploadMessage(pendingCount.value),
+          duration: const Duration(seconds: 6),
+        );
+        return;
+      }
       _refreshControllers();
       if (recoveredSalesCount.value > 0) {
         showSafeSnackbar(

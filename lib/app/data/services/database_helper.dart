@@ -1,15 +1,18 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:get_storage/get_storage.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart' as mobile_sqflite;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+part 'backup_support.dart';
+part 'backup_health.dart';
 
 class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
@@ -269,6 +272,11 @@ class DatabaseHelper {
   }
 
   Future<void>? _pendingSaleBackup;
+  bool _saleBackupNeedsRetry = false;
+  final backupHealth = BackupHealth();
+  bool _slotsChecked = false;
+  String? _repairSlot;
+  final _interruptedBackups = <Directory>[];
 
   Future<void> _backupCommittedSale() {
     if (_isMasterStaging || _inspectPlaintextDatabase) return Future.value();
@@ -290,6 +298,7 @@ class DatabaseHelper {
     } catch (error, stackTrace) {
       // The sale has already committed. A backup failure must not trigger a retry
       // of the sale itself.
+      _saleBackupNeedsRetry = true;
       log('Backup after saving a local sale failed', error: error, stackTrace: stackTrace);
     }
   }
@@ -327,31 +336,63 @@ class DatabaseHelper {
   }
 
   Future<void> _backupLocalDatabase({required bool force}) async {
+    try {
+      await _publishRecoveryBackup(force: force);
+    } catch (error) {
+      _saleBackupNeedsRetry = true;
+      backupHealth._failure(error);
+      rethrow;
+    }
+  }
+
+  Future<void> _publishRecoveryBackup({required bool force}) async {
     final source = await database;
     final path = source.path;
     final directory = Directory(_recoveryBackupDirectory(path));
     final first = File(join(directory.path, '${basename(path)}.backup-1'));
     final second = File(join(directory.path, '${basename(path)}.backup-2'));
+    await backupHealth._measure(path);
+    if (!_slotsChecked) {
+      await _inspectBackupSlots(directory, [first, second]);
+      // A crash can occur after commit but before a temp directory is made.
+      final last = backupHealth.lastVerified;
+      if (last != null) {
+        for (final file in [File(path), File('$path-wal')]) {
+          final stat = await file.stat();
+          if (stat.type == FileSystemEntityType.file && stat.modified.isAfter(last)) {
+            _saleBackupNeedsRetry = true;
+          }
+        }
+      }
+    }
     final firstStat = await first.stat();
     final secondStat = await second.stat();
     final firstIsOlder = firstStat.type == FileSystemEntityType.notFound ||
         (secondStat.type != FileSystemEntityType.notFound &&
             firstStat.modified.isBefore(secondStat.modified));
-    final destination = firstIsOlder ? first : second;
+    final destination = _repairSlot == null
+        ? (firstIsOlder ? first : second)
+        : File(_repairSlot!);
     final newest = firstIsOlder ? secondStat : firstStat;
     if (!force &&
+        !_saleBackupNeedsRetry &&
         newest.type == FileSystemEntityType.file &&
         DateTime.now().difference(newest.modified) < _backupInterval) {
       return;
     }
 
+    backupHealth._checkReserve(estimatedBytes: await File(path).length());
     final key = await _loadOrCreateEncryptionKey(path);
     await directory.create(recursive: true);
     final temporaryDirectory = await directory.createTemp('.pos-backup-');
     try {
       final snapshot = join(temporaryDirectory.path, 'snapshot.db');
       await _exportVerifiedSnapshot(path, key, snapshot, liveDatabase: source);
-      await File(snapshot).rename(destination.path);
+      final saved = await File(snapshot).rename(destination.path);
+      _repairSlot = null;
+      _saleBackupNeedsRetry = false;
+      backupHealth._verified(await saved.lastModified());
+      await _discardInterruptedBackups();
     } finally {
       await temporaryDirectory.delete(recursive: true);
     }
@@ -376,13 +417,19 @@ class DatabaseHelper {
     if (openingMinutes < 0 || openingMinutes >= 24 * 60) {
       throw ArgumentError.value(openingMinutes, 'openingMinutes');
     }
-    await _runBackupOperation(
-      () => _archiveCompletedOrderDays(
-        openingMinutes: openingMinutes,
-        now: now,
-        useTestWindows: kDebugMode && debugFiveMinuteWindows,
-      ),
-    );
+    try {
+      await _runBackupOperation(
+        () => _archiveCompletedOrderDays(
+          openingMinutes: openingMinutes,
+          now: now,
+          useTestWindows: kDebugMode && debugFiveMinuteWindows,
+        ),
+      );
+      backupHealth._archiveComplete();
+    } catch (error) {
+      backupHealth._failure(error, archive: true);
+      rethrow;
+    }
   }
 
   Future<void> _archiveCompletedOrderDays({
@@ -461,6 +508,8 @@ class DatabaseHelper {
             : 'orders-${archivedPeriod}_open-$openingMinutes.db';
         final destination = File(join(directory.path, fileName));
         if (await destination.exists()) continue;
+        await backupHealth._measure(path);
+        backupHealth._checkReserve();
         final temporary = await directory.createTemp('.pending-');
         try {
           final snapshot = join(temporary.path, 'orders.db');
@@ -509,6 +558,10 @@ class DatabaseHelper {
                   opening_minutes INTEGER NOT NULL,
                   exported_at_utc TEXT NOT NULL
                 )
+              ''');
+              await txn.execute('''
+                CREATE TABLE daily_archive.support_owner AS
+                SELECT value FROM main.app_settings WHERE key = 'master_sync_user_id'
               ''');
               await txn.rawInsert(
                 'INSERT INTO daily_archive.archive_metadata VALUES (?, ?, ?, ?)',
@@ -646,6 +699,11 @@ class DatabaseHelper {
   Future<void> verifyStartupDatabase() async {
     await rollbackInterruptedRecovery();
     await _verifyActiveDatabase();
+    // Inspect backup slots on the first queued check after startup. A failed
+    // backup must never send an otherwise usable database into recovery mode.
+    _slotsChecked = false;
+    _repairSlot = null;
+    _interruptedBackups.clear();
   }
 
   Future<void> _verifyActiveDatabase() async {
@@ -2405,6 +2463,31 @@ CREATE TABLE orders (
     });
   }
 
+  // A local payment can still be queued after the order itself was uploaded.
+  // Recheck at write time because a payment may arrive during a cloud request.
+  static const _canRefreshOrder = '''
+    is_synced = 1 AND hub_synced = 1 AND NOT EXISTS (
+      SELECT 1 FROM payments p
+      WHERE p.order_uuid IN (orders.uuid, orders.server_id)
+        AND p.is_synced IS NOT 1
+    )
+  ''';
+
+  Future<List<Map<String, dynamic>>> ordersForDetailDownload({
+    required bool activeOnly,
+  }) async {
+    final db = await database;
+    final filter = activeOnly
+        ? "status NOT IN ('paid', 'cancelled')"
+        : "(payload IS NULL OR payload NOT LIKE '%sales_order_sub%')";
+    return db.query(
+      'orders',
+      where: '($_canRefreshOrder) AND $filter',
+      limit: activeOnly ? null : 200,
+      orderBy: activeOnly ? 'created_at DESC' : null,
+    );
+  }
+
   Future<void> cacheServerOrders(
     List<dynamic> serverOrders, {
     bool isSold = false,
@@ -2503,7 +2586,12 @@ CREATE TABLE orders (
             }
           }
 
-          await txn.update('orders', toWrite, where: 'uuid = ?', whereArgs: [row['uuid']]);
+          await txn.update(
+            'orders',
+            toWrite,
+            where: 'uuid = ? AND $_canRefreshOrder',
+            whereArgs: [row['uuid']],
+          );
         } else {
           await txn.insert('orders', {
             ...values,
@@ -2538,13 +2626,7 @@ CREATE TABLE orders (
         'orders',
         columns: ['uuid', 'server_id'],
         where: """
-          is_synced = 1 AND hub_synced = 1
-          AND status NOT IN ('paid','cancelled')
-          AND NOT EXISTS (
-            SELECT 1 FROM payments p
-            WHERE p.is_synced = 0
-              AND p.order_uuid IN (orders.uuid, orders.server_id)
-          )
+          $_canRefreshOrder AND status NOT IN ('paid','cancelled')
         """,
       );
       for (final row in rows) {
@@ -2633,11 +2715,7 @@ CREATE TABLE orders (
         ? ''
         : " AND COALESCE(status, '') != 'paid'";
     final cacheGuard = refreshingCache
-        ? '''$paidGuard AND is_synced = 1 AND hub_synced = 1 AND NOT EXISTS (
-              SELECT 1 FROM payments p
-              WHERE p.is_synced = 0
-                AND p.order_uuid IN (orders.uuid, orders.server_id)
-            )'''
+        ? '$paidGuard AND $_canRefreshOrder'
         : '';
     final Map<String, dynamic> values = {'status': status};
     if (isSynced != null) values['is_synced'] = isSynced;
@@ -2695,7 +2773,7 @@ CREATE TABLE orders (
       await _insertOrderItems(txn, uuid, items);
       return (order: saved, created: true);
     });
-    if (result.created) unawaited(_backupCommittedSale());
+    if (result.created) await _backupCommittedSale();
     return result;
   }
 
@@ -2768,7 +2846,7 @@ CREATE TABLE orders (
       );
       await _insertOrderItems(txn, targetUuid, itemValues);
     });
-    unawaited(_backupCommittedSale());
+    await _backupCommittedSale();
   }
 
   static const _heldOrderCancellationPrefix = 'held_order_cancelled:';
@@ -3902,7 +3980,7 @@ CREATE TABLE orders (
             await txn.update(
               'orders',
               values,
-              where: 'uuid = ?',
+              where: 'uuid = ? AND $_canRefreshOrder',
               whereArgs: [row['uuid']],
             );
           }

@@ -29,7 +29,11 @@ void main() {
       ),
     );
     expect(submissions.where((result) => result.created), hasLength(1));
-    final initialSnapshot = (await storage.findRecoverySnapshots()).single;
+    // Inspect the filesystem directly. findRecoverySnapshots waits for queued
+    // writes and would hide a premature return from createHostOrder.
+    final recovery = Directory(await storage.recoveryBackupDirectoryPath());
+    final initialSnapshot = File(join(recovery.path, 'pos_app.db.backup-1'));
+    expect(await initialSnapshot.exists(), isTrue);
     expect((await storage.verifyRecoverySnapshot(initialSnapshot)).orders, 1);
     expect(
       submissions.map((result) => result.order['offline_seq']).toSet(),
@@ -53,6 +57,9 @@ void main() {
       '1',
     );
 
+    // Simulate an unavailable backup directory without touching the live DB.
+    final parked = await recovery.rename(join(directory.path, 'parked'));
+    final blocker = await File(recovery.path).create();
     await storage.saveOrderOffline({
       'uuid': 'ORD-local',
       'server_id': '42',
@@ -62,6 +69,17 @@ void main() {
     }, [
       {'product_id': '7', 'quantity': 2},
     ]);
+    expect(await db.query('orders'), hasLength(1));
+    expect((await db.query('orders')).single['status'], 'pending');
+    await blocker.delete();
+    await parked.rename(recovery.path);
+    // A recent snapshot must not suppress the retry after a failed backup.
+    final retrySnapshot = File(join(recovery.path, 'pos_app.db.backup-2'));
+    expect(await retrySnapshot.exists(), isFalse);
+    await storage.backupLocalDatabase();
+    expect(await retrySnapshot.exists(), isTrue);
+    expect((await storage.verifyRecoverySnapshot(retrySnapshot)).orders, 1);
+
     await storage.saveOrderOffline({
       'uuid': '42',
       'server_id': '42',
@@ -71,6 +89,7 @@ void main() {
     }, [
       {'product_id': '7', 'quantity': 3},
     ]);
+    expect(await recovery.list().length, 2);
     final uploading = (await storage.getUnsyncedOrders()).single;
     expect(uploading['uuid'], 'ORD-local');
 

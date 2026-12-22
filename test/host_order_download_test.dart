@@ -27,6 +27,9 @@ class _TablesWithoutPolling extends TablesController {
 
 class _CloudWithTableOrder extends ApiService {
   bool offline = false;
+  bool includeTableOrder = true;
+  bool emptyDetails = false;
+  Future<void> Function()? onDetailRequest;
   int orderProductId = 7;
   int? orderVersion;
   List<Map<String, dynamic>> activeOrders = [];
@@ -44,6 +47,7 @@ class _CloudWithTableOrder extends ApiService {
     requests.add(path);
     if (path == ApiEndpoints.getOrderDetails) {
       detailRequests.add(data['sales_odr_inv_no']);
+      await onDetailRequest?.call();
     }
     if (offline) throw const SocketException('Offline');
 
@@ -61,7 +65,7 @@ class _CloudWithTableOrder extends ApiService {
               'rt_seat_count': 4,
               'rt_avl_seat': 2,
               'processing_table': [
-                {
+                if (includeTableOrder) {
                   'sales_odr_id': 42,
                   'sales_odr_inv_no': 6139,
                   'sales_odr_pos_status': 1,
@@ -81,7 +85,7 @@ class _CloudWithTableOrder extends ApiService {
           'sales_odr_agent_ledger_id': 365,
           'agent': {'ledger_id': 365, 'ledger_name': 'caption1'},
           'sales_order_sub': [
-            {
+            if (!emptyDetails) {
               'sales_ord_sub_id': 1,
               'sales_ord_sub_prod_id': orderProductId,
               'sales_ord_sub_qty': 1,
@@ -129,7 +133,77 @@ void main() {
     Get.put<ApiService>(cloud);
     final tables = Get.put<TablesController>(_TablesWithoutPolling());
     final orders = OrdersController();
+    // Synced local rows absent from both cloud lists must never be retried.
+    for (final id in ['1018', '1006']) {
+      await db.insert('orders', {
+        'uuid': 'cached-$id',
+        'server_id': id,
+        'inv_no': id,
+        'status': 'pending',
+        'is_synced': 1,
+        'payload': '{"sales_order_sub":[]}',
+      });
+    }
+    await db.insert('payments', {
+      'order_uuid': 'cached-1018',
+      'amount': 35.0,
+      'is_synced': 0,
+    });
     final progress = <(int, int)>[];
+    cloud.includeTableOrder = false;
+    expect(await orders.cacheActiveOrdersForHost(
+      cancelToken: CancelToken(),
+      onProgress: (checked, total) => progress.add((checked, total)),
+    ), 0);
+    expect(progress, [(0, 0)]);
+    expect(cloud.detailRequests, isEmpty);
+
+    // Both UUID and server-ID payment links protect an otherwise synced order.
+    await db.insert('payments', {
+      'order_uuid': '1006',
+      'amount': 12.0,
+      'is_synced': 0,
+    });
+    cloud.activeOrders = [
+      for (final id in [1018, 1006])
+        {
+          'sales_odr_id': id,
+          'sales_odr_inv_no': id,
+          'sales_odr_total': 999,
+          'sales_odr_pos_status': 2,
+        },
+    ];
+    final protectedOrders = await db.query('orders', orderBy: 'uuid');
+    final protectedPayments = await db.query('payments', orderBy: 'id');
+    await DatabaseHelper.instance.cacheSoldOrders(cloud.activeOrders);
+    expect(await db.query('orders', orderBy: 'uuid'), protectedOrders);
+
+    // A currently listed table order with no returned items still needs a warning.
+    cloud.includeTableOrder = true;
+    cloud.emptyDetails = true;
+    expect(await orders.cacheActiveOrdersForHost(
+      cancelToken: CancelToken(),
+      onProgress: (_, _) {},
+    ), 1);
+    expect(cloud.detailRequests, [6139]);
+    cloud.emptyDetails = false;
+    cloud.detailRequests.clear();
+    // A payment arrives between selection and the response. Both the detail
+    // update and its fallback must leave this order untouched.
+    final before = await db.query('orders', where: "server_id = '42'");
+    cloud.onDetailRequest = () async {
+      await db.insert('payments', {'order_uuid': '42', 'amount': 12, 'is_synced': 0});
+    };
+    expect(await orders.cacheActiveOrdersForHost(
+      cancelToken: CancelToken(),
+      onProgress: (_, _) {},
+    ), 0);
+    expect(cloud.detailRequests, [6139]);
+    expect(await db.query('orders', where: "server_id = '42'"), before);
+    cloud.onDetailRequest = null;
+    await db.update('payments', {'is_synced': 1}, where: "order_uuid = '42'");
+    cloud.detailRequests.clear();
+    progress.clear();
     final missing = await orders.cacheActiveOrdersForHost(
       cancelToken: CancelToken(),
       onProgress: (checked, total) => progress.add((checked, total)),
@@ -138,6 +212,20 @@ void main() {
     expect(missing, 0);
     expect(progress, [(0, 1), (1, 1)]);
     expect(cloud.detailRequests, [6139]);
+    final stale = await db.query('orders', where: "uuid IN ('cached-1018', 'cached-1006')");
+    expect(stale, hasLength(2));
+    for (final row in stale) {
+      expect(row['status'], 'pending');
+      expect(row['payload'], '{"sales_order_sub":[]}');
+    }
+    expect(await db.query('orders', where: "server_id != '42'", orderBy: 'uuid'),
+        protectedOrders);
+    expect(await db.query('payments', where: "order_uuid != '42'", orderBy: 'id'),
+        protectedPayments);
+    cloud.activeOrders = [];
+    // Remove only test fixtures before exercising the single-order hub flow.
+    await db.delete('payments', where: "order_uuid IN ('cached-1018', '1006', '42')");
+    await db.delete('orders', where: "uuid IN ('cached-1018', 'cached-1006')");
     final hubResult = await LocalHubOrderService.instance.getOrderDetails('42');
     expect(hubResult['success'], isTrue);
     final row = hubResult['data'] as Map<String, dynamic>;

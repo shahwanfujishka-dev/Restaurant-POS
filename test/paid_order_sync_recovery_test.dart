@@ -96,6 +96,7 @@ void main() {
     DatabaseHelper.configureDatabasesDirectory(directory.path);
     await GetStorage.init();
     await GetStorage().write('user_profile', {'usr_id': 7});
+    await GetStorage().write('usr_id', 7);
     final storage = DatabaseHelper.instance;
     final db = await storage.database;
     addTearDown(() async {
@@ -187,11 +188,20 @@ void main() {
     expect(await switchOnline(), OnlineSwitchResult.pending);
     expect(DeviceConfig.isLocal, isTrue);
     expect(api.updates, hasLength(1));
+    expect(sync.lastSuccessfulLiveSync, isNull);
     api.soldOrderVisible = true;
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(DeviceConfig.isOnline, isTrue);
     expect(api.creates, hasLength(2));
     expect(api.updates, hasLength(1));
+    final completed = sync.lastSuccessfulLiveSync;
+    expect(completed, isNotNull);
+    expect(SyncService().lastSuccessfulLiveSync, completed);
+    await sync.syncPendingOrders();
+    expect(sync.lastSuccessfulLiveSync, completed);
+    await GetStorage().write('usr_id', 8);
+    expect(sync.lastSuccessfulLiveSync, isNull);
+    await GetStorage().write('usr_id', 7);
     final savedOrder = (await db.query('orders')).single;
     expect(savedOrder['status'], 'paid');
     expect(savedOrder['table_id'], 1);
@@ -214,11 +224,13 @@ void main() {
     });
     await DeviceConfig.setOperationMode(OperationMode.local);
     api.failNextUpdate = true;
-    expect(await switchOnline(), OnlineSwitchResult.pending);
+    expect(await switchOnline(), OnlineSwitchResult.offline);
     expect(DeviceConfig.isLocal, isTrue);
 
     expect((await storage.getUnsyncedOrders()).single['uuid'], uuid);
-    expect(sync.orderSyncIssues[uuid]?.reason, contains('connectionTimeout'));
+    expect(sync.uploadPaused.value, isTrue);
+    expect(sync.orderSyncIssues.containsKey(uuid), isFalse);
+    expect(sync.lastSuccessfulLiveSync, completed);
 
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(DeviceConfig.isOnline, isTrue);
