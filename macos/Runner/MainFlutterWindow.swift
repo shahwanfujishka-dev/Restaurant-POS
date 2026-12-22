@@ -210,7 +210,7 @@ private final class MacBluetoothPrinter: NSObject, CBCentralManagerDelegate, CBP
       let denied = central.state == .unauthorized
       if operation != nil {
         fail(denied ? "permission_denied" : "bluetooth_off",
-          denied ? "Allow Bluetooth access for Restaurant POS in macOS settings."
+          denied ? "Allow Bluetooth access for FujiDine in macOS settings."
             : "Bluetooth is unavailable on this Mac. Check that it is turned on.")
       } else {
         peripheral = nil

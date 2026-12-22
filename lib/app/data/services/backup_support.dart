@@ -88,7 +88,7 @@ extension BackupSupport on DatabaseHelper {
         final password = base64Url.encode(List.generate(18, (_) => random.nextInt(256)));
         final folder = await cache.createTemp('pos-support-');
         final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
-        final file = File(join(folder.path, 'BQuick-Sync-$stamp.db'));
+        final file = File(join(folder.path, 'FujiDine-Sync-$stamp.db'));
         try {
           Future<Database> open(bool readOnly) => databaseFactoryFfi.openDatabase(
             file.path,

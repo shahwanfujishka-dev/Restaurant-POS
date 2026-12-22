@@ -307,7 +307,7 @@ class AppTranslations extends Translations {
       'please_wait': 'Please wait',
 
       // Auth
-      'app_name': 'Restaurant POS',
+      'app_name': 'FujiDine',
       'welcome_back': 'Welcome Back!',
       'login_to_account': 'Login to your account',
       'username': 'Username',
@@ -1110,7 +1110,7 @@ class AppTranslations extends Translations {
       'warning': 'تحذير',
       'please_wait': 'يرجى الانتظار',
 
-      'app_name': 'نظام إدارة المطاعم',
+      'app_name': 'FujiDine',
       'welcome_back': 'مرحباً بعودتك!',
       'login_to_account': 'تسجيل الدخول إلى حسابك',
       'username': 'اسم المستخدم',
