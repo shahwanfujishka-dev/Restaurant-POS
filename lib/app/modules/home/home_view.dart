@@ -184,7 +184,7 @@ class _HomeViewState extends State<HomeView> {
                   padding: const EdgeInsetsDirectional.only(end: 8),
                   child: Center(
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 172),
+                      constraints: BoxConstraints(maxWidth: math.min(360.0, viewport.maxWidth * .48)),
                       child: mode,
                     ),
                   ),
@@ -223,19 +223,9 @@ class _HomeViewState extends State<HomeView> {
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         child: Row(
                           children: [
-                            const Expanded(
-                              child: Align(
-                                alignment: AlignmentDirectional.centerStart,
-                                child: _OperationStatus(showLabel: true),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Flexible(
-                              child: Align(
-                                alignment: AlignmentDirectional.centerEnd,
-                                child: mode,
-                              ),
-                            ),
+                            const _OperationStatus(showLabel: false),
+                            const SizedBox(width: 8),
+                            Expanded(child: mode),
                           ],
                         ),
                       ),
@@ -392,31 +382,53 @@ class _OrderModeControl extends StatelessWidget {
   Widget build(BuildContext context) {
     final accent = posNavigationAccent(context);
     final canChange = onSelected != null && available.length > 1;
-    final pill = _ToolbarPill(
-      label: type.displayName,
-      icon: _orderIcon(type),
-      color: accent,
-      dropdown: canChange,
-    );
-    if (!canChange) return pill;
-
-    return PopupMenuButton<OrderType>(
-      tooltip: 'change_order_type'.tr,
-      initialValue: type,
-      position: PopupMenuPosition.under,
-      onSelected: (value) {
-        if (value != type) onSelected?.call(value);
-      },
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      itemBuilder: (context) => [
-        for (final option in available)
-          CheckedPopupMenuItem(
-            value: option,
-            checked: option == type,
-            child: Text(option.displayName),
-          ),
-      ],
-      child: pill,
+    if (available.length == 1) {
+      return _ToolbarPill(label: type.displayName, icon: _orderIcon(type), color: accent);
+    }
+    final colors = AppColors.of(context);
+    return Material(
+      color: colors.bg,
+      borderRadius: BorderRadius.circular(12),
+      child: Row(
+        children: [
+          for (final option in available)
+            Expanded(
+              child: Semantics(
+                selected: option == type,
+                button: true,
+                child: InkWell(
+                  key: ValueKey(option),
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: canChange && option != type
+                      ? () => onSelected!(option)
+                      : null,
+                  child: Ink(
+                    height: 48,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(
+                      color: option == type ? accent.withValues(alpha: .18) : null,
+                      borderRadius: BorderRadius.circular(10),
+                      border: option == type ? Border.all(color: accent) : null,
+                    ),
+                    child: Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(option.displayName,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: option == type ? accent : canChange ? colors.text : colors.subtext,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -483,20 +495,18 @@ class _ToolbarPill extends StatelessWidget {
     required this.label,
     required this.icon,
     required this.color,
-    this.dropdown = false,
     this.iconOnly = false,
   });
 
   final String label;
   final IconData icon;
   final Color color;
-  final bool dropdown;
   final bool iconOnly;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      constraints: BoxConstraints(minHeight: dropdown ? 48 : 34),
+      constraints: const BoxConstraints(minHeight: 34),
       padding: EdgeInsets.symmetric(horizontal: iconOnly ? 8 : 10, vertical: 6),
       decoration: BoxDecoration(
         color: color.withValues(alpha: .09),
@@ -522,8 +532,6 @@ class _ToolbarPill extends StatelessWidget {
               ),
             ),
           ],
-          if (dropdown)
-            Icon(Icons.keyboard_arrow_down_rounded, color: color, size: 17),
         ],
       ),
     );

@@ -268,9 +268,18 @@ class DatabaseHelper {
   /// Publishes a verified, independent SQLCipher snapshot in one of two slots.
   Future<void> backupLocalDatabase({bool force = false}) async {
     if (_isMasterStaging || _inspectPlaintextDatabase) return;
-    await _runBackupOperation(() => _backupLocalDatabase(force: force));
+    if (force) {
+      await _runBackupOperation(() => _backupLocalDatabase(force: true));
+      return;
+    }
+    // A scheduled check can share an existing check. Never coalesce forced
+    // snapshots or change the after-sale backup queue.
+    await (_scheduledBackup ??= _runBackupOperation(
+      () => _backupLocalDatabase(force: false),
+    ).whenComplete(() => _scheduledBackup = null));
   }
 
+  Future<void>? _scheduledBackup;
   Future<void>? _pendingSaleBackup;
   bool _saleBackupNeedsRetry = false;
   final backupHealth = BackupHealth();
@@ -1491,6 +1500,13 @@ class DatabaseHelper {
     if (!cols.contains('updated_at')) {
       await db.execute('ALTER TABLE orders ADD COLUMN updated_at TEXT');
     }
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS orders_inv_no_idx ON orders(inv_no)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS orders_status_created_idx ON orders(status, created_at)',
+    );
     await db.execute(
       'CREATE INDEX IF NOT EXISTS orders_server_id_idx ON orders(server_id)',
     );
@@ -1501,6 +1517,23 @@ class DatabaseHelper {
       'CREATE INDEX IF NOT EXISTS payments_order_uuid_created_at_idx '
       'ON payments(order_uuid, created_at)',
     );
+    await db.transaction((txn) async {
+      if (!cols.contains('paid_at')) {
+        await txn.execute('ALTER TABLE orders ADD COLUMN paid_at TEXT');
+        // Older cashiers recorded settlement time on payments only.
+        await txn.execute("""
+          UPDATE orders SET paid_at = (
+            SELECT p.created_at FROM payments p
+            WHERE p.order_uuid IN (orders.uuid, orders.server_id)
+              AND julianday(p.created_at) IS NOT NULL
+            ORDER BY julianday(p.created_at) DESC, p.id DESC LIMIT 1
+          ) WHERE status = 'paid'
+        """);
+      }
+      await txn.execute('CREATE INDEX IF NOT EXISTS orders_settled_time_idx '
+          "ON orders(($paidWallTime), local_id) WHERE status = 'paid'");
+      await txn.execute('DROP INDEX IF EXISTS orders_paid_time_idx');
+    });
   }
 
   Future<void> mergeTokenPrinterAssignments(
@@ -2212,6 +2245,7 @@ CREATE TABLE orders (
       final uuid = row['uuid'];
       final values = <String, Object?>{
         'status': 'paid',
+        'paid_at': payment['created_at'] ?? DateTime.now().toIso8601String(),
         'total_amount': payment['amount'],
         'updated_at': DateTime.now().toIso8601String(),
       };
@@ -2322,6 +2356,82 @@ CREATE TABLE orders (
   Future<List<Map<String, dynamic>>> getAllLocalOrders() async {
     final db = await instance.database;
     return await db.query('orders', orderBy: 'created_at DESC');
+  }
+
+  Future<List<Map<String, Object?>>> paidIdentities(Iterable<String> keys) async {
+    final db = await database;
+    final values = keys.where((key) => key.isNotEmpty).toSet().toList();
+    final result = <Map<String, Object?>>[];
+    for (var i = 0; i < values.length; i += 300) {
+      final chunk = values.sublist(i, math.min(i + 300, values.length));
+      final bind = List.filled(chunk.length, '?').join(',');
+      result.addAll(await db.rawQuery("""
+        SELECT uuid, server_id, inv_no FROM orders
+        WHERE status = 'paid' AND
+          (uuid IN ($bind) OR server_id IN ($bind) OR inv_no IN ($bind))
+      """, [...chunk, ...chunk, ...chunk]));
+    }
+    return result;
+  }
+
+  static const paidPageSize = 50;
+  static const paidLocalTime = "COALESCE(($paidWallTime), "
+      "strftime('%Y-%m-%dT%H:%M:%f',$_saleDate,'localtime'))";
+
+  // Index wall-clock timestamps without baking the device's timezone into
+  // the database. Zoned timestamps share a separate NULL bucket.
+  static const _saleDate = "COALESCE(NULLIF(paid_at, ''), created_at)";
+  static const paidWallTime = """
+    CASE WHEN upper(substr($_saleDate,-1)) = 'Z'
+      OR instr(substr($_saleDate,12), '+') > 0
+      OR instr(substr($_saleDate,12), '-') > 0 THEN NULL
+    ELSE replace(substr($_saleDate,1,19),' ','T') || '.' ||
+      substr(substr($_saleDate,21,6) || '000000',1,6) END
+  """;
+
+  Future<List<Map<String, dynamic>>> paidPage({
+    required DateTime start,
+    required DateTime end,
+    String search = '',
+    String? beforeTime,
+    int? beforeId,
+  }) async {
+    final db = await database;
+    final query = search.trim().toLowerCase();
+    final args = <Object?>[];
+    String segment(String time, String predicate) {
+      args.addAll([
+        start.toIso8601String().padRight(26, '0'),
+        end.toIso8601String().padRight(26, '0'),
+        if (beforeTime != null) ...[beforeTime, beforeId],
+        if (query.isNotEmpty) query,
+      ]);
+      return """
+        SELECT local_id, $time AS paid_time FROM orders INDEXED BY orders_settled_time_idx
+        WHERE status = 'paid' AND $predicate
+          AND ($time) >= ? AND ($time) < ?
+          ${beforeTime == null ? '' : 'AND (($time), local_id) < (?, ?)'}
+          ${query.isEmpty ? '' : '''
+          AND instr(lower(coalesce(inv_no,'') || ' ' || coalesce(branch_inv,'') ||
+            ' ' || coalesce(server_id,uuid,'') || ' ' || coalesce(customer_name,'') ||
+            ' ' || coalesce(payload,'')), ?) > 0'''}
+        ORDER BY paid_time DESC, local_id DESC LIMIT $paidPageSize
+      """;
+    }
+
+    final local = segment(paidWallTime, '1');
+    final zoned = segment(
+      "strftime('%Y-%m-%dT%H:%M:%f',$_saleDate,'localtime') || '000'",
+      '($paidWallTime) IS NULL',
+    );
+    return db.rawQuery("""
+      WITH local_rows AS ($local), zoned_rows AS ($zoned), page AS (
+        SELECT * FROM local_rows UNION ALL SELECT * FROM zoned_rows
+        ORDER BY paid_time DESC, local_id DESC LIMIT $paidPageSize
+      )
+      SELECT o.*, page.paid_time FROM page JOIN orders o USING(local_id)
+      ORDER BY page.paid_time DESC, page.local_id DESC
+    """, args);
   }
 
   Future<List<Map<String, dynamic>>> getOrdersByStatus(
@@ -2437,7 +2547,8 @@ CREATE TABLE orders (
         'status': 'paid',
         'is_synced': 1,
         'hub_synced': 1,
-        'created_at': createdAt,
+        if (rows.isEmpty) 'created_at': createdAt,
+        'paid_at': DateTime.now().toIso8601String(),
         'updated_at': DateTime.now().toIso8601String(),
         'payload': jsonEncode(preview),
       };
@@ -2817,7 +2928,8 @@ CREATE TABLE orders (
       if (existing.isNotEmpty) {
         targetUuid = existing.first['uuid'];
         orderValues['uuid'] = targetUuid;
-        orderValues.remove('created_at'); // keep creation time
+        orderValues.remove('created_at');
+        if (orderValues['status'] == 'paid') orderValues['paid_at'] = nowIso;
         orderValues['updated_at'] =
             nowIso; // every edit/settle moves it to "latest"
         await txn.update(
@@ -3919,7 +4031,111 @@ CREATE TABLE orders (
   }
 
   // In DatabaseHelper.dart
-  Future<void> cacheSoldOrders(List<dynamic> orders) async {
+  /// Current business day plus nine earlier days, in local calendar time.
+  static DateTime paidHistoryStart(DateTime now, int openingMinutes) {
+    RangeError.checkValueInInterval(openingMinutes, 0, 1439);
+    final local = now.toLocal();
+    final today = DateTime(local.year, local.month, local.day, 0, openingMinutes);
+    return DateTime(local.year, local.month,
+        local.day - (local.isBefore(today) ? 10 : 9), 0, openingMinutes);
+  }
+
+  static DateTime get currentPaidHistoryStart => paidHistoryStart(
+    DateTime.now(), GetStorage().read<int>('opening_time_minutes') ?? 0,
+  );
+
+  static DateTime? _saleTime(Object? value) {
+    if (value is! String || value.length < 10) return null;
+    final parsed = DateTime.tryParse(value);
+    // DateTime.parse normalizes invalid dates such as February 31.
+    final day = DateTime.tryParse(value.substring(0, 10));
+    if (parsed == null || day == null ||
+        day.toIso8601String().substring(0, 10) != value.substring(0, 10)) {
+      return null;
+    }
+    return parsed.toLocal();
+  }
+
+  /// Only acknowledged paid sales are eligible. Check and delete under the
+  /// same write lock, including legacy databases without cascading deletes.
+  Future<int> prunePaidHistory({
+    required DateTime now,
+    required int openingMinutes,
+    bool Function()? cancelled,
+  }) async {
+    if (_isMasterStaging) return 0;
+    final cutoff = paidHistoryStart(now, openingMinutes);
+    final db = await database;
+    // Broad index bound for UTC/offset dates. Verify exact local time below.
+    final upper = DateTime(cutoff.year, cutoff.month, cutoff.day + 2).toIso8601String();
+    var afterDate = '';
+    var afterId = 0;
+    var removed = 0;
+    while (true) {
+      if (cancelled?.call() == true) return removed;
+      final more = await db.transaction((txn) async {
+        if (cancelled?.call() == true) return false;
+        final rows = await txn.rawQuery('''
+          SELECT local_id, uuid, server_id, created_at, paid_at FROM orders
+          WHERE status = 'paid' AND created_at < ?
+            AND (created_at, local_id) > (?, ?) AND $_canRefreshOrder
+            AND length(trim(uuid)) > 0
+            AND server_id = CAST(CAST(server_id AS INTEGER) AS TEXT)
+            AND CAST(server_id AS INTEGER) > 0
+            AND NOT EXISTS (
+              SELECT 1 FROM orders other
+              WHERE other.local_id != orders.local_id
+                AND (other.uuid IN (orders.uuid, orders.server_id)
+                  OR other.server_id IN (orders.uuid, orders.server_id))
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM app_settings s
+              WHERE s.key IN ('$_recoveryHoldPrefix' || orders.uuid,
+                              '$_recoveryHoldPrefix' || orders.server_id)
+                 OR (s.key IN ('sync_step1_' || orders.uuid, 'sync_step1_' || orders.server_id)
+                     AND s.value IS NOT '')
+            )
+          ORDER BY created_at, local_id LIMIT 200
+        ''', [upper, afterDate, afterId]);
+        if (rows.isEmpty) return false;
+        afterDate = rows.last['created_at'] as String;
+        afterId = rows.last['local_id'] as int;
+        final candidates = rows.where((row) =>
+            _saleTime(row['created_at'])?.isBefore(cutoff) == true &&
+            (row['paid_at'] == null ||
+             _saleTime(row['paid_at'])?.isBefore(cutoff) == true)).toList();
+        if (candidates.isEmpty) return rows.length == 200;
+        final ids = [for (final row in candidates) ...[row['uuid'], row['server_id']]];
+        String placeholders(List<Object?> keys) => List.filled(keys.length, '?').join(',');
+        final payments = await txn.query('payments',
+          columns: ['order_uuid', 'is_synced', 'created_at'],
+          where: 'order_uuid IN (${placeholders(ids)})', whereArgs: ids);
+        final protected = payments.where((p) => p['is_synced'] != 1 ||
+            _saleTime(p['created_at'])?.isBefore(cutoff) != true)
+            .map((p) => p['order_uuid']).toSet();
+        candidates.removeWhere((row) => protected.contains(row['uuid']) ||
+            protected.contains(row['server_id']));
+        if (candidates.isNotEmpty) {
+          final keys = [for (final row in candidates) ...[row['uuid'], row['server_id']]];
+          final linked = 'order_uuid IN (${placeholders(keys)})';
+          await txn.delete('payments', where: '$linked AND is_synced = 1', whereArgs: keys);
+          await txn.delete('order_items', where: linked, whereArgs: keys);
+          final parents = candidates.map((r) => r['local_id']).toList();
+          final deleted = await txn.delete('orders',
+              where: "status = 'paid' AND local_id IN (${placeholders(parents)})",
+              whereArgs: parents);
+          if (deleted != parents.length) throw StateError('Paid cleanup interrupted');
+          removed += deleted;
+        }
+        return rows.length == 200;
+      });
+      if (!more) return removed;
+      // Release the write lock between batches so checkout can proceed.
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  }
+
+  Future<void> cacheSoldOrders(List<dynamic> orders, {DateTime? historyStart}) async {
     final db = await database;
     await db.transaction((txn) async {
       for (var order in orders) {
@@ -3973,6 +4189,8 @@ CREATE TABLE orders (
           'payload': jsonEncode(order),
         };
         if (existing.isEmpty) {
+          if (historyStart != null &&
+              _saleTime(values['created_at'])?.isBefore(historyStart) == true) continue;
           await txn.insert('orders', {...values, 'uuid': serverId});
         } else {
           values.remove('created_at');

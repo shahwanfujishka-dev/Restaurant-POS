@@ -248,7 +248,7 @@ class SyncController extends GetxController {
       stage.value = SyncStage.workspace;
       statusMessage.value = 'sync_saving_orders'.tr;
     }
-    await _dbHelper.cacheSoldOrders(soldOrders);
+    await _dbHelper.cacheSoldOrders(soldOrders, historyStart: DatabaseHelper.currentPaidHistoryStart);
     stage.value = SyncStage.finalizing;
     statusMessage.value = 'sync_finishing'.tr;
     unawaited(_cacheSoldOrderDetails(soldOrders));

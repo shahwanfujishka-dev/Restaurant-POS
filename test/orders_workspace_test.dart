@@ -21,6 +21,12 @@ import 'package:restaurant_pos/app/theme/app_theme.dart';
 class _Orders extends GetxController implements OrdersController {
   final _active = <OrderModel>[_order('1', 'BR-100', 0), _order('2', 'BR-200', 1)].obs;
   final _paid = <OrderModel>[_order('3', 'BR-300', 0, status: OrderStatus.paid)].obs;
+  @override
+  final soldOrders = <OrderModel>[
+    _order('4', 'BR-400', 0, status: OrderStatus.paid, created: DateTime.now()),
+    _order('5', 'BR-500', 0, status: OrderStatus.paid,
+        created: DateTime.now().subtract(const Duration(days: 15))),
+  ].obs;
   final detailState = OrderDetailsState.loaded.obs;
   final clock = '03:10'.obs;
   String? paidId;
@@ -44,7 +50,22 @@ class _Orders extends GetxController implements OrdersController {
   @override
   List<OrderModel> get pickupOrders => _active.where((order) => order.sales_odr_order_type == 2).toList();
   @override
-  List<OrderModel> get paidOrders => _paid.toList();
+  List<OrderModel> get paidOrders => _history.value ? [soldOrders.first] : _paid.toList();
+  final _history = false.obs;
+  @override
+  final hasMorePaid = false.obs;
+  int pageRequests = 0;
+  @override
+  Future<void> loadMorePaid() async {
+    if (!hasMorePaid.value) return;
+    pageRequests++;
+    hasMorePaid.value = false;
+    _paid.add(_order('901', 'BR-901', 0, status: OrderStatus.paid));
+  }
+  @override
+  Future<void> filterPaid({required bool history, required String query}) async {
+    _history.value = history;
+  }
 
   @override
   String getElapsedTime(DateTime createdAt) => clock.value;
@@ -63,8 +84,8 @@ class _Orders extends GetxController implements OrdersController {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 
-  static OrderModel _order(String id, String invoice, int type, {OrderStatus status = OrderStatus.pending}) {
-    final date = DateTime(2026, 10, 5, 13);
+  static OrderModel _order(String id, String invoice, int type, {OrderStatus status = OrderStatus.pending, DateTime? created}) {
+    final date = created ?? DateTime(2026, 10, 5, 13);
     return OrderModel(
       id: id,
       invNo: id,
@@ -602,11 +623,45 @@ void main() {
         await tester.tap(find.text('Paid'));
         await tester.pumpAndSettle();
         expect(find.text('BR-300'), findsOneWidget);
-        expect(find.text('Dine In · 1'), findsOneWidget);
-        expect(find.text('Delivery · 0'), findsOneWidget);
-        expect(find.text('Pick Up · 0'), findsOneWidget);
-        expect(find.byIcon(Icons.calendar_today_outlined), findsOneWidget);
+        expect(find.text('Dine In · 1'), findsNothing);
+        expect(find.text('Delivery · 0'), findsNothing);
         expect(find.text('PAY'), findsNothing);
+        final history = find.text('Last 10 days on device');
+        final calendar = find.byKey(const ValueKey('paid-calendar'));
+        expect(history, findsNothing);
+        orders._paid.add(_Orders._order('del', 'BR-DEL', 1, status: OrderStatus.paid));
+        await tester.pumpAndSettle();
+        expect(find.text('Dine In · 1'), findsOneWidget);
+        expect(find.text('Delivery · 1'), findsOneWidget);
+        expect(find.text('Pick Up · 0'), findsNothing);
+        orders._paid.removeLast();
+        await tester.pumpAndSettle();
+        await tester.tap(calendar);
+        await tester.pumpAndSettle();
+        await tester.tap(history);
+        await tester.pumpAndSettle();
+        expect(find.text('BR-400'), findsOneWidget);
+        expect(find.text('BR-500'), findsNothing);
+        await tester.tap(calendar);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(CheckedPopupMenuItem<String>).first);
+        await tester.pumpAndSettle();
+        expect(history, findsNothing);
+        expect(find.text('BR-300'), findsOneWidget);
+        if (size.width == 820) {
+          orders._paid.addAll(List.generate(49, (i) =>
+              _Orders._order('p$i', 'PAID-$i', 0, status: OrderStatus.paid)));
+          orders.hasMorePaid.value = true;
+          await tester.pumpAndSettle();
+          expect(find.text('Loaded orders · 50'), findsOneWidget);
+          final scroll = Scrollable.of(tester.element(find.text('BR-300'))).position;
+          scroll.jumpTo(scroll.maxScrollExtent);
+          await tester.pumpAndSettle();
+          expect(orders.pageRequests, 1);
+          expect(orders._paid.last.branchInv, 'BR-901');
+          scroll.jumpTo(0);
+          await tester.pumpAndSettle();
+        }
         await tester.tap(find.text('BR-300'));
         await tester.pumpAndSettle();
         expect(find.byTooltip('Print Receipt'), findsNothing);

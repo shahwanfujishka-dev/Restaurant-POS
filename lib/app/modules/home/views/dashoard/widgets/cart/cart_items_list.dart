@@ -8,19 +8,62 @@ import '../../../../../cart/controller/cart_controller.dart';
 import '../../../../../cart/views/widgets/quantity_dialog.dart';
 import '../../../../controller/dashboard_controller.dart';
 
-class CartItemList extends StatelessWidget {
+class CartItemList extends StatefulWidget {
   const CartItemList({super.key, required this.controller, this.dense = false});
 
   final CartController controller;
   final bool dense;
 
   @override
+  State<CartItemList> createState() => _CartItemListState();
+}
+
+class _CartItemListState extends State<CartItemList> {
+  final _scroll = ScrollController();
+  int? _visibleCount;
+  CartItem? _last;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _followAddition(List<CartItem> items) {
+    final previous = _visibleCount;
+    final last = items.lastOrNull;
+    final appended = previous != null && items.length > previous &&
+        !identical(last, _last);
+    _visibleCount = items.length;
+    _last = last;
+    if (!appended) return;
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients || !identical(last, _last)) return;
+      final end = _scroll.position.maxScrollExtent;
+      if (_scroll.offset >= end) return;
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _scroll.jumpTo(end);
+      } else {
+        _scroll.animateTo(end,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final controller = widget.controller;
+    final dense = widget.dense;
     return Obx(() {
       final items = controller.cartItems
           .where((item) => !item.isDeleted.value)
           .toList();
+      _followAddition(items);
       return ListView.separated(
+        controller: _scroll,
         primary: false,
         padding: EdgeInsets.all(dense ? 6 : 12),
         itemCount: items.length,
@@ -60,6 +103,16 @@ class _CartLine extends StatelessWidget {
     final duration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 180);
+
+    final quantityStyle = IconButton.styleFrom(
+      fixedSize: const Size.square(48),
+      minimumSize: const Size.square(48),
+      visualDensity: VisualDensity.standard,
+      padding: EdgeInsets.zero,
+      backgroundColor: accent.withValues(alpha: .12),
+      foregroundColor: accent,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+    );
 
     final compactIconStyle = dense
         ? IconButton.styleFrom(
@@ -189,18 +242,18 @@ class _CartLine extends StatelessWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         IconButton(
-                          style: compactIconStyle,
+                          style: quantityStyle,
                           tooltip: 'dashboard_decrease'.tr,
                           onPressed: processing
                               ? null
                               : () => controller.decreaseQuantity(item),
-                          icon: const Icon(Icons.remove, size: 18),
+                          icon: const Icon(Icons.remove_rounded, size: 30),
                         ),
                         TextButton(
                           style: TextButton.styleFrom(
                             foregroundColor: colors.text,
-                            minimumSize: dense ? const Size(32, 28) : null,
-                            padding: dense ? EdgeInsets.zero : null,
+                            minimumSize: const Size(44, 48),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
                             tapTargetSize: dense ? MaterialTapTargetSize.shrinkWrap : null,
                           ),
                           onPressed: processing
@@ -212,16 +265,16 @@ class _CartLine extends StatelessWidget {
                           ),
                         ),
                         IconButton(
-                          style: compactIconStyle,
+                          style: quantityStyle,
                           tooltip: 'dashboard_increase'.tr,
                           color: accent,
                           onPressed: processing
                               ? null
                               : () => controller.updateQuantity(
                                   item,
-                                  quantity + 1,
+                                  item.quantity.value + 1,
                                 ),
-                          icon: const Icon(Icons.add, size: 18),
+                          icon: const Icon(Icons.add_rounded, size: 30),
                         ),
                       ],
                     ),

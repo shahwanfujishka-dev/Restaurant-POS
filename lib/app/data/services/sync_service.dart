@@ -217,6 +217,31 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   final orderSyncIssues = <String, OrderSyncIssue>{}.obs;
   Timer? _syncTimer;
   bool _archivingOrders = false;
+  DateTime? _lastPaidCutoff;
+  int? _paidSession;
+
+  Future<void> _cleanPaidHistory({bool force = false}) async {
+    if (!AppState.isLoggedIn || AppState.isChangingUser) return;
+    try {
+      final session = AppState.sessionVersion;
+      final now = DateTime.now();
+      final opening = GetStorage().read<int>('opening_time_minutes') ?? 0;
+      final cutoff = DatabaseHelper.paidHistoryStart(now, opening);
+      if (!force && _lastPaidCutoff == cutoff && _paidSession == session) return;
+      bool cancelled() => !AppState.isLoggedIn || AppState.isChangingUser ||
+          AppState.sessionVersion != session;
+      final removed = await _dbHelper.prunePaidHistory(
+        now: now, openingMinutes: opening, cancelled: cancelled,
+      );
+      if (cancelled()) return;
+      _lastPaidCutoff = cutoff;
+      _paidSession = session;
+      if (removed > 0) log('Paid history: removed $removed acknowledged sales.');
+    } catch (error, stackTrace) {
+      _lastPaidCutoff = null;
+      log('Paid history cleanup deferred', error: error, stackTrace: stackTrace);
+    }
+  }
   static DateTime _touchedAt(Map<String, dynamic> o) =>
       DateTime.tryParse(o['updated_at']?.toString() ?? '') ??
       DateTime.tryParse(o['created_at']?.toString() ?? '') ??
@@ -742,6 +767,10 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       } catch (error, stackTrace) {
         log('Order backup cleanup failed', error: error, stackTrace: stackTrace);
       }
+      if (AppState.sessionVersion == session &&
+          (all.isNotEmpty || remaining.isNotEmpty || unsyncedPayments.isNotEmpty)) {
+        await _cleanPaidHistory(force: true);
+      }
       try {
         if (!_switchingOnline) await fillMissingProductUnits();
       } catch (e) {
@@ -941,6 +970,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     if (_archivingOrders || AppState.isChangingUser) return;
     _archivingOrders = true;
     try {
+      await _cleanPaidHistory();
       final openingMinutes = GetStorage().read<int>('opening_time_minutes') ?? 0;
       await _dbHelper.archiveCompletedOrderDays(
         openingMinutes: openingMinutes,

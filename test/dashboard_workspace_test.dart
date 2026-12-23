@@ -15,6 +15,7 @@ import 'package:restaurant_pos/app/modules/cart/views/cart_view.dart';
 import 'package:restaurant_pos/app/modules/home/controller/dashboard_controller.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/dashboard_page.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/models/dashboard_models.dart';
+import 'package:restaurant_pos/app/modules/home/views/dashoard/widgets/cart/cart_items_list.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/widgets/cart_panel.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/widgets/dashboard_widgets/main_content.dart';
 import 'package:restaurant_pos/app/modules/home/views/dashoard/widgets/product_details_dialog.dart';
@@ -158,6 +159,46 @@ void main() {
       messenger.setMockMethodCallHandler(channel, null);
       await directory.delete(recursive: true);
     });
+  });
+
+  testWidgets('tablet cart follows additions and counts taps between frames', (tester) async {
+    addTearDown(Get.reset);
+    _configureTypography(const Size(950, 630));
+    Get.put(ApiService());
+    final cart = Get.put<CartController>(_Cart());
+    final catalog = _Catalog(cart);
+    Get.put<DashboardController>(catalog);
+    Get.put(OrderTypeController());
+    void add() => catalog.onProductTapped(catalog.filteredFoodItems.first);
+    add();
+    await tester.pumpWidget(GetMaterialApp(
+      theme: AppTheme.lightTheme,
+      home: Scaffold(body: SizedBox(width: 290, height: 260,
+        child: CartItemList(controller: cart, dense: true))),
+    ));
+    for (var i = 0; i < 6; i++) {
+      add();
+    }
+    await tester.pumpAndSettle();
+    final position = tester.state<ScrollableState>(find.byType(Scrollable)).position;
+    expect(position.pixels, greaterThan(0));
+    expect(position.extentAfter, lessThan(1));
+    final plus = find.byIcon(Icons.add_rounded).last;
+    final minus = find.byIcon(Icons.remove_rounded).last;
+    for (final icon in [plus, minus]) {
+      final button = find.ancestor(of: icon, matching: find.byType(IconButton));
+      expect(tester.getSize(button).shortestSide, greaterThanOrEqualTo(48));
+    }
+    final offset = position.pixels;
+    for (var i = 0; i < 5; i++) {
+      await tester.tap(plus);
+    }
+    await tester.pumpAndSettle();
+    expect(cart.cartItems.last.quantity.value, 6);
+    await tester.tap(minus);
+    await tester.pumpAndSettle();
+    expect(cart.cartItems.last.quantity.value, 5);
+    expect(position.pixels, offset);
   });
 
   for (final (size, textScale, docked) in [

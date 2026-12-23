@@ -1,0 +1,7 @@
+<resources>
+    <style name="LaunchTheme" parent="@android:style/Theme.Light.NoTitleBar">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+        <item name="android:windowSplashScreenBackground">#003D2D</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/fujidine_mark</item>
+    </style>
+</resources>

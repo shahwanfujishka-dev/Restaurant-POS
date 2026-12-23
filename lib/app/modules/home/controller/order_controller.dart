@@ -591,10 +591,14 @@ class OrdersController extends GetxController {
 
       // Host payments may only appear in the client's Paid Orders list.
       await soldRefresh;
-      final paidRows = await _dbHelper.getOrdersByStatus(['paid']);
+      final paidRows = await _dbHelper.paidIdentities([
+        for (final candidate in [
+          ...orders, ...finalOrders, ...fetchedOrders, ...allProcessingOrders,
+        ]) ...[candidate.id, if (_isRealInvNo(candidate.invNo)) candidate.invNo],
+      ]);
       final paidIds = {
         if (isHubClient && _activeListSource == source)
-          for (final order in soldOrders)
+          for (final order in _remotePaid)
             if (order.id != '0') order.id,
         for (final row in paidRows) ...[
           row['uuid']?.toString(),
@@ -957,7 +961,8 @@ class OrdersController extends GetxController {
           data: {"usr_id": int.tryParse(AppState.userId) ?? 0, "date": d},
         );
         if (r.statusCode == 200)
-          await _dbHelper.cacheSoldOrders(r.data['data'] ?? []);
+          await _dbHelper.cacheSoldOrders(r.data['data'] ?? [],
+              historyStart: DatabaseHelper.currentPaidHistoryStart);
       }
 
       final rows = await _dbHelper.ordersForDetailDownload(activeOnly: false);
@@ -1002,6 +1007,122 @@ class OrdersController extends GetxController {
     }).toList();
   }
 
+  List<OrderModel> _remotePaid = [];
+  bool _history = false;
+  String _paidQuery = '';
+  int _pageRevision = 0;
+  bool _readingPage = false;
+  final hasMorePaid = false.obs;
+  String? _beforeTime;
+  int? _beforeId;
+  bool _moreLocal = true;
+  int _remoteIndex = 0;
+  List<OrderModel> _matchingRemote = [];
+  final _localBuffer = <OrderModel>[];
+  final _seenPaidIds = <String>{};
+  final _seenPaidInvoices = <String>{};
+  late DateTime _paidStart;
+  late DateTime _paidEnd;
+
+  bool _matchesPaid(OrderModel order) {
+    if (!_isVisibleOrder(order)) return false;
+    final q = _paidQuery;
+    if (q.isEmpty) return true;
+    return order.invNo.toLowerCase().contains(q) ||
+        (order.displayInvNo.isEmpty ? order.id : order.displayInvNo).toLowerCase().contains(q) ||
+        (OrderModel.validToken(order.tokenNo)?.toLowerCase().contains(q) ?? false) ||
+        (order.sales_odr_order_type == OrderType.dineIn.id &&
+            order.tableName.toLowerCase().contains(q));
+  }
+
+  Future<void> filterPaid({required bool history, required String query}) async {
+    _history = history;
+    _paidQuery = query.trim().toLowerCase();
+    hasMorePaid.value = false;
+    await _resetPaidPages();
+  }
+
+  Future<void> _resetPaidPages({int? keepCount}) async {
+    final date = _history ? DateTime.now() : selectedSoldDate.value;
+    _paidStart = _history ? DatabaseHelper.currentPaidHistoryStart : DateUtils.dateOnly(date);
+    _paidEnd = DateTime(date.year, date.month, date.day + 1);
+    _matchingRemote = _remotePaid.where((order) =>
+        !order.createdAt.isBefore(_paidStart) && order.createdAt.isBefore(_paidEnd) &&
+        _matchesPaid(order)).toList()
+      ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    _remoteIndex = 0;
+    _beforeTime = null;
+    _beforeId = null;
+    _moreLocal = true;
+    _localBuffer.clear();
+    _seenPaidIds.clear();
+    _seenPaidInvoices.clear();
+    _pageRevision++;
+    _readingPage = false;
+    await _readPaidPage(replace: true, limit: math.max(
+        DatabaseHelper.paidPageSize, keepCount ?? 0));
+  }
+
+  Future<void> loadMorePaid() async {
+    if (hasMorePaid.value) await _readPaidPage();
+  }
+
+  Future<void> _readPaidPage({
+    bool replace = false,
+    int limit = DatabaseHelper.paidPageSize,
+  }) async {
+    if (_readingPage || isClosed) return;
+    _readingPage = true;
+    final generation = _pageRevision;
+    final session = AppState.sessionVersion;
+    bool current() => !isClosed && generation == _pageRevision &&
+        session == AppState.sessionVersion;
+    final page = <OrderModel>[];
+    try {
+      while (page.length < limit && current()) {
+        if (_localBuffer.isEmpty && _moreLocal) {
+          final rows = await _dbHelper.paidPage(
+            start: _paidStart, end: _paidEnd, search: _paidQuery,
+            beforeTime: _beforeTime, beforeId: _beforeId,
+          );
+          if (!current()) return;
+          _moreLocal = rows.length == DatabaseHelper.paidPageSize;
+          if (rows.isNotEmpty) {
+            _beforeTime = rows.last['paid_time'] as String;
+            _beforeId = rows.last['local_id'] as int;
+            _localBuffer.addAll(rows.map(_mapJsonToOrderModel).where(_matchesPaid));
+          }
+          if (_localBuffer.isEmpty && _moreLocal) continue;
+        }
+        final remote = _remoteIndex < _matchingRemote.length
+            ? _matchingRemote[_remoteIndex] : null;
+        if (remote == null && _localBuffer.isEmpty) break;
+        final order = remote != null && (_localBuffer.isEmpty ||
+                !remote.createdAt.isBefore(_localBuffer.first.createdAt))
+            ? _matchingRemote[_remoteIndex++]
+            : _localBuffer.removeAt(0);
+        if (_seenPaidIds.contains(order.id) ||
+            (_isRealInvNo(order.invNo) && _seenPaidInvoices.contains(order.invNo))) continue;
+        _seenPaidIds.add(order.id);
+        if (_isRealInvNo(order.invNo)) _seenPaidInvoices.add(order.invNo);
+        page.add(order);
+      }
+      if (!current()) return;
+      hasMorePaid.value = _moreLocal || _localBuffer.isNotEmpty ||
+          _remoteIndex < _matchingRemote.length;
+      if (replace) {
+        soldOrders.assignAll(page);
+      } else {
+        soldOrders.addAll(page);
+      }
+    } catch (error, stack) {
+      if (current()) hasMorePaid.value = false;
+      log('Paid history page unavailable', error: error, stackTrace: stack);
+    } finally {
+      if (generation == _pageRevision) _readingPage = false;
+    }
+  }
+
   Future<void> _fetchSoldOrders({bool silent = false}) async {
     final revision = ++_soldOrdersRevision;
     if (!silent) isLoadingPaidOrders.value = true;
@@ -1012,34 +1133,16 @@ class OrdersController extends GetxController {
       List<OrderModel> remoteOrders, {
       bool keepPrevious = false,
     }) async {
-      // Settlement or sync may have committed while the request was in flight.
-      final cachedRows = await _dbHelper.getOrdersByStatus(['paid']);
       if (revision != _soldOrdersRevision || isClosed ||
-          AppState.sessionVersion != session) {
-        return;
-      }
-
-      final merged = <OrderModel>[];
-      for (final order in [
-        ...remoteOrders,
-        ...cachedRows.map(_mapJsonToOrderModel),
-        if (keepPrevious)
-          ...soldOrders.where(
-            (order) => DateFormat('yyyy-MM-dd').format(order.createdAt) == dateStr,
-          ),
-      ]) {
-        if (!_isVisibleOrder(order) ||
-            merged.any((existing) => _sameOrder(existing, order))) {
-          continue;
-        }
-        merged.add(order);
-      }
-      merged.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      soldOrders.assignAll(merged);
+          AppState.sessionVersion != session) return;
+      if (!keepPrevious) _remotePaid = remoteOrders;
+      await _resetPaidPages(keepCount: silent ? soldOrders.length : null);
     }
 
     try {
-      if (soldOrders.isEmpty) await publish([]);
+      if (soldOrders.isEmpty && (DeviceConfig.isOnline || DeviceConfig.isClient)) {
+        await publish([]);
+      }
 
       if (DeviceConfig.operationMode == OperationMode.local) {
         final hostIp = DeviceConfig.hostIp;
@@ -1057,6 +1160,7 @@ class OrdersController extends GetxController {
             await publish(rows.map(_mapJsonToOrderModel).toList());
           } catch (e) {
             log("OrdersController: Local Hub sold fetch failed: $e");
+            await publish([], keepPrevious: true);
           }
         } else {
           await publish([]);
@@ -1140,10 +1244,10 @@ class OrdersController extends GetxController {
           }).toList();
 
           if (revision != _soldOrdersRevision || isClosed) return;
-          await _dbHelper.cacheSoldOrders(data);
+          await _dbHelper.cacheSoldOrders(data, historyStart: DatabaseHelper.currentPaidHistoryStart);
           await publish(apiSoldOrders);
           if (revision == _soldOrdersRevision && !isClosed) {
-            unawaited(_backgroundFetchSoldOrderDetails(apiSoldOrders));
+            unawaited(_backgroundFetchSoldOrderDetails(soldOrders.toList()));
           }
         } else {
           await publish([], keepPrevious: true);
@@ -1618,7 +1722,10 @@ class OrdersController extends GetxController {
           : (status == OrderStatus.paid ? 3 : 1)),
       items: localItems,
       status: status,
-      createdAt: DateTime.tryParse(json['created_at'] ?? '') ?? DateTime.now(),
+      createdAt: (status == OrderStatus.paid
+              ? DateTime.tryParse(json['paid_at']?.toString() ?? '')?.toLocal()
+              : null) ??
+          DateTime.tryParse(json['created_at'] ?? '')?.toLocal() ?? DateTime.now(),
       orderTime: _parseOrderTime({...json, ...(payloadMap ?? {})}),
       subTotal: subTotal,
       totalAmount: totalAmount,
@@ -1643,6 +1750,12 @@ class OrdersController extends GetxController {
 
   void markOrderAsPaidLocally(String orderId) {
     _activeOrdersRevision++;
+    final today = DateTime.now();
+    if (!DateUtils.isSameDay(selectedSoldDate.value, today)) {
+      selectedSoldDate.value = today;
+      _remotePaid = [];
+      soldOrders.clear();
+    }
     final idx = orders.indexWhere((o) => o.id == orderId || o.invNo == orderId);
     if (idx != -1) {
       orders.removeAt(idx);
@@ -3209,16 +3322,16 @@ class OrdersController extends GetxController {
   List<OrderModel> get pickupOrders =>
       pendingOrders.where((o) => o.sales_odr_order_type == 2).toList();
 
-  List<OrderModel> get paidOrders {
-    final dateStr = DateFormat('yyyy-MM-dd').format(selectedSoldDate.value);
-    return soldOrders
-        .where((o) => DateFormat('yyyy-MM-dd').format(o.createdAt) == dateStr)
-        .toList();
-  }
+  List<OrderModel> get paidOrders => soldOrders.toList();
 
   List<OrderModel> get completedOrders => paidOrders;
 
   void changeSoldDate(DateTime date) {
+    _history = false;
+    _pageRevision++;
+    hasMorePaid.value = false;
+    _remotePaid = [];
+    soldOrders.clear();
     selectedSoldDate.value = date;
     _fetchSoldOrders();
   }

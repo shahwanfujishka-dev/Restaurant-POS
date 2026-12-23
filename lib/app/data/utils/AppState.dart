@@ -113,10 +113,10 @@ class AppState {
   static OrderType get orderType {
     if (isCaptain) return OrderType.dineIn;
     final int? id = _storage.read('selected_order_type_id');
-    if (id == null) return OrderType.dineIn;
+    if (id == null) return OrderType.delivery;
     return OrderType.values.firstWhere(
       (e) => e.id == id,
-      orElse: () => OrderType.dineIn,
+      orElse: () => OrderType.delivery,
     );
   }
 

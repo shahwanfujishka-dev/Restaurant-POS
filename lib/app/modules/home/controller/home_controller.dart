@@ -7,6 +7,7 @@ import 'package:get/get_rx/src/rx_workers/rx_workers.dart';
 import 'package:get/get_state_manager/src/simple/get_controllers.dart';
 import 'package:restaurant_pos/app/modules/home/controller/table_controller.dart';
 import 'package:restaurant_pos/app/modules/home/views/settings/settings_view.dart';
+import '../../../data/models/order_type.dart';
 import '../../../data/utils/AppState.dart';
 import '../views/dashoard/dashboard_page.dart';
 import '../views/orders/orders_page.dart';
@@ -15,7 +16,6 @@ import '../views/tables/tables_page.dart';
 import 'order_controller.dart';
 
 class HomeController extends GetxController {
-  // ✅ Changed initial index to 0 (Dashboard)
   final selectedIndex = 0.obs;
 
   final List<String> pageTitles = [
@@ -29,6 +29,7 @@ class HomeController extends GetxController {
   @override
   void onInit() {
     super.onInit();
+    selectedIndex.value = AppState.orderType == OrderType.dineIn ? 1 : 0;
     ever<int>(selectedIndex, (index) {
       if (Get.isRegistered<TablesController>()) {
         Get.find<TablesController>().setPollingActive(index == 1);

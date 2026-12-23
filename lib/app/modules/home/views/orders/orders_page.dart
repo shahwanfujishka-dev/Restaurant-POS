@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
@@ -66,16 +68,31 @@ class OrdersPage extends StatefulWidget {
 class _OrdersPageState extends State<OrdersPage> {
   final _search = TextEditingController();
   final _query = ValueNotifier('');
+  bool _showPaidHistory = false;
+  Timer? _paidSearch;
+
+  void _filterPaid() {
+    _paidSearch?.cancel();
+    unawaited(_controller.filterPaid(history: _showPaidHistory, query: _query.value));
+  }
   OrdersController get _controller => Get.find<OrdersController>();
 
   @override
   void initState() {
     super.initState();
-    _search.addListener(() => _query.value = _search.text.trim().toLowerCase());
+    _search.addListener(() {
+      _query.value = _search.text.trim().toLowerCase();
+      _paidSearch?.cancel();
+      _paidSearch = Timer(const Duration(milliseconds: 250), _filterPaid);
+    });
   }
 
   @override
   void dispose() {
+    _paidSearch?.cancel();
+    if ((_showPaidHistory || _query.value.isNotEmpty) && Get.isRegistered<OrdersController>()) {
+      unawaited(_controller.filterPaid(history: false, query: ''));
+    }
     _search.dispose();
     _query.dispose();
     super.dispose();
@@ -241,7 +258,9 @@ class _OrdersPageState extends State<OrdersPage> {
 
   Widget _results(BuildContext context, _OrderTab tab) {
     return Obx(() {
+      final history = tab == _OrderTab.paid && _showPaidHistory;
       final orders = tab.orders(_controller);
+      final more = tab == _OrderTab.paid && _controller.hasMorePaid.value;
       final loading = _controller.isLoading.value ||
           (tab == _OrderTab.paid && _controller.isLoadingPaidOrders.value);
       final date = tab == _OrderTab.paid
@@ -250,7 +269,7 @@ class _OrdersPageState extends State<OrdersPage> {
       return ValueListenableBuilder<String>(
         valueListenable: _query,
         builder: (context, query, _) {
-          final shown = query.isEmpty
+          final shown = query.isEmpty || tab == _OrderTab.paid
               ? orders
               : orders
                     .where(
@@ -281,12 +300,14 @@ class _OrdersPageState extends State<OrdersPage> {
                     : tabletColumns;
                 final rowCount = (shown.length + columns - 1) ~/ columns;
                 return ListView.builder(
-                  key: PageStorageKey(tab),
+                  key: query.isEmpty
+                      ? PageStorageKey((tab, history, date))
+                      : ValueKey((tab, history, date, query)),
                   physics: const AlwaysScrollableScrollPhysics(),
                   keyboardDismissBehavior:
                       ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: const EdgeInsets.fromLTRB(14, 8, 14, 18),
-                  itemCount: 1 + (shown.isEmpty ? 1 : rowCount),
+                  itemCount: 1 + (shown.isEmpty ? 1 : rowCount) + (more ? 1 : 0),
                   itemBuilder: (context, index) {
                     final colors = AppColors.of(context);
                     if (index == 0) {
@@ -302,7 +323,7 @@ class _OrdersPageState extends State<OrdersPage> {
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(
-                                  'orders_result_count'.trParams({
+                                  (more ? 'paid_loaded_count' : 'orders_result_count').trParams({
                                     'count': '${shown.length}',
                                   }),
                                   style: TextStyle(
@@ -311,27 +332,23 @@ class _OrdersPageState extends State<OrdersPage> {
                                   ),
                                 ),
                                 if (date != null)
-                                  OutlinedButton.icon(
-                                    onPressed: () => _chooseDate(context, date),
-                                    icon: const Icon(
-                                      Icons.calendar_today_outlined,
-                                      size: 17,
-                                    ),
-                                    label: Text(
-                                      MaterialLocalizations.of(
-                                        context,
-                                      ).formatMediumDate(date),
-                                    ),
-                                  ),
+                                  _paidCalendar(context, date, history),
                               ],
                             ),
-                            if (tab == _OrderTab.paid) ...[
+                            if (tab == _OrderTab.paid &&
+                                shown.map(_OrderTab.serviceType).toSet().length > 1) ...[
                               const SizedBox(height: 8),
                               _PaidIndicators(orders: shown),
                             ],
                           ],
                         ),
                       );
+                    }
+                    if (more && index > rowCount) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted) unawaited(_controller.loadMorePaid());
+                      });
+                      return const Center(child: CircularProgressIndicator());
                     }
                     if (shown.isEmpty && loading) {
                       return Padding(
@@ -405,6 +422,50 @@ class _OrdersPageState extends State<OrdersPage> {
     });
   }
 
+  Widget _paidCalendar(BuildContext context, DateTime date, bool history) {
+    final labels = MaterialLocalizations.of(context);
+    final day = labels.formatMediumDate(date);
+    final range = 'paid_last_ten_days'.tr;
+    final accent = _OrderTab.paid.accent(context);
+    return PopupMenuButton<String>(
+      key: const ValueKey('paid-calendar'),
+      tooltip: labels.datePickerHelpText,
+      position: PopupMenuPosition.under,
+      onSelected: (choice) {
+        if (choice == 'pick') {
+          _chooseDate(context, date);
+          return;
+        }
+        setState(() => _showPaidHistory = choice == 'history');
+        _filterPaid();
+      },
+      itemBuilder: (_) => [
+        CheckedPopupMenuItem(value: 'day', checked: !history, child: Text(day)),
+        PopupMenuItem(value: 'pick', child: Text(labels.datePickerHelpText)),
+        CheckedPopupMenuItem(value: 'history', checked: history, child: Text(range)),
+      ],
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 48),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: accent.withValues(alpha: .08),
+          border: Border.all(color: accent.withValues(alpha: .45)),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.calendar_today_outlined, size: 17, color: accent),
+            const SizedBox(width: 8),
+            Flexible(child: Text(history ? range : day,
+                style: TextStyle(color: accent, fontWeight: FontWeight.w600))),
+            Icon(Icons.arrow_drop_down, color: accent),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _chooseDate(BuildContext context, DateTime date) async {
     final picked = await showDatePicker(
       context: context,
@@ -412,7 +473,10 @@ class _OrdersPageState extends State<OrdersPage> {
       firstDate: DateTime(2020),
       lastDate: DateTime.now(),
     );
-    if (mounted && picked != null) _controller.changeSoldDate(picked);
+    if (mounted && picked != null) {
+      setState(() => _showPaidHistory = false);
+      _controller.changeSoldDate(picked);
+    }
   }
 }
 
@@ -433,11 +497,12 @@ class _PaidIndicators extends StatelessWidget {
       runSpacing: 6,
       children: [
         for (final type in [_OrderTab.dineIn, _OrderTab.delivery, _OrderTab.pickup])
-          _Chip(
-            '${type.label.tr} · ${counts[type] ?? 0}',
-            color: type.accent(context),
-            icon: type.icon,
-          ),
+          if (counts.containsKey(type))
+            _Chip(
+              '${type.label.tr} · ${counts[type]}',
+              color: type.accent(context),
+              icon: type.icon,
+            ),
       ],
     );
   }
@@ -459,7 +524,7 @@ class _OrderCard extends StatelessWidget {
       final isHeld = status == OrderStatus.draft;
       final accent = isHeld
           ? colors.subtext
-          : _OrderTab.forOrder(order).accent(context);
+          : _OrderTab.serviceType(order).accent(context);
       final time = MaterialLocalizations.of(
         context,
       ).formatTimeOfDay(TimeOfDay.fromDateTime(order.createdAt));

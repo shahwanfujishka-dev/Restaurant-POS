@@ -5,7 +5,7 @@ class AppTranslations extends Translations {
   Map<String, Map<String, String>> get keys => {
     'en_US': {
       // General
-      'dashboard': 'Dashboard',
+      'dashboard': 'Menu',
       'not_connected' : 'Not Connected',
       'tables': 'Tables',
       'orders': 'Orders',
@@ -550,6 +550,8 @@ class AppTranslations extends Translations {
       'search_orders': 'Search by invoice, table, or token',
       'orders_token': 'Token #@token',
       'orders_refresh': 'Refresh orders',
+      'paid_loaded_count': 'Loaded orders · @count',
+      'paid_last_ten_days': 'Last 10 days on device',
       'orders_result_count': 'Orders · @count',
       'orders_actions': 'Order actions',
       'orders_elapsed': 'Elapsed time',
@@ -776,7 +778,7 @@ class AppTranslations extends Translations {
       'copied_msg': 'Hub address copied to clipboard.',
     },
     'ar_AR': {
-      'dashboard': 'لوحة القيادة',
+      'dashboard': 'قائمة الطعام',
       'tables': 'الطاولات',
       'orders': 'الطلبات',
       'menu': 'القائمة',
@@ -1320,6 +1322,8 @@ class AppTranslations extends Translations {
       'search_orders': 'ابحث برقم الفاتورة أو الطاولة أو التوكن',
       'orders_token': 'رقم التوكن @token',
       'orders_refresh': 'تحديث الطلبات',
+      'paid_loaded_count': 'الطلبات المحمّلة · @count',
+      'paid_last_ten_days': 'آخر ١٠ أيام على الجهاز',
       'orders_result_count': 'الطلبات · @count',
       'orders_actions': 'إجراءات الطلب',
       'orders_elapsed': 'الوقت المنقضي',

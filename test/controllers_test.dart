@@ -698,6 +698,23 @@ void main() {
     );
   });
 
+  for (final (role, saved, expected) in [
+    (7, OrderType.delivery, OrderType.dineIn),
+    (2, null, OrderType.delivery),
+    (2, OrderType.dineIn, OrderType.dineIn),
+    (2, OrderType.pickUp, OrderType.pickUp),
+  ]) {
+    test('home entry for role $role with saved $saved opens $expected', () async {
+      await GetStorage().write('user_profile', {'usr_type': role});
+      if (saved != null) AppState.orderType = saved;
+      final home = Get.put(HomeController());
+      final mode = Get.put(OrderTypeController());
+      expect(mode.selectedType.value, expected);
+      expect(home.selectedIndex.value, expected == OrderType.dineIn ? 1 : 0);
+      expect(AppState.availableOrderTypes.length, role == 7 ? 1 : 3);
+    });
+  }
+
   test('HomeController updates the page title with the selected tab', () {
     final controller = HomeController();
     expect(controller.pageTitle, 'dashboard');

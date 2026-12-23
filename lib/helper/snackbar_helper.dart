@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:get/get_core/src/get_main.dart';
-import 'package:get/get_navigation/src/extension_navigation.dart';
-import 'package:get/get_navigation/src/snackbar/snackbar.dart';
+
+final posMessengerKey = GlobalKey<ScaffoldMessengerState>();
 
 void showSafeSnackbar(
   String title,
@@ -9,12 +8,28 @@ void showSafeSnackbar(
   Duration duration = const Duration(seconds: 2),
   TextButton? mainButton,
 }) {
-  Get.closeAllSnackbars();
-  Get.snackbar(
-    title,
-    message,
-    snackPosition: SnackPosition.BOTTOM,
-    duration: duration,
-    mainButton: mainButton,
-  );
+  // Wait until the destination scaffold has attached after navigation.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    final messenger = posMessengerKey.currentState;
+    if (messenger == null || !messenger.mounted) return;
+    messenger.showSnackBar(SnackBar(
+      duration: duration,
+      content: Row(
+        children: [
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+                Text(message),
+              ],
+            ),
+          ),
+          if (mainButton != null) mainButton,
+        ],
+      ),
+    ));
+  });
+  WidgetsBinding.instance.ensureVisualUpdate();
 }

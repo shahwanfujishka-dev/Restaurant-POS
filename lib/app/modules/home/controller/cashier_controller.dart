@@ -1020,10 +1020,6 @@ class CashierController extends GetxController {
           return false;
         });
         if (!printSuccess && !beforeSave) {
-          showSafeSnackbar(
-            "Check receipt",
-            "Sale saved. Check the printer before retrying the receipt.",
-          );
           final ctx = Get.overlayContext;
           if (ctx != null && ctx.mounted) {
             await showDialog(

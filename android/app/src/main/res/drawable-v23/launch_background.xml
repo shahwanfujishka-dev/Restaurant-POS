@@ -1,0 +1,5 @@
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/fujidine_background" />
+    <item android:width="240dp" android:height="240dp" android:gravity="center"
+        android:drawable="@drawable/fujidine_mark" />
+</layer-list>

@@ -224,6 +224,10 @@ void main() {
 
   testWidgets('desktop rail collapses and resizing preserves the active page', (tester) async {
     final (home, _, settings) = await mountHome(tester, size: const Size(1440, 900));
+    expect(find.text('Menu'), findsWidgets);
+    for (final type in OrderType.values) {
+      expect(find.byKey(ValueKey(type)).hitTestable(), findsOneWidget);
+    }
     final rail = find.byType(PosSidebar);
     expect(tester.widget<PosSidebar>(rail).expanded, isTrue);
     expect(find.text('Online Mode'), findsOneWidget);
@@ -276,12 +280,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey(PosDestination.tables)));
     await tester.pumpAndSettle();
     expect(home.selectedIndex.value, 1);
-    await tester.tap(find.byType(PopupMenuButton<OrderType>));
-    await tester.pumpAndSettle();
-    final delivery = find.byWidgetPredicate(
-      (widget) => widget is CheckedPopupMenuItem<OrderType> &&
-          widget.value == OrderType.delivery,
-    );
+    final delivery = find.byKey(const ValueKey(OrderType.delivery));
     expect(delivery, findsOneWidget);
     await tester.tap(delivery);
     await tester.pumpAndSettle();

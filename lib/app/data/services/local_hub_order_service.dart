@@ -352,6 +352,7 @@ class LocalHubOrderService {
         createPayload,
       ), // step 1 payload (res_status 1, SO no.)
       'created_at': payload['created_at'] ?? now,
+      if (resStatus == 3) 'paid_at': now,
     };
 
     final saved = await _db.createHostOrder(
@@ -593,8 +594,9 @@ class LocalHubOrderService {
         whereArgs.addAll(['paid', 'cancelled']);
       }
 
+      final timestamp = status == 'paid' ? DatabaseHelper.paidLocalTime : 'created_at';
       if (date != null) {
-        where += ' AND created_at LIKE ?';
+        where += ' AND $timestamp LIKE ?';
         whereArgs.add('$date%');
       }
 
@@ -602,7 +604,7 @@ class LocalHubOrderService {
         'orders',
         where: where,
         whereArgs: whereArgs,
-        orderBy: 'created_at DESC',
+        orderBy: '$timestamp DESC',
       );
       final mappedOrders = orders.map((o) => _injectStatus(o)).toList();
       return {'success': true, 'data': mappedOrders};
