@@ -9,6 +9,7 @@ import 'package:restaurant_pos/app/modules/home/controller/dashboard_controller.
 import 'package:restaurant_pos/app/modules/home/controller/order_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/printer_controller.dart';
 import 'package:restaurant_pos/app/modules/home/controller/table_controller.dart';
+import 'package:restaurant_pos/helper/network_helper.dart';
 import 'package:restaurant_pos/helper/snackbar_helper.dart';
 import 'package:uuid/uuid.dart';
 import '../../../data/Device_Roles/device_roles.dart';
@@ -395,6 +396,8 @@ class SettingsController extends GetxController {
     }
   }
 
+  Future<bool> checkDownloadConnection() => NetworkHelper.hasInternetConnection();
+
   Future<String> _downloadActiveOrders(
     OrdersController orders, {
     bool switchingToLocal = false,
@@ -459,21 +462,49 @@ class SettingsController extends GetxController {
       ),
     );
     final dialog = navigator.push(route);
+    Timer? monitor;
+    var offline = false;
+    var finished = false;
+    Future<void> checkNetwork() async {
+      if (finished || cancellation.isCancelled) return;
+      final connected = await checkDownloadConnection();
+      if (finished || cancellation.isCancelled) return;
+      if (!connected) {
+        offline = true;
+        stopping.value = true;
+        cancellation.cancel();
+        return;
+      }
+      monitor = Timer(const Duration(seconds: 3), checkNetwork);
+    }
+
+    String stoppedMessage() => offline
+        ? "${'no_internet'.tr}. ${'check_network_msg'.tr}"
+        : 'local_mode_download_stopped'.tr;
+
     try {
+      await checkNetwork();
+      if (cancellation.isCancelled) return stoppedMessage();
       final missing = await orders.cacheActiveOrdersForHost(
         cancelToken: cancellation,
         onProgress: (checked, total) {
           progress.value = (checked: checked, total: total);
         },
       );
-      if (cancellation.isCancelled) return 'local_mode_download_stopped'.tr;
+      if (cancellation.isCancelled) return stoppedMessage();
       if (missing == 0) return 'local_mode_download_complete'.tr;
+      if (!await checkDownloadConnection()) offline = true;
+      if (offline || cancellation.isCancelled) return stoppedMessage();
       return 'local_mode_download_incomplete'.trParams({'count': '$missing'});
     } catch (error) {
-      if (cancellation.isCancelled) return 'local_mode_download_stopped'.tr;
+      if (cancellation.isCancelled) return stoppedMessage();
       debugPrint('Could not download active orders for Local mode: $error');
+      if (!await checkDownloadConnection()) offline = true;
+      if (offline || cancellation.isCancelled) return stoppedMessage();
       return 'local_mode_download_failed'.tr;
     } finally {
+      finished = true;
+      monitor?.cancel();
       if (route.isActive) navigator.removeRoute(route);
       await dialog;
     }
