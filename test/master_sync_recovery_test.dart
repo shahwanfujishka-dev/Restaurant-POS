@@ -14,11 +14,14 @@ import 'package:restaurant_pos/app/data/services/api_services.dart';
 import 'package:restaurant_pos/app/data/services/database_helper.dart';
 import 'package:restaurant_pos/app/data/services/sync_service.dart';
 import 'package:restaurant_pos/app/data/utils/AppState.dart';
+import 'package:restaurant_pos/app/modules/auth/controllers/sync_controller.dart';
 import 'package:restaurant_pos/app/modules/cart/controller/cart_controller.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class _RepeatSyncApi extends ApiService {
   bool updated = false;
+  bool rejectBranchProducts = false;
+  final branchRequests = <String>[];
   bool categoryCursorAvailable = true;
   bool categoryRowTimeAvailable = false;
   bool addedCategoryAvailable = false;
@@ -34,6 +37,13 @@ class _RepeatSyncApi extends ApiService {
     Options? options,
     CancelToken? cancelToken,
   }) async {
+    if (!AppState.isLoggedIn) {
+      expect(data.containsKey('usr_id'), isFalse);
+      branchRequests.add(path);
+      if (rejectBranchProducts && path == ApiEndpoints.getProducts) {
+        throw StateError('Authentication required');
+      }
+    }
     final partNo = data['part_no'];
     const paginatedPaths = {
       ApiEndpoints.downloadCategories,
@@ -89,6 +99,9 @@ class _RepeatSyncApi extends ApiService {
       ],
       ApiEndpoints.downloadCustomers => [
         if (updated) {'cust_id': 21, 'name': 'New customer'},
+      ],
+      ApiEndpoints.getTables when !AppState.isLoggedIn => [
+        {'ra_prcgrp_id': 15}, {'ra_prcgrp_id': 15},
       ],
       ApiEndpoints.listFavorites => [
         if (productsUnchanged) {'favp_id': 11, 'favp_name': 'jacket'},
@@ -437,5 +450,55 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     expect(savedProfile, contains('"user_profile":{"usr_id":44}'));
+
+    await AppState.expireUserSession();
+    await preferences.write('company_code', 'TEST');
+    await preferences.write('branch_id', '1');
+    await preferences.write('branch_token', 'verified-branch');
+    await preferences.write('base_url', 'https://example.test/');
+    Get.put<SyncService>(service);
+    api.updated = true;
+    api.addedCategoryAvailable = false;
+    api.vegetableCurryDisabled = false;
+    api.rejectBranchProducts = true;
+    await expectLater(
+      SyncController(purpose: SyncPurpose.branch).prepareBranch(),
+      throwsA(anything),
+    );
+    expect(await AppState.hasBranchCatalog(), isFalse);
+    api.rejectBranchProducts = false;
+    await SyncController(purpose: SyncPurpose.branch).prepareBranch();
+    expect(api.branchRequests, contains(ApiEndpoints.getProducts));
+    expect(api.branchRequests, contains(ApiEndpoints.listFavorites));
+    expect(api.branchRequests, contains(ApiEndpoints.getTables));
+    expect(await db.query('products', where: 'price_group_id = 15'), isNotEmpty);
+    expect(await AppState.hasBranchCatalog(), isTrue);
+    expect(await db.query('products'), isNotEmpty);
+    for (final user in [45, 46]) {
+      api.pageRequests.clear();
+      api.productRequests.clear();
+      await AppState.updateSession(profile: {'usr_id': user});
+      expect(await db.query('favorites'), isEmpty);
+      expect(await SyncController.prepareUserLogin(), isTrue);
+      expect(await AppState.requiresMasterSync(), isFalse);
+      expect(await db.query('products'), isNotEmpty);
+      expect(await db.query('favorites'), isNotEmpty);
+      expect(api.pageRequests, isEmpty);
+      expect(api.productRequests, isEmpty);
+      expect(await db.query('products', where: 'price_group_id = 15'), isNotEmpty);
+      expect(await storage.getFavoriteProducts(1, 15), isNotEmpty);
+      await AppState.expireUserSession();
+    }
+    api.rejectBranchProducts = true;
+    await expectLater(
+      SyncController(purpose: SyncPurpose.branch).prepareBranch(),
+      throwsA(anything),
+    );
+    expect(await AppState.hasBranchCatalog(), isTrue);
+    expect(await db.query('products'), isNotEmpty);
+    await preferences.write('branch_id', '2');
+    expect(await AppState.hasBranchCatalog(), isFalse);
+    await AppState.updateSession(profile: {'usr_id': 47});
+    expect(await db.query('products'), isEmpty);
   });
 }

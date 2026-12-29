@@ -496,8 +496,15 @@ class CashierController extends GetxController {
 
   bool _alreadyPaid = false;
 
+  bool get waitingForPaymentAccounts =>
+      isLoadingAccounts.value && paymentMethod.value != 'Credit';
+
   Future<void> settleOrder({bool isComp = false, bool exactCash = false}) async {
     if (isProcessing.value || _alreadyPaid) return;
+    if (!isComp && waitingForPaymentAccounts) {
+      showSafeSnackbar('account_required'.tr, 'payment_accounts_loading'.tr);
+      return;
+    }
     final isVat = AppState.cmpTaxType == 1;
     final taxId = normalizeCustomerTaxId(
       customerVatController.text,

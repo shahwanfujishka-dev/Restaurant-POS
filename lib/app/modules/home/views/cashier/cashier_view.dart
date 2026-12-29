@@ -976,7 +976,9 @@ class _CashierViewState extends State<CashierView> {
   );
 
   Widget _settleButton(BuildContext context, bool busy, {String? total}) => FilledButton(
-    onPressed: busy ? null : () => controller.settleOrder(exactCash: total != null),
+    onPressed: busy || controller.waitingForPaymentAccounts
+        ? null
+        : () => controller.settleOrder(exactCash: total != null),
     style: _settleStyle,
     child: AnimatedSwitcher(
       duration: CashierWidgets.motion(context),
@@ -990,7 +992,9 @@ class _CashierViewState extends State<CashierView> {
               children: [
                 Flexible(
                   child: Text(
-                    'settle_order'.tr,
+                    controller.waitingForPaymentAccounts
+                        ? 'payment_accounts_loading'.tr
+                        : 'settle_order'.tr,
                     textAlign: TextAlign.center,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,

@@ -15,6 +15,7 @@ import '../../../data/services/api_endpoints.dart';
 import '../../../data/services/api_services.dart';
 import '../../../data/utils/AppState.dart';
 import '../../../routes/app_pages.dart';
+import 'sync_controller.dart';
 
 class AuthController extends GetxController {
   final isPasswordVisible = false.obs;
@@ -271,6 +272,14 @@ class AuthController extends GetxController {
           final int taxType = branchData['cmp_tax_type'] ?? 1;
           debugPrint("✅ Branch Display Name: $bDisName");
 
+          final changedBranch = AppState.serverUrl != url ||
+              AppState.companyCode != code || branchId.value != bId;
+          if (changedBranch && AppState.branchToken.isNotEmpty) {
+            if (!await AppState.prepareBranchChange()) {
+              showSafeSnackbar("Unsynced sales", "Sync sales on the previous branch first.");
+              return;
+            }
+          }
           // Persist everything (awaited so nothing is lost on a debug stop)
           await storage.write('base_url', url);
           await storage.write('company_code', code);
@@ -300,6 +309,7 @@ class AuthController extends GetxController {
           isEditingBranchCode.value = false;
           showSafeSnackbar("✓ Verified", "Branch verified: $code");
           qrCodeController.clear();
+          Get.offAllNamed(Routes.SYNC, arguments: SyncPurpose.branch);
         }
       }
 
@@ -379,6 +389,18 @@ class AuthController extends GetxController {
           if (profile is! Map<String, dynamic>) {
             throw StateError('Login response is missing the user profile');
           }
+          // Upgrades and interrupted branch downloads may lack a snapshot.
+          if (Get.arguments != SyncPurpose.branch &&
+              AppState.branchScope != null && !await AppState.hasBranchCatalog()) {
+            final sync = SyncController(purpose: SyncPurpose.branch);
+            try {
+              await sync.prepareBranch();
+            } catch (error) {
+              debugPrint('Using authenticated catalog sync: $error');
+            } finally {
+              sync.onDelete();
+            }
+          }
           try {
             await AppState.updateSession(profile: profile);
           } on PendingSalesSignInError catch (pending) {
@@ -413,7 +435,14 @@ class AuthController extends GetxController {
           }
           passwordController.clear();
           debugPrint("Branch Disp: ${AppState.branchDisName}");
-          Get.offAllNamed('/sync');
+          final ready = await SyncController.prepareUserLogin();
+          if (!isClosed) {
+            if (ready) {
+              Get.offAllNamed(Routes.HOME);
+            } else {
+              Get.offAllNamed(Routes.SYNC, arguments: SyncPurpose.login);
+            }
+          }
         } else {
           debugPrint("❌ API ERROR: ${data['error']}");
 
