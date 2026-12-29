@@ -21,6 +21,7 @@ import '../../modules/home/controller/table_controller.dart';
 import '../Device_Roles/device_roles.dart';
 import '../models/order_type.dart';
 import '../utils/AppState.dart';
+import 'api_debug_log.dart';
 import 'api_endpoints.dart';
 import 'api_services.dart';
 import 'database_helper.dart';
@@ -36,12 +37,14 @@ typedef OrderSyncIssue = ({
   String reference,
   String table,
   int seats,
+  bool canReviewAttempt,
   bool canChangeTable,
   String reason,
 });
 
 extension OrderSyncIssueLocalization on OrderSyncIssue {
   String get localizedReason {
+    if (canReviewAttempt) return 'settings_review_attempt'.tr;
     if (Get.locale?.languageCode != 'ar' ||
         RegExp(r'[\u0600-\u06FF]').hasMatch(reason)) {
       return reason;
@@ -82,6 +85,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         cancelToken: cancel,
         options: Options(
           responseType: responseType,
+          extra: kDebugMode ? ApiDebugLog.orderSyncExtras(path) : null,
           sendTimeout: const Duration(seconds: 10),
           receiveTimeout: const Duration(seconds: 12),
         ),
@@ -508,13 +512,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
   }
 
-  /// Fills missing sales_ord_sub_id values on an edit payload from the server's current rows.
-  /// Returns false if the lookup failed (caller should skip this round, not post).
-  /// Fills missing sales_ord_sub_id values on an edit payload from the server's current rows.
-  /// Returns false if the lookup failed (caller should skip this round, not post).
   Future<bool> _fillSubIdsFromServer(Map<String, dynamic> payload) async {
-    final List items = (payload['sale_items'] as List?) ?? [];
-
     try {
       final res = await _postForSync(
         ApiEndpoints.getOrderDetails,
@@ -534,92 +532,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           : data;
       final List allSubs =
           (src is Map ? src['sales_order_sub'] : null) as List? ?? [];
-      if (allSubs.isEmpty) return false;
-
-      // Tolerant field readers: this endpoint's field names can differ
-      // from the add_sales_order response.
-      int subIdOf(Map s) => _toInt(s['sales_ord_sub_id'] ?? s['salesub_id']);
-      int prdOf(Map s) =>
-          _toInt(s['sales_ord_sub_prod_id'] ?? s['salesub_prd_id']);
-      int unitOf(Map s) => _toInt(
-        s['sales_ord_sub_unit_id'] ?? s['salesub_unit_id'] ?? s['sqs_unit_id'],
-      );
-      int parentOf(Map s) => _toInt(
-        s['sales_odr_sub_addon_parent_prd_id'] ?? s['addon_parent_prd_id'],
-      );
-      String keyOf(int prd, int unit, int parent) => '$prd|$unit|$parent';
-
-      // ignore voided rows (flags == 0)
-      final subs = allSubs.whereType<Map>().where((s) {
-        final f = s['sales_ord_sub_flags'];
-        return f == null || _toInt(f) != 0;
-      }).toList();
-
-      log(
-        "SyncService: server sub keys → "
-        "${subs.map((s) => '${keyOf(prdOf(s), unitOf(s), parentOf(s))}=${subIdOf(s)}').toList()}",
-      );
-
-      final serverIds = subs.map(subIdOf).toSet();
-
-      bool needs(dynamic v) =>
-          v == null ||
-          v.toString().isEmpty ||
-          v.toString() == 'null' ||
-          !serverIds.contains(_toInt(v));
-
-      // Pool of server sub ids per key
-      final Map<String, List<int>> pool = {};
-      for (final s in subs) {
-        pool
-            .putIfAbsent(keyOf(prdOf(s), unitOf(s), parentOf(s)), () => [])
-            .add(subIdOf(s));
-      }
-
-      // Remove ids the payload already uses, from ALL pools
-      for (final i in items) {
-        if (!needs(i['sales_ord_sub_id'])) {
-          final used = _toInt(i['sales_ord_sub_id']);
-          for (final list in pool.values) {
-            list.remove(used);
-          }
-        }
-      }
-
-      // Fill the missing ones
-      for (final i in items) {
-        if (!needs(i['sales_ord_sub_id'])) continue;
-
-        final prd = _toInt(i['salesub_prd_id']);
-        final unit = _toInt(i['salesub_unit_id']);
-        final parent = _toInt(i['addon_parent_prd_id']);
-
-        // 1) exact match: product + unit + parent
-        List<int>? ids = pool[keyOf(prd, unit, parent)];
-
-        // 2) fallback: same product + parent, any unit
-        if (ids == null || ids.isEmpty) {
-          for (final e in pool.entries) {
-            final p = e.key.split('|');
-            if (p[0] == '$prd' && p[2] == '$parent' && e.value.isNotEmpty) {
-              ids = e.value;
-              break;
-            }
-          }
-        }
-
-        if (ids != null && ids.isNotEmpty) {
-          i['sales_ord_sub_id'] = ids.removeAt(0);
-          if (_toInt(i['is_deleted']) != 1) {
-            i['is_edited'] = _toInt(i['salesub_qty']) != _toInt(i['oldqty']);
-          }
-        } else {
-          log(
-            "SyncService: no server row for $prd|$unit|$parent (${i['prd_name']}) — will be sent as new",
-          );
-        }
-      }
-      return true;
+      return _mapSubIds(payload, allSubs);
     } on _SyncNetworkPause {
       rethrow;
     } catch (e) {
@@ -628,12 +541,290 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
   }
 
+  bool _mapSubIds(Map<String, dynamic> payload, List allSubs) {
+    final List items = (payload['sale_items'] as List?) ?? [];
+    if (allSubs.isEmpty) return false;
+
+    // Tolerant field readers: this endpoint's field names can differ
+    // from the add_sales_order response.
+    int subIdOf(Map s) => _toInt(s['sales_ord_sub_id'] ?? s['salesub_id']);
+    int prdOf(Map s) =>
+        _toInt(s['sales_ord_sub_prod_id'] ?? s['salesub_prd_id']);
+    int unitOf(Map s) => _toInt(
+      s['sales_ord_sub_unit_id'] ?? s['salesub_unit_id'] ?? s['sqs_unit_id'],
+    );
+    int parentOf(Map s) => _toInt(
+      s['sales_odr_sub_addon_parent_prd_id'] ?? s['addon_parent_prd_id'],
+    );
+    String keyOf(int prd, int unit, int parent) => '$prd|$unit|$parent';
+
+    // ignore voided rows (flags == 0)
+    final subs = allSubs.whereType<Map>().where((s) {
+      final f = s['sales_ord_sub_flags'];
+      return f == null || _toInt(f) != 0;
+    }).toList();
+
+    log(
+      "SyncService: server sub keys → "
+      "${subs.map((s) => '${keyOf(prdOf(s), unitOf(s), parentOf(s))}=${subIdOf(s)}').toList()}",
+    );
+
+    if (subs.isEmpty) return false;
+    final serverIds = subs.map(subIdOf).toSet();
+
+    bool needs(dynamic v) =>
+        v == null ||
+        v.toString().isEmpty ||
+        v.toString() == 'null' ||
+        !serverIds.contains(_toInt(v));
+
+    // Pool of server sub ids per key
+    final Map<String, List<int>> pool = {};
+    for (final s in subs) {
+      pool
+          .putIfAbsent(keyOf(prdOf(s), unitOf(s), parentOf(s)), () => [])
+          .add(subIdOf(s));
+    }
+
+    // Remove ids the payload already uses, from ALL pools
+    for (final i in items) {
+      if (!needs(i['sales_ord_sub_id'])) {
+        final used = _toInt(i['sales_ord_sub_id']);
+        for (final list in pool.values) {
+          list.remove(used);
+        }
+      }
+    }
+
+    // Fill the missing ones
+    for (final i in items) {
+      if (!needs(i['sales_ord_sub_id'])) continue;
+
+      final prd = _toInt(i['salesub_prd_id']);
+      final unit = _toInt(i['salesub_unit_id']);
+      final parent = _toInt(i['addon_parent_prd_id']);
+
+      // 1) exact match: product + unit + parent
+      List<int>? ids = pool[keyOf(prd, unit, parent)];
+
+      // 2) fallback: same product + parent, any unit
+      if (ids == null || ids.isEmpty) {
+        for (final e in pool.entries) {
+          final p = e.key.split('|');
+          if (p[0] == '$prd' && p[2] == '$parent' && e.value.isNotEmpty) {
+            ids = e.value;
+            break;
+          }
+        }
+      }
+
+      if (ids != null && ids.isNotEmpty) {
+        i['sales_ord_sub_id'] = ids.removeAt(0);
+        if (_toInt(i['is_deleted']) != 1) {
+          i['is_edited'] = _toInt(i['salesub_qty']) != _toInt(i['oldqty']);
+        }
+      } else {
+        log(
+          "SyncService: no server row for $prd|$unit|$parent (${i['prd_name']}) — will be sent as new",
+        );
+      }
+    }
+    return true;
+  }
+
+  // A missing sale must be explicit. An error or an unexpected response
+  // must never be interpreted as permission to submit another settlement.
+  Future<Map?> _soldEdit(Map<String, dynamic> payload, int invoice) async {
+    final response = await _postForSync(ApiEndpoints.getSoldOrderDetails, data: {
+      'usr_id': payload['usr_id'],
+      'sales_odr_inv_no': invoice,
+      'cmp_tax': AppState.cmpTaxType,
+      'is_reprint': 1,
+    });
+    final body = response.data is String ? jsonDecode(response.data) : response.data;
+    if (response.statusCode != 200 || body is! Map || body['success'] == false ||
+        (body['status'] != null && _safeInt(body['status']) != 200) ||
+        body['message'] is Map && _safeInt(body['message']['status']) == 0) {
+      throw const FormatException('Could not verify live sale');
+    }
+    final data = body['data'];
+    if (data is List && data.isEmpty) return null;
+    if (data is Map && data.containsKey('preview')) {
+      final preview = data['preview'];
+      if (preview is List && preview.isEmpty &&
+          _safeInt(body['status']) == 200 &&
+          (data['pos_split_count'] ?? 0) == 0 &&
+          (data['pos_split'] == null ||
+              (data['pos_split'] is List && (data['pos_split'] as List).isEmpty))) {
+        return null;
+      }
+      if (preview is Map && preview.isNotEmpty) return preview;
+      throw const FormatException('Invalid or split sale preview');
+    }
+    if (data is Map && (data['sq_id'] != null || data['sales_odr_id'] != null)) {
+      return data;
+    }
+    throw const FormatException('Unexpected sold order response');
+  }
+
+  int? _minorUnits(dynamic value) {
+    final amount = double.tryParse('$value');
+    return amount != null && amount.isFinite ? (amount * 100).round() : null;
+  }
+
+  Future<void> _syncPaidEdit(
+    Map<String, dynamic> order,
+    Map<String, dynamic> payload,
+    Map processing,
+    Map<String, dynamic>? reviewed,
+  ) async {
+    final id = _safeInt(order['server_id']);
+    final invoice = _safeInt(payload['sq_inv_no']);
+    final total = _minorUnits(payload['sq_total']);
+    final session = AppState.sessionVersion;
+    final key = 'paid_edit_attempt_${order['uuid']}';
+    final originalRef = processing['sales_odr_branch_inv']?.toString().trim() ?? '';
+    final table = _safeInt(processing['rt_id']);
+    // Older versions used the same value for a lookup and an actual POST.
+    final legacy = jsonEncode([id, invoice, order['payload']]);
+    final attempt = 'submitted:$legacy';
+    bool current() => session == AppState.sessionVersion &&
+        AppState.isLoggedIn && !AppState.isChangingUser;
+    Future<void> hold(String message) =>
+        _reportOrderRejection(order, payload, {'msg': message});
+    bool matches(Map row) =>
+        _safeInt(row['sales_odr_id'] ?? row['sq_id']) == id &&
+        _safeInt(row['sales_odr_inv_no'] ?? row['sq_inv_no']) == invoice &&
+        (row['sq_branch_qt_no'] == null || originalRef.isEmpty ||
+            row['sq_branch_qt_no'] == originalRef) &&
+        (row['sales_odr_table_id'] == null || table <= 0 ||
+            _safeInt(row['sales_odr_table_id']) == table) &&
+        _minorUnits(row['tot_amount'] ?? row['sales_odr_total'] ?? row['sq_total']) == total;
+
+    if (id <= 0 || invoice <= 0 || total == null || total <= 0 ||
+        _safeInt(order['inv_no']) != invoice ||
+        _safeInt(processing['sq_id']) != id ||
+        _safeInt(processing['sq_inv_no']) != invoice) {
+      return hold('Check the live order ID, invoice and amount before settlement.');
+    }
+
+    Future<void> confirm(Map sale, {bool converted = false}) async {
+      if (!current()) return;
+      final reference = sale['sales_odr_sales_branch_inv']?.toString().trim() ?? '';
+      // The POS converts the order and payment together. Its order-level
+      // paid and tender fields can remain zero on a completed sale.
+      if (!matches(sale) || reference.isEmpty ||
+          (!converted && _settlementStatus(sale) != 3 && _safeInt(sale['sq_flag']) != 2)) {
+        await _dbHelper.saveSetting(key, attempt);
+        return hold('Verify sale $reference and payment for order $invoice. '
+            'No further settlement will be sent automatically.');
+      }
+      final saved = await _dbHelper.acknowledgeOrderUpload(
+        order, serverId: '$id', invNo: '$invoice', branchInv: reference,
+        includesPayment: true,
+      );
+      if (saved) {
+        orderSyncIssues.remove(order['uuid']);
+        if (Get.isRegistered<OrdersController>()) {
+          unawaited(Get.find<OrdersController>().refreshOrdersInBackground());
+        }
+      }
+    }
+
+    final attempted = await _dbHelper.getSetting(key);
+    if (!current()) return;
+    if (attempted != null && attempted != attempt && attempted != legacy) {
+      return hold('Order $invoice changed after a settlement attempt. Review the live sale.');
+    }
+    final sold = await _soldEdit(payload, invoice);
+    if (!current()) return;
+    if (sold != null) return confirm(sold);
+    if (attempted == attempt) {
+      return hold('Settlement was attempted for order $invoice. Verify the sale and payment.');
+    }
+    final open = await _lookupSettlement(payload, id, invoice, sold: false);
+    if (!current()) return;
+    if (open == null) return hold('Could not verify live order $invoice.');
+    if (_settlementStatus(open) == 3 ||
+        _safeInt(open['sales_odr_sales_inv_no']) > 0 ||
+        (open['sales_odr_sales_branch_inv'] ?? '').toString().trim().isNotEmpty) {
+      return confirm(open);
+    }
+    final rows = open['sales_order_sub'];
+    final items = payload['sale_items'];
+    if (rows is! List || items is! List || items.isEmpty ||
+        ![0, 1, 2].contains(_settlementStatus(open))) {
+      return hold('Live order $invoice has incomplete details or is no longer open.');
+    }
+    final needsReview = attempted == legacy;
+    if (rows.isEmpty || needsReview) {
+      if (!matches(open) || _settlementStatus(open) != 1 ||
+          originalRef.isEmpty || open['sales_odr_branch_inv'] != originalRef ||
+          table <= 0 || _safeInt(open['sales_odr_table_id']) != table ||
+          _minorUnits(open['sales_odr_paid']) != 0 ||
+          int.tryParse('${open['sales_odr_sales_inv_no']}') != 0 ||
+          items.any((item) => item is! Map || _safeInt(item['salesub_prd_id']) <= 0 ||
+              _safeInt(item['salesub_unit_id']) <= 0 ||
+              (num.tryParse('${item['salesub_qty']}') ?? 0) <= 0 ||
+              _safeInt(item['is_deleted']) != 0)) {
+        return hold('Empty live items for $invoice. Verify the original order before replacement.');
+      }
+      if (needsReview && (reviewed == null ||
+          reviewed['uuid'] != order['uuid'] ||
+          reviewed['local_id'] != order['local_id'] ||
+          reviewed['payload'] != order['payload'] ||
+          reviewed['updated_at'] != order['updated_at'])) {
+        return _reportOrderRejection(order, payload, {
+          'msg': 'settings_review_attempt'.tr,
+        }, canReviewAttempt: true);
+      }
+    }
+    if (rows.isEmpty) {
+      log('SyncService: Verified open order $invoice. Using complete local items.');
+    } else if (!_mapSubIds(payload, rows)) {
+      return hold('Could not match live items for order $invoice.');
+    }
+
+    // A lost response must survive restarts. Clear only on explicit rejection
+    // or in the transaction that acknowledges this exact local order.
+    await _dbHelper.saveSetting(key, attempt);
+    if (!current()) return;
+    final response = await _postForSync(ApiEndpoints.updateSalesOrder, data: payload);
+    if (!current()) return;
+    final data = response.data is String ? jsonDecode(response.data) : response.data;
+    final message = data is Map ? data['message'] : null;
+    if (response.statusCode == 200 && message is Map) {
+      if (message['status']?.toString() == '0') {
+        await _dbHelper.clearPaidEditAttempt(order['uuid'] as String);
+        return _reportOrderRejection(order, payload, message);
+      }
+      final preview = message['preview'];
+      if (data['success'] != false && message['status']?.toString() == '1' &&
+          preview is Map && matches(preview)) {
+        if ((preview['sales_odr_sales_branch_inv']?.toString().trim() ?? '').isNotEmpty) {
+          return confirm(preview, converted: true);
+        }
+      }
+    }
+    final verified = await _soldEdit(payload, invoice);
+    if (verified != null) return confirm(verified);
+    return hold('Settlement unconfirmed for $invoice. Verify the sale and payment.');
+  }
+
+
   Future<void> syncPendingOrders() async {
     if (_switchingOnline || _cart?.isProcessing.value == true) return;
     await _syncPendingOrders();
   }
 
-  Future<void> _syncPendingOrders() async {
+  Future<void> retryReviewedAttempt(OrderSyncIssue issue, Map<String, dynamic> row) async {
+    if (_switchingOnline || _cart?.isProcessing.value == true ||
+        !issue.canReviewAttempt || issue.uuid != row['uuid'] ||
+        orderSyncIssues[issue.uuid] != issue) return;
+    await _syncPendingOrders(reviewed: row);
+  }
+
+  Future<void> _syncPendingOrders({Map<String, dynamic>? reviewed}) async {
     if (!AppState.isLoggedIn || AppState.isChangingUser) {
       log('SyncService: Live order sync skipped (no stable login session).');
       return;
@@ -699,7 +890,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           }
         } else {
           attempted.add(uuid);
-          await _syncOrder(o);
+          await _syncOrder(o, reviewed: reviewed);
         }
       }
 
@@ -714,7 +905,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       for (final o in remaining) {
         if (attempted.contains(o['uuid'])) continue;
         report('orders_finish', finished++, toFinish);
-        await _syncOrder(o);
+        await _syncOrder(o, reviewed: reviewed);
       }
 
       if (finished > 0) report('orders_finish', finished, toFinish);
@@ -780,6 +971,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     Map<String, dynamic> payload,
     Map message, {
     bool creating = false,
+    bool canReviewAttempt = false,
   }) async {
     final uuid = order['uuid'] as String;
     final reference = [order['branch_inv'], order['inv_no'], uuid]
@@ -800,6 +992,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       reference: reference,
       table: tableName.toString().trim(),
       seats: seats,
+      canReviewAttempt: canReviewAttempt,
       canChangeTable: creating && seatRejected && seats > 0 &&
           _safeInt(payload['pos_odr_type']) == OrderType.dineIn.id &&
           table is Map && _safeInt(table['rt_id']) > 0,
@@ -891,6 +1084,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         reference: issue.reference,
         table: table.name,
         seats: issue.seats,
+        canReviewAttempt: false,
         canChangeTable: false,
         reason: 'Table updated. Upload is pending.',
       );
@@ -999,6 +1193,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
   Future<void> refreshMasterCatalog(
     Future<void> Function(DatabaseHelper staging) download, {
     required bool fullRefresh,
+    bool userOnly = false,
     bool Function()? isCancelled,
   }) async {
     final userId = AppState.userId;
@@ -1015,6 +1210,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     await _dbHelper.replaceMasterCatalog(
       download,
       fullRefresh: fullRefresh,
+      userOnly: userOnly,
       checkSession: checkSession,
     );
     checkSession();
@@ -1791,6 +1987,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           ? jsonDecode(response.data)
           : response.data;
       if (response.statusCode != 200 || decoded is! Map ||
+          (decoded['status'] != null && _safeInt(decoded['status']) != 200) ||
           decoded['success'] == false) {
         return null;
       }
@@ -1861,7 +2058,9 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
   final _inFlight = <String>{};
 
-  Future<void> _syncOrder(Map<String, dynamic> order) async {
+  Future<void> _syncOrder(Map<String, dynamic> order, {
+    Map<String, dynamic>? reviewed,
+  }) async {
     final String uuid = order['uuid'];
     if (await _dbHelper.isRecoveredOrderHeld(uuid)) {
       log('SyncService: Live order $uuid skipped (recovery hold).');
@@ -1994,6 +2193,12 @@ class SyncService extends GetxService with WidgetsBindingObserver {
           return;
         }
 
+        ApiDebugLog.preparedOrder(sqInvNo, payload);
+        if (settled && _safeInt(payload['sale_pay_type']) > 0 &&
+            _safeInt(payload['is_compliment']) == 0) {
+          await _syncPaidEdit(order, payload, processingTable.first as Map, reviewed);
+          return;
+        }
         final ok = await _fillSubIdsFromServer(payload);
         if (!ok) {
           await _reportOrderRejection(order, payload, const {

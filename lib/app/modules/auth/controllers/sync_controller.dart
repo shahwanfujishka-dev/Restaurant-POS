@@ -15,6 +15,8 @@ import '../../../routes/app_pages.dart';
 import '../../cart/controller/cart_controller.dart';
 import '../../../../helper/screen_type.dart';
 
+enum SyncPurpose { branch, login, manual }
+
 enum SyncStage { connection, tables, menu, workspace, finalizing }
 
 class SyncController extends GetxController {
@@ -22,6 +24,29 @@ class SyncController extends GetxController {
   final DatabaseHelper _dbHelper = DatabaseHelper.instance;
 
   final isCaptain = AppState.isCaptain;
+  SyncController({SyncPurpose? purpose, this.inline = false})
+      : purpose = purpose ?? (Get.arguments is SyncPurpose
+            ? Get.arguments as SyncPurpose
+            : SyncPurpose.manual);
+
+  final SyncPurpose purpose;
+  final bool inline;
+
+  static Future<bool> prepareUserLogin() async {
+    if (!await AppState.hasBranchCatalog()) return false;
+    final controller = SyncController(purpose: SyncPurpose.login, inline: true)
+      .._reuseCatalog = true;
+    try {
+      await Get.find<SyncService>().runMasterSync(controller._downloadMasterData);
+      return true;
+    } catch (error) {
+      log('Opening sync screen to retry user data', error: error);
+      return false;
+    } finally {
+      controller.onDelete();
+    }
+  }
+  bool _reuseCatalog = false;
   final stage = SyncStage.connection.obs;
   final progress = 0.0.obs;
   final statusMessage = 'initializing_sync'.tr.obs;
@@ -88,7 +113,7 @@ class SyncController extends GetxController {
       'bulk_product_units',
       (path, {required data}) => _postForSync(
         path,
-        data: {'usr_id': userId, ...data},
+        data: {if (userId > 0) 'usr_id': userId, ...data},
       ),
       (page, _) async {
         await staging.insertBulkProductUnits(page);
@@ -121,17 +146,31 @@ class SyncController extends GetxController {
     statusMessage.value = 'fetching_data'.tr;
 
     try {
+      if (purpose == SyncPurpose.branch) {
+        await prepareBranch();
+        if (!isClosed) Get.offAllNamed(Routes.AUTH);
+        return;
+      }
+      _reuseCatalog = purpose == SyncPurpose.login && await AppState.hasBranchCatalog();
       await Get.find<SyncService>().runMasterSync(_downloadMasterData);
       if (isClosed) return;
       progress.value = 1.0;
       isComplete.value = true;
-      await Future<void>.delayed(const Duration(milliseconds: 1400));
+      if (!_reuseCatalog) {
+        await Future<void>.delayed(const Duration(milliseconds: 1400));
+      }
       if (!isClosed) {
         Get.offAllNamed(Routes.HOME);
       }
     } catch (error, stackTrace) {
       if (isClosed) return;
       log("Master sync failed", error: _requestFailure ?? error, stackTrace: stackTrace);
+      if (purpose == SyncPurpose.branch) {
+        // Some servers require an employee ID even for shared endpoints.
+        // Avoid immediately retrying a rejected branch request on login.
+        Get.offAllNamed(Routes.AUTH, arguments: SyncPurpose.branch);
+        return;
+      }
       hasError.value = true;
     } finally {
       _running = false;
@@ -211,7 +250,7 @@ class SyncController extends GetxController {
           ).timeout(const Duration(seconds: 45));
         } catch (error) {
           if (token.isCancelled || isClosed) rethrow;
-          if (!_isConnectionFailure(error)) {
+          if (inline || purpose == SyncPurpose.branch || !_isConnectionFailure(error)) {
             _requestFailure = error;
             _stopRequests();
             rethrow;
@@ -238,11 +277,59 @@ class SyncController extends GetxController {
     }
   }
 
+  Set<int> _priceGroups(List<dynamic> areas) => {
+    0,
+    for (final area in areas)
+      int.tryParse('${area['ra_prcgrp_id']}') ?? 0,
+  };
+
+  List<Map<String, dynamic>> _favorites(List<dynamic> rows) {
+    final favorites = <Map<String, dynamic>>[];
+    for (final json in rows) {
+      final id = json['fav_id'] ?? json['favp_id'] ?? json['id'];
+      if (id == null) continue;
+      favorites.add({
+        'id': id,
+        'name': json['fav_name'] ?? json['favp_name'] ?? json['name'] ?? '',
+        'image': json['fav_img_url'] ?? json['favp_img_url'] ?? json['image'] ?? '',
+      });
+    }
+    return favorites;
+  }
+
+  Future<void> prepareBranch() async {
+    if (purpose != SyncPurpose.branch) throw StateError('Expected branch sync');
+    final scope = AppState.branchScope;
+    final token = AppState.branchToken;
+    void checkBranch() {
+      if (scope == null || AppState.branchScope != scope || isClosed ||
+          AppState.branchToken != token || AppState.isLoggedIn || AppState.isChangingUser) {
+        throw StateError('Branch changed during download');
+      }
+    }
+
+    checkBranch();
+    await _dbHelper.replaceMasterCatalog((staging) async {
+      await _downloadShared(staging);
+      // Discover menu scopes before login. Employee table assignments and
+      // visible favorite names are still refreshed with the employee token.
+      final metadata = await Future.wait([
+        _postForSync(ApiEndpoints.getTables, data: {}),
+        _postForSync(ApiEndpoints.listFavorites, data: {}),
+      ]);
+      final groups = _priceGroups(SyncService.masterRows(metadata[0]));
+      final favorites = _favorites(SyncService.masterRows(metadata[1]));
+      await _downloadMenu(staging, groups, favorites);
+      await _fetchAddonsPaginated(staging, 0);
+      await staging.saveSetting(DatabaseHelper.branchCatalogKey, scope!);
+    }, fullRefresh: true, checkSession: checkBranch);
+  }
+
   Future<void> _downloadMasterData() async {
     late final List<dynamic> soldOrders;
     await Get.find<SyncService>().refreshMasterCatalog((staging) async {
       soldOrders = await _downloadCatalog(staging);
-    }, fullRefresh: true, isCancelled: () => isClosed);
+    }, fullRefresh: true, userOnly: _reuseCatalog, isCancelled: () => isClosed);
     if (isClosed) return;
     if (isCaptain) {
       stage.value = SyncStage.workspace;
@@ -254,9 +341,7 @@ class SyncController extends GetxController {
     unawaited(_cacheSoldOrderDetails(soldOrders));
   }
 
-  Future<List<dynamic>> _downloadCatalog(DatabaseHelper staging) async {
-    final int userId = int.tryParse(AppState.userId) ?? 0;
-
+  Future<void> _downloadShared(DatabaseHelper staging) async {
     final (_, _, apiResults) = await (
       SyncService.downloadMasterCategories(staging, _postForSync),
       SyncService.downloadMasterCustomers(
@@ -266,16 +351,42 @@ class SyncController extends GetxController {
       ),
       Future.wait([
         _postForSync(
+          ApiEndpoints.getVatType,
+          data: {"part_no": 0, "limit": 500, "sync_time": ""},
+        ),
+        _postForSync(
+          ApiEndpoints.downloadUnits,
+          data: {"part_no": 0, "limit": "", "sync_time": ""},
+        ),
+        _postForSync(
+          ApiEndpoints.downloadStockUnitRates,
+          data: {"part_no": 0, "limit": "", "sync_time": ""},
+        ),
+      ]),
+    ).wait;
+    final vatResponse = apiResults[0];
+    if (vatResponse.statusCode == 200) {
+      final data = vatResponse.data['data'];
+      if (data is Map && data['vat_type'] != null) {
+        await staging.saveSetting('vat_type', data['vat_type'].toString());
+      }
+    }
+    await staging.insertUnits(SyncService.masterRows(apiResults[1]));
+    await staging.insertStockUnitRates(SyncService.masterRows(apiResults[2]));
+  }
+
+  Future<List<dynamic>> _downloadCatalog(DatabaseHelper staging) async {
+    final int userId = int.tryParse(AppState.userId) ?? 0;
+    final (_, apiResults) = await (
+      _reuseCatalog ? Future<void>.value() : _downloadShared(staging),
+      Future.wait([
+        _postForSync(
           ApiEndpoints.getTables,
           data: {"usr_id": userId},
         ),
         _postForSync(
           ApiEndpoints.listFavorites,
           data: {"usr_id": userId},
-        ),
-        _postForSync(
-          ApiEndpoints.getVatType,
-          data: {"part_no": 0, "limit": 500, "sync_time": ""},
         ),
         _postForSync(
           ApiEndpoints.getBranchCashAccounts,
@@ -300,14 +411,6 @@ class SyncController extends GetxController {
           ApiEndpoints.getUpiSettings,
           data: {"usr_id": userId},
         ),
-        _postForSync(
-          ApiEndpoints.downloadUnits,
-          data: {"part_no": 0, "limit": "", "sync_time": ""},
-        ),
-        _postForSync(
-          ApiEndpoints.downloadStockUnitRates,
-          data: {"part_no": 0, "limit": "", "sync_time": ""},
-        ),
       ]),
     ).wait;
 
@@ -315,12 +418,11 @@ class SyncController extends GetxController {
     statusMessage.value = 'processing_metadata'.tr;
 
     final tablesResponse = apiResults[0];
-    final vatResponse = apiResults[2];
-    final cashAccResponse = apiResults[3];
-    final bankAccResponse = apiResults[4];
-    final soldOrdersResponse = apiResults[5];
-    final captainsResponse = apiResults[6];
-    final upiResponse = apiResults[7];
+    final cashAccResponse = apiResults[2];
+    final bankAccResponse = apiResults[3];
+    final soldOrdersResponse = apiResults[4];
+    final captainsResponse = apiResults[5];
+    final upiResponse = apiResults[6];
 
     if (upiResponse.statusCode == 200) {
       var upiData = upiResponse.data['data'];
@@ -338,12 +440,6 @@ class SyncController extends GetxController {
       await staging.insertCaptains(captainsData.cast<Map<String, dynamic>>());
     }
 
-    if (vatResponse.statusCode == 200) {
-      final data = vatResponse.data['data'];
-      if (data != null && data['vat_type'] != null) {
-        await staging.saveSetting('vat_type', data['vat_type'].toString());
-      }
-    }
 
     if (cashAccResponse.statusCode == 200) {
       final List<dynamic> data = cashAccResponse.data['data'] ?? [];
@@ -354,31 +450,9 @@ class SyncController extends GetxController {
       await staging.insertLedgers(data.cast<Map<String, dynamic>>(), 'bank');
     }
 
-    final categories = await staging.getCategories();
 
-    Set<int> priceGroupIds = {0};
-    List<dynamic> areasData = [];
-    if (tablesResponse.statusCode == 200) {
-      areasData = tablesResponse.data['data'] ?? [];
-      for (var area in areasData) {
-        priceGroupIds.add((area['ra_prcgrp_id'] as num? ?? 0).toInt());
-      }
-    }
-
-    final List<Map<String, dynamic>> favorites = [];
-    if (apiResults[1].statusCode == 200) {
-      final List<dynamic> favData = apiResults[1].data['data'] ?? [];
-      for (var json in favData) {
-        final dynamic fId = json['fav_id'] ?? json['favp_id'] ?? json['id'];
-        if (fId != null) {
-          favorites.add({
-            'id': fId,
-            'name': json['fav_name'] ?? json['favp_name'] ?? json['name'] ?? '',
-            'image': json['fav_img_url'] ?? json['favp_img_url'] ?? json['image'] ?? '',
-          });
-        }
-      }
-    }
+    final areasData = SyncService.masterRows(tablesResponse);
+    final favorites = _favorites(SyncService.masterRows(apiResults[1]));
 
     stage.value = SyncStage.tables;
     statusMessage.value = 'sync_saving_tables'.tr;
@@ -387,38 +461,39 @@ class SyncController extends GetxController {
       staging.insertFavorites(favorites),
     ]);
 
+    if (!_reuseCatalog) {
+      await _downloadMenu(staging, _priceGroups(areasData), favorites);
+      stage.value = SyncStage.finalizing;
+      statusMessage.value = 'finalizing_addons'.tr;
+      progress.value = 0.90;
+      await _fetchAddonsPaginated(staging, userId);
+    }
+    return soldOrdersResponse.data['data'] as List? ?? [];
+  }
+
+  Future<void> _downloadMenu(
+    DatabaseHelper staging,
+    Set<int> priceGroupIds,
+    List<Map<String, dynamic>> favorites,
+  ) async {
     progress.value = 0.15;
 
     stage.value = SyncStage.menu;
     statusMessage.value = 'processing_metadata'.tr;
-    final unitsData = SyncService.masterRows(apiResults[8]);
-    await staging.insertUnits(unitsData);
-
+    final categories = await staging.getCategories();
     final posCategories = categories.where((c) => c['cat_pos'] == "1").toList();
-    totalCount.value = priceGroupIds.length * (1 + posCategories.length + favorites.length);
+    totalCount.value = priceGroupIds.length *
+        (1 + posCategories.length + favorites.length);
     syncedCount.value = 0;
 
     await _syncProductsParallel(staging, posCategories, priceGroupIds, favorites);
-
-    if (!isCaptain) {
-      stage.value = SyncStage.workspace;
-      statusMessage.value = 'sync_saving_stock'.tr;
-    }
-    final ratesData = SyncService.masterRows(apiResults[9]);
-    await staging.insertStockUnitRates(ratesData);
-
-    if (!isCaptain) stage.value = SyncStage.finalizing;
-    statusMessage.value = 'finalizing_addons'.tr;
-    progress.value = 0.90;
-
-    await _fetchAddonsPaginated(staging, userId);
-
-    return soldOrdersResponse.data['data'] as List? ?? [];
   }
 
   // Receipt previews can be fetched on demand when reprinting.
   Future<void> _cacheSoldOrderDetails(List<dynamic> soldOrders) async {
+    final session = AppState.sessionVersion;
     for (final orders in _chunked(soldOrders, 5)) {
+      if (AppState.sessionVersion != session || !AppState.isLoggedIn) return;
       await Future.wait(orders.map((order) async {
         final invNo = order['sales_odr_inv_no'];
         if (invNo != null) await _fetchAndCacheSoldOrderDetails(invNo);
@@ -439,7 +514,8 @@ class SyncController extends GetxController {
         },
       );
 
-      if (response.statusCode == 200) {
+      if (response.statusCode == 200 && AppState.isLoggedIn &&
+          userId.toString() == AppState.userId) {
         final data = response.data['data'];
         if (data != null && data['preview'] != null) {
           final preview = data['preview'];
@@ -522,7 +598,7 @@ class SyncController extends GetxController {
     int? favId,
   }) async {
     final requestData = <String, dynamic>{
-      "usr_id": int.tryParse(AppState.userId) ?? 0,
+      if (purpose != SyncPurpose.branch) "usr_id": int.tryParse(AppState.userId) ?? 0,
       "price_group_id": pgId,
       "keyword": "",
     };

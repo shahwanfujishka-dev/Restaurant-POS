@@ -116,6 +116,14 @@ void main() async {
 }
 
 Future<void> _initializeCrashReporting() async {
+  if (Platform.isMacOS) {
+    final resources = File(Platform.resolvedExecutable).parent.parent;
+    final config = File('${resources.path}/Resources/GoogleService-Info.plist');
+    if (!await config.exists()) {
+      _markStartup('firebase_skipped');
+      return;
+    }
+  }
   try {
     await Firebase.initializeApp();
     await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(!kDebugMode);

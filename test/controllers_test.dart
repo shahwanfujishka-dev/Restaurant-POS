@@ -7,6 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:restaurant_pos/app/data/services/database_helper.dart';
+import 'package:restaurant_pos/app/routes/app_pages.dart';
 import 'package:get/get.dart' hide Response;
 import 'package:get_storage/get_storage.dart';
 import 'package:restaurant_pos/app/data/Device_Roles/device_roles.dart';
@@ -131,6 +135,8 @@ void main() {
           pathProvider,
           (_) async => storageDirectory.path,
         );
+    // Backups may finish after a widget test resets the platform channels.
+    GetStorage('GetStorage', storageDirectory.path);
     await GetStorage.init();
   });
 
@@ -931,11 +937,18 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(deviceInfo, null));
 
     Get.reset();
+    FlutterSecureStorage.setMockInitialValues({});
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    DatabaseHelper.configureDatabasesDirectory(storageDirectory.path);
     final api = _BranchVerificationApi();
     Get.put<ApiService>(api);
     final controller = Get.put(AuthController());
     final storage = GetStorage();
-    await tester.pumpWidget(GetMaterialApp(home: const Scaffold()));
+    await tester.pumpWidget(GetMaterialApp(
+      home: const Scaffold(),
+      getPages: [GetPage(name: Routes.SYNC, page: () => const Scaffold())],
+    ));
 
     await tester.runAsync(() => controller.updateBranchConfig({
       'server_url': 'https://first.example/',

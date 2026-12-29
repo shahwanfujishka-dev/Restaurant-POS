@@ -2877,6 +2877,18 @@ class OrdersController extends GetxController {
         );
         if (choice == null) return;
         await sync.changePaidOrderSyncTable(issue, row, choice.area, choice.table);
+      } else if (issue.canReviewAttempt) {
+        final confirmed = await Get.dialog<bool>(AlertDialog(
+          title: Text(title),
+          content: Text('settings_confirm_no_sale'.trParams({'invoice': '${row['inv_no']}'})),
+          actions: [
+            TextButton(onPressed: () => Get.back(result: false), child: Text('close'.tr)),
+            FilledButton(onPressed: () => Get.back(result: true),
+                child: Text('settings_confirm_retry'.tr)),
+          ],
+        ));
+        if (confirmed != true) return;
+        await sync.retryReviewedAttempt(issue, row);
       } else {
         await sync.syncPendingOrders();
       }
