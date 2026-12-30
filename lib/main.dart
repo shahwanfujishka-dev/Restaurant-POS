@@ -69,7 +69,7 @@ void main() async {
     ),
   );
 
-// GetStorage().erase();
+ GetStorage().erase();
   // Capture the existing native database directory on mobile before switching
   // the sqflite-compatible API to the SQLCipher-backed FFI implementation.
   final legacyMobileDatabasesPath =
