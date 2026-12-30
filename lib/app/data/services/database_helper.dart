@@ -45,6 +45,15 @@ class DatabaseHelper {
 
   static const productSyncCheckpointPrefix = 'master_product_sync_time:';
 
+  static const branchCatalogKey = 'branch_catalog_v2';
+  static const _branchTables = {
+    'categories', 'products', 'favorite_products', 'bulk_product_units', 'units',
+    'stock_unit_rates', 'customers',
+  };
+  static const _userTables = [
+    'areas', 'pos_tables', 'favorites', 'ledgers', 'captains',
+  ];
+
   static const _catalogTables = [
     'categories',
     'products',
@@ -64,6 +73,7 @@ class DatabaseHelper {
   Future<void> replaceMasterCatalog(
     Future<void> Function(DatabaseHelper staging) download, {
     required bool fullRefresh,
+    bool userOnly = false,
     required void Function() checkSession,
   }) async {
     final staging = DatabaseHelper._masterStaging();
@@ -72,7 +82,7 @@ class DatabaseHelper {
       checkSession();
       final snapshot = await staging.database;
       final live = await database;
-      final replacementTables = [
+      final replacementTables = userOnly ? _userTables : [
         ..._catalogTables,
         if (fullRefresh) ...['product_units', 'common_addons', 'customers'],
       ];
@@ -81,7 +91,10 @@ class DatabaseHelper {
           await txn.delete(table);
           await _copyMasterRows(snapshot, txn, table);
         }
-        if (!fullRefresh) {
+        if (!userOnly) {
+          await txn.delete('app_settings', where: 'key = ?', whereArgs: [branchCatalogKey]);
+        }
+        if (!fullRefresh && !userOnly) {
           // Manual sync adds basic fallback units alongside detailed units.
           await _copyMasterRows(
             snapshot,
@@ -90,7 +103,7 @@ class DatabaseHelper {
             insertMissing: true,
           );
         }
-        if (!fullRefresh) {
+        if (!fullRefresh && !userOnly) {
           await _copyMasterRows(snapshot, txn, 'customers');
         }
         // A price group, category or favorite can disappear from the catalog.
@@ -2752,6 +2765,11 @@ CREATE TABLE orders (
   }
 
   /// A response for an older upload must leave a newer local edit pending.
+  Future<void> clearPaidEditAttempt(String uuid) async {
+    final db = await database;
+    await db.delete('app_settings', where: 'key = ?', whereArgs: ['paid_edit_attempt_$uuid']);
+  }
+
   Future<bool> acknowledgeOrderUpload(
     Map<String, dynamic> uploaded, {
     required String serverId,
@@ -2798,6 +2816,8 @@ CREATE TABLE orders (
           ],
         );
       } else if (includesPayment) {
+        await txn.delete('app_settings', where: 'key = ?',
+            whereArgs: ['paid_edit_attempt_$uuid']);
         await txn.update(
           'payments',
           {'is_synced': 1},
@@ -3265,6 +3285,7 @@ CREATE TABLE orders (
     required bool usesHub,
     bool keepPendingSales = false,
     bool clearBranch = false,
+    String? branchScope,
     int? confirmedDiscardCount,
   }) async {
     final db = await database;
@@ -3282,6 +3303,9 @@ CREATE TABLE orders (
         where: 'type = ?',
         whereArgs: ['table'],
       );
+      final retainCatalog = !clearBranch && branchScope != null &&
+          (await txn.query('app_settings', where: 'key = ? AND value = ?',
+              whereArgs: [branchCatalogKey, branchScope])).isNotEmpty;
       const printerTables = {'token_printer_assignments', 'category_printers'};
       const salesTables = ['order_items', 'payments', 'orders'];
       if (!preservePending) {
@@ -3293,15 +3317,17 @@ CREATE TABLE orders (
         final name = row['name'] as String;
         if (name.startsWith('sqlite_') || name == 'android_metadata') continue;
         if (salesTables.contains(name) ||
+            (retainCatalog && _branchTables.contains(name)) ||
             (!clearBranch && printerTables.contains(name))) {
           continue;
         }
         if (name == 'app_settings') {
           final retainedKeys = [
             if (!clearBranch) ...['receipt_printer_*', 'receipt_paper_width'],
+            if (retainCatalog) ...[branchCatalogKey, 'vat_type', 'catalog_revision'],
             'local_inv_seq_*',
             'local_so_seq_*',
-            if (preservePending) ...['sync_step1_*', 'reserved_inv_*'],
+            if (preservePending) ...['sync_step1_*', 'reserved_inv_*', 'paid_edit_attempt_*'],
           ];
           await txn.delete(
             name,

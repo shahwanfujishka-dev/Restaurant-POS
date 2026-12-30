@@ -176,16 +176,16 @@ class SettingsView extends GetView<SettingsController> {
         );
       }),
       if (DatabaseHelper.supportsRecovery) ...[
-        Divider(height: 1, color: colors.border),
-        ListTile(
-          leading: Icon(Icons.folder_outlined, color: colors.subtext),
-          title: Text('backup_support_files'.tr),
-          subtitle: Text('backup_support_hint'.tr),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute<void>(builder: (_) => const BackupFilesView()),
-          ),
-        ),
+        // Divider(height: 1, color: colors.border),
+        // ListTile(
+        //   leading: Icon(Icons.folder_outlined, color: colors.subtext),
+        //   title: Text('backup_support_files'.tr),
+        //   subtitle: Text('backup_support_hint'.tr),
+        //   trailing: const Icon(Icons.chevron_right),
+        //   onTap: () => Navigator.of(context).push(
+        //     MaterialPageRoute<void>(builder: (_) => const BackupFilesView()),
+        //   ),
+        // ),
         Divider(height: 1, color: colors.border),
         ListTile(
           leading: Icon(Icons.settings_backup_restore, color: colors.subtext),

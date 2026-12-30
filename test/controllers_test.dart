@@ -7,6 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_screenutil/flutter_screenutil.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:restaurant_pos/app/data/services/database_helper.dart';
+import 'package:restaurant_pos/app/routes/app_pages.dart';
 import 'package:get/get.dart' hide Response;
 import 'package:get_storage/get_storage.dart';
 import 'package:restaurant_pos/app/data/Device_Roles/device_roles.dart';
@@ -35,6 +39,11 @@ import 'package:restaurant_pos/app/theme/app_theme.dart';
 import 'package:restaurant_pos/app/theme/theme_controller.dart';
 
 class _LocalModeSettings extends SettingsController {
+  bool connected = true;
+
+  @override
+  Future<bool> checkDownloadConnection() async => connected;
+
   @override
   void onInit() {}
 
@@ -131,6 +140,8 @@ void main() {
           pathProvider,
           (_) async => storageDirectory.path,
         );
+    // Backups may finish after a widget test resets the platform channels.
+    GetStorage('GetStorage', storageDirectory.path);
     await GetStorage.init();
   });
 
@@ -224,6 +235,35 @@ void main() {
       },
     );
   }
+
+  testWidgets('Connection loss stops a running order download', (tester) async {
+    GetStorage().writeInMemory('device_role_override', DeviceRole.server.name);
+    GetStorage().writeInMemory('operation_mode', OperationMode.local.name);
+    Get.put<SyncService>(_SyncWithoutPolling());
+    final orders = _OrdersForLocalMode();
+    Get.put<OrdersController>(orders);
+    final controller = _LocalModeSettings();
+    await tester.pumpWidget(
+      GetMaterialApp(
+        translations: AppTranslations(),
+        locale: const Locale('en', 'US'),
+        home: const Scaffold(),
+      ),
+    );
+
+    final retry = controller.retryLocalOrderDownload();
+    await tester.pumpAndSettle();
+    expect(find.text('Checked 1 of 3 order details'), findsOneWidget);
+    controller.connected = false;
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    await retry;
+    expect(orders.downloadCancellation?.isCancelled, isTrue);
+    expect(find.textContaining('No Internet Connection'), findsOneWidget);
+    expect(controller.isChangingRole.value, isFalse);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+  });
 
   testWidgets('Local mode retries missing order details without switching mode', (
     tester,
@@ -948,11 +988,18 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(deviceInfo, null));
 
     Get.reset();
+    FlutterSecureStorage.setMockInitialValues({});
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    DatabaseHelper.configureDatabasesDirectory(storageDirectory.path);
     final api = _BranchVerificationApi();
     Get.put<ApiService>(api);
     final controller = Get.put(AuthController());
     final storage = GetStorage();
-    await tester.pumpWidget(GetMaterialApp(home: const Scaffold()));
+    await tester.pumpWidget(GetMaterialApp(
+      home: const Scaffold(),
+      getPages: [GetPage(name: Routes.SYNC, page: () => const Scaffold())],
+    ));
 
     await tester.runAsync(() => controller.updateBranchConfig({
       'server_url': 'https://first.example/',
@@ -1088,6 +1135,22 @@ void main() {
       expect(footer.bottom, viewport.height);
       expect(find.text('checkout_payment_method').hitTestable(), findsOneWidget);
       expect(find.text('settle_order').hitTestable(), findsOneWidget);
+
+      final cashier = Get.find<CashierController>();
+      cashier.selectedCashLedgerId.value = 42;
+      cashier.isLoadingAccounts.value = true;
+      await tester.pumpAndSettle();
+      final loading = find.widgetWithText(FilledButton, 'payment_accounts_loading');
+      expect(tester.widget<FilledButton>(loading).onPressed, isNull);
+      await cashier.settleOrder(exactCash: true);
+      await tester.pumpAndSettle();
+      expect(cashier.selectedCashLedgerId.value, 42);
+      expect(cashier.isProcessing.value, isFalse);
+      cashier.isLoadingAccounts.value = false;
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+      final ready = find.widgetWithText(FilledButton, 'settle_order');
+      expect(tester.widget<FilledButton>(ready).onPressed, isNotNull);
 
       final longOrder = viewport.width == 1280 || viewport.width == 320;
       final details = find.text('order_details (${longOrder ? 32 : 2})');

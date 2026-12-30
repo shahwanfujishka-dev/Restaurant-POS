@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:get/get_core/src/get_main.dart';
@@ -76,6 +77,20 @@ class AppState {
       isCaptain ? const [OrderType.dineIn] : OrderType.values;
 
   static const _masterSyncKey = 'master_sync_user_id';
+
+  static String? get branchScope {
+    final id = _storage.read('branch_id')?.toString() ?? '';
+    if (branchToken.isEmpty || serverUrl.isEmpty || companyCode.isEmpty || id.isEmpty) {
+      return null;
+    }
+    return jsonEncode([serverUrl, companyCode, id]);
+  }
+
+  static Future<bool> hasBranchCatalog() async {
+    final scope = branchScope;
+    return scope != null &&
+        await DatabaseHelper.instance.getSetting(DatabaseHelper.branchCatalogKey) == scope;
+  }
 
   static Future<bool> requiresMasterSync() async {
     final syncedUserId = await DatabaseHelper.instance.getSetting(_masterSyncKey);
@@ -171,6 +186,28 @@ class AppState {
   static bool get _usesHub =>
       DeviceConfig.isLocal && DeviceConfig.role == DeviceRole.client;
 
+  static Future<bool> prepareBranchChange() async {
+    if (isLoggedIn || isChangingUser) return false;
+    isChangingUser = true;
+    _sessionVersion++;
+    try {
+      final pending = await DatabaseHelper.instance.clearUserData(
+        usesHub: _usesHub,
+        clearBranch: true,
+      );
+      if (pending != 0) return false;
+      await _clearUserStorage();
+      LocalHubServer.instance.clearRegistrations();
+      await DeviceConfig.clearDeviceConfig();
+      for (final key in _branchKeys) {
+        await _storage.remove(key);
+      }
+      return true;
+    } finally {
+      isChangingUser = false;
+    }
+  }
+
   static Future<void> updateSession({
     required Map<String, dynamic> profile,
     int? confirmedDiscardCount,
@@ -187,6 +224,7 @@ class AppState {
     try {
       final pending = await DatabaseHelper.instance.clearUserData(
         usesHub: _usesHub,
+        branchScope: branchScope,
         keepPendingSales: isPreviousUser,
         confirmedDiscardCount: confirmedDiscardCount,
       );
@@ -331,6 +369,7 @@ class AppState {
     try {
       pending = await DatabaseHelper.instance.clearUserData(
         usesHub: _usesHub,
+        branchScope: branchScope,
         clearBranch: clearBranch,
         confirmedDiscardCount: confirmedDiscardCount,
       );
