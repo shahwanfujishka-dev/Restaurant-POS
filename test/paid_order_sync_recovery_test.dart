@@ -328,8 +328,26 @@ void main() {
     await DeviceConfig.setOperationMode(OperationMode.local);
     await db.update('orders', {'is_synced': 0});
     await db.update('payments', {'is_synced': 0});
+    // A mismatched live total must never clear the local payment.
+    api.soldEdit!['tot_amount'] = 26;
+    await sync.syncPendingOrders();
+    expect(await storage.getUnsyncedPayments(), isNotEmpty);
+    expect(api.updates, hasLength(before + 1));
+
+    // A sold receipt may omit legacy status flags and clear the table.
+    api.soldEdit!
+      ..remove('sq_flag')
+      ..['tot_amount'] = 25
+      ..['sales_odr_table_id'] = 0
+      ..['sq_branch_qt_no'] = ''
+      ..['sales_odr_pos_status'] = 1;
+    await sync.syncPendingOrders();
+    expect(await storage.getUnsyncedPayments(), isNotEmpty);
+    api.soldEdit!.remove('sales_odr_pos_status');
     await sync.syncPendingOrders();
     expect(await switchOnline(), OnlineSwitchResult.switched);
+    expect(await storage.getUnsyncedPayments(), isEmpty);
+    expect(sync.orderSyncIssues.containsKey(uuid), isFalse);
     expect(api.updates, hasLength(before + 1));
 
     await DeviceConfig.setOperationMode(OperationMode.local);

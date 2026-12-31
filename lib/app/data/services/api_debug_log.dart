@@ -7,6 +7,14 @@ import 'package:flutter/foundation.dart';
 import 'api_endpoints.dart';
 
 abstract final class ApiDebugLog {
+  static const masterSyncKey = 'posMasterSync';
+
+  static void syncRetry(String path, int attempt, Duration delay) {
+    if (!kDebugMode) return;
+    developer.log('[MASTER SYNC] HTTP 429 $path retry $attempt/3 '
+        'after ${delay.inMilliseconds}ms', name: 'API');
+  }
+
   static const _traceKey = 'posOrderSyncTrace';
   static int _nextTrace = 0;
 
@@ -131,7 +139,11 @@ abstract final class ApiDebugLog {
             options.extra[_timerKey] = Stopwatch()..start();
           }
           request(options.method, options.uri, options.data);
-          _syncBody(options, 'REQUEST', options.data);
+          if (options.extra[masterSyncKey] == true) {
+            _writeChunks('[MASTER SYNC] ${options.method} ${options.path}', options.data);
+          } else {
+            _syncBody(options, 'REQUEST', options.data);
+          }
           handler.next(options);
         },
         onResponse: (response, handler) {

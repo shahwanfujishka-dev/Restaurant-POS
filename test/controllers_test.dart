@@ -336,6 +336,37 @@ void main() {
     expect(controller.scannedConfig, config);
   });
 
+  testWidgets('current sync status follows device sales independently of backup history',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 2400);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    GetStorage().writeInMemory('operation_mode', OperationMode.online.name);
+    Get.put<SyncService>(_SyncWithoutPolling());
+    final settings = Get.put<SettingsController>(_LocalModeSettings());
+    await tester.pumpWidget(ScreenUtilInit(
+      designSize: const Size(360, 812),
+      builder: (_, child) => GetMaterialApp(
+        locale: const Locale('en', 'US'),
+        translations: AppTranslations(),
+        home: const SettingsView(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('Checking orders and payments…'), findsOneWidget);
+    settings.pendingCountReady.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text('All orders and payments on this device are synced.'), findsOneWidget);
+    settings.pendingCount.value = 2;
+    await tester.pumpAndSettle();
+    expect(find.text('Sales waiting to sync: 2'), findsOneWidget);
+    settings.pendingCountReady.value = false;
+    await tester.pumpAndSettle();
+    expect(find.text('Unable to read sync status.'), findsOneWidget);
+    expect(find.text('Sales waiting to sync: 2'), findsNothing);
+  });
+
   testWidgets('backup and token reset controls follow the hub role without restarting',
       (tester) async {
     tester.view.devicePixelRatio = 1;

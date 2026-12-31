@@ -46,6 +46,7 @@ class DatabaseHelper {
   static const productSyncCheckpointPrefix = 'master_product_sync_time:';
 
   static const branchCatalogKey = 'branch_catalog_v2';
+  static const branchWorkspaceKey = 'branch_workspace_v1';
   static const _branchTables = {
     'categories', 'products', 'favorite_products', 'bulk_product_units', 'units',
     'stock_unit_rates', 'customers',
@@ -92,7 +93,8 @@ class DatabaseHelper {
           await _copyMasterRows(snapshot, txn, table);
         }
         if (!userOnly) {
-          await txn.delete('app_settings', where: 'key = ?', whereArgs: [branchCatalogKey]);
+          await txn.delete('app_settings', where: 'key IN (?, ?)',
+              whereArgs: [branchCatalogKey, branchWorkspaceKey]);
         }
         if (!fullRefresh && !userOnly) {
           // Manual sync adds basic fallback units alongside detailed units.
@@ -106,13 +108,15 @@ class DatabaseHelper {
         if (!fullRefresh && !userOnly) {
           await _copyMasterRows(snapshot, txn, 'customers');
         }
-        // A price group, category or favorite can disappear from the catalog.
-        // Its next request must start fresh if it becomes available again.
-        await txn.delete(
-          'app_settings',
-          where: 'key GLOB ?',
-          whereArgs: ['$productSyncCheckpointPrefix*'],
-        );
+        if (!userOnly) {
+          // A price group, category or favorite can disappear from the catalog.
+          // Its next request must start fresh if it becomes available again.
+          await txn.delete(
+            'app_settings',
+            where: 'key GLOB ?',
+            whereArgs: ['$productSyncCheckpointPrefix*'],
+          );
+        }
         await _copyMasterRows(snapshot, txn, 'app_settings');
         await txn.insert('app_settings', {
           'key': 'catalog_revision',
@@ -3323,8 +3327,10 @@ CREATE TABLE orders (
         }
         if (name == 'app_settings') {
           final retainedKeys = [
-            if (!clearBranch) ...['receipt_printer_*', 'receipt_paper_width'],
-            if (retainCatalog) ...[branchCatalogKey, 'vat_type', 'catalog_revision'],
+            if (!clearBranch) ...[
+              'receipt_printer_*', 'receipt_paper_width', '$productSyncCheckpointPrefix*',
+            ],
+            if (retainCatalog) ...[branchCatalogKey, branchWorkspaceKey, 'vat_type', 'catalog_revision'],
             'local_inv_seq_*',
             'local_so_seq_*',
             if (preservePending) ...['sync_step1_*', 'reserved_inv_*', 'paid_edit_attempt_*'],

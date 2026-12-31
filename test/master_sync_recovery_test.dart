@@ -21,11 +21,14 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 class _RepeatSyncApi extends ApiService {
   bool updated = false;
   bool rejectBranchProducts = false;
+  bool shareWorkspace = false;
   final branchRequests = <String>[];
+  final employeeRequests = <String>[];
   bool categoryCursorAvailable = true;
   bool categoryRowTimeAvailable = false;
   bool addedCategoryAvailable = false;
   bool productsUnchanged = false;
+  bool productCursorAvailable = true;
   bool vegetableCurryDisabled = false;
   final productRequests = <(Object?, Object?, Object?)>[];
   final pageRequests = <(String, int, Object?)>[];
@@ -37,6 +40,7 @@ class _RepeatSyncApi extends ApiService {
     Options? options,
     CancelToken? cancelToken,
   }) async {
+    if (AppState.isLoggedIn) employeeRequests.add(path);
     if (!AppState.isLoggedIn) {
       expect(data.containsKey('usr_id'), isFalse);
       branchRequests.add(path);
@@ -101,7 +105,7 @@ class _RepeatSyncApi extends ApiService {
         if (updated) {'cust_id': 21, 'name': 'New customer'},
       ],
       ApiEndpoints.getTables when !AppState.isLoggedIn => [
-        {'ra_prcgrp_id': 15}, {'ra_prcgrp_id': 15},
+        {'ra_id': 1, 'ra_prcgrp_id': 15}, {'ra_id': 2, 'ra_prcgrp_id': 15},
       ],
       ApiEndpoints.listFavorites => [
         if (productsUnchanged) {'favp_id': 11, 'favp_name': 'jacket'},
@@ -114,7 +118,8 @@ class _RepeatSyncApi extends ApiService {
       ],
       ApiEndpoints.getProducts when updated && data['category_id'] == 69 => [
         if (!vegetableCurryDisabled)
-          {'prd_id': 31, 'prd_name': 'Vegetable curry', 'prd_is_veg': 1},
+          {'prd_id': 31, 'prd_name': 'Vegetable curry', 'prd_is_veg': 1,
+            'server_sync_time': '261207172921135223'},
         {'prd_id': 32, 'prd_name': 'Chicken curry', 'prd_is_veg': 2},
       ],
       _ => [],
@@ -124,10 +129,16 @@ class _RepeatSyncApi extends ApiService {
       statusCode: 200,
       data: {
         'data': rows,
+        if (shareWorkspace && !AppState.isLoggedIn && path == ApiEndpoints.getTables)
+          'branch_shared_endpoints': [
+            ApiEndpoints.getTables, ApiEndpoints.listFavorites,
+            ApiEndpoints.getBranchCashAccounts, ApiEndpoints.getBranchBankAccounts,
+            ApiEndpoints.listSoldOrders, ApiEndpoints.getCaptains, ApiEndpoints.getUpiSettings,
+          ],
         if (paginatedPaths.contains(path) &&
             (path != ApiEndpoints.downloadCategories || categoryCursorAvailable))
           'sync_time': 'cursor:$path:$partNo',
-        if (isProductRequest)
+        if (isProductRequest && productCursorAvailable)
           'sync_time': 'products:${data['category_id']}:${data['fav_id']}',
       },
     );
@@ -338,7 +349,7 @@ void main() {
     expect(favorites.single['category_id'], '69');
     expect(favorites.single['is_veg'], 1);
     expect(api.productRequests, [
-      (null, null, ''),
+      (null, null, 'products:null:null'),
       (69, null, ''),
       (null, 1, ''),
     ]);
@@ -348,9 +359,11 @@ void main() {
     api.categoryCursorAvailable = false;
     await service.syncMasterData();
     expect(api.productRequests, [
-      (null, null, ''),
+      (null, null, 'products:null:null'),
+      (69, null, 'products:69:null'),
       (69, null, ''),
       (null, 11, ''),
+      (null, 1, 'products:null:1'),
       (null, 1, ''),
     ]);
     expect(await storage.getProducts(categoryId: '69'), hasLength(2));
@@ -366,7 +379,12 @@ void main() {
     expect((await storage.getFavoriteProducts(1, 0)).map((row) => row['id']), ['32']);
 
     api.vegetableCurryDisabled = false;
+    api.productCursorAvailable = false;
     await service.syncMasterData();
+    api.productRequests.clear();
+    await service.syncMasterData();
+    expect(api.productRequests, contains((69, null, '261207172921135223')));
+    expect(api.productRequests, contains((null, 1, 'products:null:1')));
     expect((await storage.getProducts(categoryId: '69')).map((row) => row['id']),
         ['31', '32']);
 
@@ -400,7 +418,10 @@ void main() {
     expect(updatedCategories.last['token_printer_id'], 2);
 
     api.pageRequests.clear();
+    api.productRequests.clear();
     await service.syncMasterData();
+    final noServerTime = api.productRequests.firstWhere((r) => r.$1 == 70);
+    expect(noServerTime.$3, matches(RegExp(r'^\d{18}$')));
     expect(categoryRequests(), [
       (ApiEndpoints.downloadCategories, 0, '261207174503301269'),
     ]);
@@ -468,18 +489,38 @@ void main() {
     expect(await AppState.hasBranchCatalog(), isFalse);
     api.rejectBranchProducts = false;
     await SyncController(purpose: SyncPurpose.branch).prepareBranch();
+    expect(api.branchRequests, isNot(contains(ApiEndpoints.listSoldOrders)));
+    api.employeeRequests.clear();
+    await AppState.updateSession(profile: {'usr_id': 44});
+    expect(await SyncController.prepareUserLogin(), isTrue);
+    expect(api.employeeRequests, containsAll([
+      ApiEndpoints.getTables, ApiEndpoints.listFavorites, ApiEndpoints.listSoldOrders,
+      ApiEndpoints.getBranchCashAccounts, ApiEndpoints.getBranchBankAccounts,
+      ApiEndpoints.getCaptains, ApiEndpoints.getUpiSettings,
+    ]));
+    await AppState.expireUserSession();
+
+    api.shareWorkspace = true;
+    await SyncController(purpose: SyncPurpose.branch).prepareBranch();
     expect(api.branchRequests, contains(ApiEndpoints.getProducts));
     expect(api.branchRequests, contains(ApiEndpoints.listFavorites));
     expect(api.branchRequests, contains(ApiEndpoints.getTables));
     expect(await db.query('products', where: 'price_group_id = 15'), isNotEmpty);
     expect(await AppState.hasBranchCatalog(), isTrue);
     expect(await db.query('products'), isNotEmpty);
+    expect(api.branchRequests, containsAll([
+      ApiEndpoints.getBranchCashAccounts, ApiEndpoints.getBranchBankAccounts,
+      ApiEndpoints.listSoldOrders, ApiEndpoints.getCaptains, ApiEndpoints.getUpiSettings,
+    ]));
+    api.employeeRequests.clear();
     for (final user in [45, 46]) {
       api.pageRequests.clear();
       api.productRequests.clear();
       await AppState.updateSession(profile: {'usr_id': user});
       expect(await db.query('favorites'), isEmpty);
       expect(await SyncController.prepareUserLogin(), isTrue);
+      expect(api.employeeRequests, isEmpty);
+      expect(await db.query('areas'), hasLength(2));
       expect(await AppState.requiresMasterSync(), isFalse);
       expect(await db.query('products'), isNotEmpty);
       expect(await db.query('favorites'), isNotEmpty);
