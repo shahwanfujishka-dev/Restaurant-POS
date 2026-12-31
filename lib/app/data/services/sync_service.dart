@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:developer';
 import 'dart:io' show SocketException;
 import 'package:dio/dio.dart';
+import 'package:intl/intl.dart' show DateFormat;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get_core/src/get_main.dart';
@@ -692,14 +693,18 @@ class SyncService extends GetxService with WidgetsBindingObserver {
         AppState.isLoggedIn && !AppState.isChangingUser;
     Future<void> hold(String message) =>
         _reportOrderRejection(order, payload, {'msg': message});
-    bool matches(Map row) =>
+    bool sameOrder(Map row) =>
         _safeInt(row['sales_odr_id'] ?? row['sq_id']) == id &&
         _safeInt(row['sales_odr_inv_no'] ?? row['sq_inv_no']) == invoice &&
+        _minorUnits(row['tot_amount'] ?? row['sales_odr_total'] ?? row['sq_total']) == total;
+
+    // Table and quotation metadata identify an open order before replacement.
+    // After conversion those fields may be cleared or reassigned.
+    bool matches(Map row) => sameOrder(row) &&
         (row['sq_branch_qt_no'] == null || originalRef.isEmpty ||
             row['sq_branch_qt_no'] == originalRef) &&
         (row['sales_odr_table_id'] == null || table <= 0 ||
-            _safeInt(row['sales_odr_table_id']) == table) &&
-        _minorUnits(row['tot_amount'] ?? row['sales_odr_total'] ?? row['sq_total']) == total;
+            _safeInt(row['sales_odr_table_id']) == table);
 
     if (id <= 0 || invoice <= 0 || total == null || total <= 0 ||
         _safeInt(order['inv_no']) != invoice ||
@@ -708,16 +713,19 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       return hold('Check the live order ID, invoice and amount before settlement.');
     }
 
-    Future<void> confirm(Map sale, {bool converted = false}) async {
+    Future<void> confirm(Map sale, {bool soldReceipt = false, bool accepted = false}) async {
       if (!current()) return;
       final reference = sale['sales_odr_sales_branch_inv']?.toString().trim() ?? '';
-      // The POS converts the order and payment together. Its order-level
-      // paid and tender fields can remain zero on a completed sale.
-      if (!matches(sale) || reference.isEmpty ||
-          (!converted && _settlementStatus(sale) != 3 && _safeInt(sale['sq_flag']) != 2)) {
+      final missingStatus = sale['sales_odr_pos_status'] == null &&
+          sale['res_status'] == null && sale['sq_flag'] == null;
+      final completed = accepted || (soldReceipt && missingStatus) ||
+          _settlementStatus(sale) == 3 || _safeInt(sale['sq_flag']) == 2;
+      if (!sameOrder(sale) || reference.isEmpty || reference == '0' || !completed) {
         await _dbHelper.saveSetting(key, attempt);
-        return hold('Verify sale $reference and payment for order $invoice. '
-            'No further settlement will be sent automatically.');
+        final reason = !sameOrder(sale)
+            ? 'The live order ID, invoice or total differs from this device.'
+            : 'The server has not returned a completed sale receipt.';
+        return hold('Order $invoice: $reason No payment was resent.');
       }
       final saved = await _dbHelper.acknowledgeOrderUpload(
         order, serverId: '$id', invNo: '$invoice', branchInv: reference,
@@ -738,7 +746,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     }
     final sold = await _soldEdit(payload, invoice);
     if (!current()) return;
-    if (sold != null) return confirm(sold);
+    if (sold != null) return confirm(sold, soldReceipt: true);
     if (attempted == attempt) {
       return hold('Settlement was attempted for order $invoice. Verify the sale and payment.');
     }
@@ -793,21 +801,23 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     if (!current()) return;
     final data = response.data is String ? jsonDecode(response.data) : response.data;
     final message = data is Map ? data['message'] : null;
-    if (response.statusCode == 200 && message is Map) {
-      if (message['status']?.toString() == '0') {
+    if (response.statusCode == 200 && data is Map) {
+      if (message is Map && message['status']?.toString() == '0') {
         await _dbHelper.clearPaidEditAttempt(order['uuid'] as String);
         return _reportOrderRejection(order, payload, message);
       }
-      final preview = message['preview'];
-      if (data['success'] != false && message['status']?.toString() == '1' &&
-          preview is Map && matches(preview)) {
-        if ((preview['sales_odr_sales_branch_inv']?.toString().trim() ?? '').isNotEmpty) {
-          return confirm(preview, converted: true);
-        }
+      final preview = (message is Map ? message['preview'] : null) ?? data['preview'];
+      final accepted = message is Map
+          ? message['status']?.toString() == '1'
+          : data['success'] == true || _safeInt(data['status']) == 200;
+      if (accepted && data['success'] != false && preview is Map &&
+          sameOrder(preview) &&
+          (preview['sales_odr_sales_branch_inv']?.toString().trim() ?? '').isNotEmpty) {
+        return confirm(preview, accepted: true);
       }
     }
     final verified = await _soldEdit(payload, invoice);
-    if (verified != null) return confirm(verified);
+    if (verified != null) return confirm(verified, soldReceipt: true);
     return hold('Settlement unconfirmed for $invoice. Verify the sale and payment.');
   }
 
@@ -1256,18 +1266,87 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     return null;
   }
 
+  static String? _productSyncTime(Response response) {
+    final cursor = _responseSyncTime(response)?.trim();
+    if (cursor != null && cursor != '0') return cursor;
+    BigInt? timestamp(Object? value) {
+      final parsed = BigInt.tryParse(value?.toString() ?? '');
+      return parsed != null && parsed > BigInt.zero ? parsed : null;
+    }
+
+    final server = timestamp(response.data['server_sync_time']);
+    if (server != null) return server.toString();
+    BigInt? latest;
+    for (final row in masterRows(response)) {
+      final time = timestamp(row['server_sync_time']);
+      if (time != null && (latest == null || time > latest)) latest = time;
+    }
+    return latest?.toString();
+  }
+
   static Future<Response> downloadMasterProductList(
+    DatabaseHelper staging,
     Map<String, dynamic> request,
     Future<Response> Function(String, {required Map<String, dynamic> data})
     post,
   ) async {
-    // Disabled products can disappear from the response without a deletion
-    // record. Rebuild the catalog from full lists so their cached rows expire.
-    final response = await post(
+    final scope = jsonEncode([
+      AppState.serverUrl, AppState.companyCode, AppState.branchId,
+      AppState.branchName, request['usr_id'], request['price_group_id'],
+      request['category_id'], request['fav_id'],
+    ]);
+    final key = '${DatabaseHelper.productSyncCheckpointPrefix}$scope';
+    final saved = await DatabaseHelper.instance.getSetting(key);
+    var previous = '';
+    final previousIds = <String>{};
+    if (saved != null) {
+      try {
+        final state = jsonDecode(saved);
+        if (state is Map && state['time'] is String && state['ids'] is List) {
+          previous = state['time'];
+          previousIds.addAll((state['ids'] as List).map((id) => id.toString()));
+        }
+      } on FormatException {
+        // A malformed checkpoint requires a full list.
+      }
+    }
+
+    Future<Response> fetch(String time) => post(
       ApiEndpoints.getProducts,
-      data: {...request, 'sync_time': ''},
+      data: {...request, 'sync_time': time},
     );
-    masterRows(response);
+    Set<String> ids(Response response) => masterRows(response)
+        .map((row) => row['prd_id'].toString()).toSet();
+
+    final label = 'pg=${request['price_group_id']} category=${request['category_id']} '
+        'favorite=${request['fav_id']}';
+    if (kDebugMode && previous.isEmpty) {
+      log('[MASTER SYNC] No saved product timestamp for $label');
+    }
+    final started = DateTime.now();
+    var response = await fetch(previous);
+    final firstTime = _productSyncTime(response);
+    var currentIds = ids(response);
+    // A delta alone cannot distinguish unchanged IDs from removed products.
+    if (previous.isNotEmpty && !currentIds.containsAll(previousIds)) {
+      if (kDebugMode) {
+        log('[MASTER SYNC] Full list verification for $label (missing IDs)');
+      }
+      response = await fetch('');
+      currentIds = ids(response);
+    }
+    final serverTime = _productSyncTime(response) ?? firstTime;
+    // Use the POS timestamp format at request start if the API omits its cursor.
+    final time = serverTime ?? (previous.isNotEmpty
+        ? previous
+        : "${DateFormat('yyMMddHHmmssSSS', 'en_US').format(started)}000");
+    if (kDebugMode) {
+      final source = serverTime != null ? 'server' : previous.isEmpty ? 'device' : 'previous';
+      log('[MASTER SYNC] Staging $label sync_time=$time source=$source');
+    }
+    await staging.saveSetting(key, jsonEncode({
+      'time': time, 'ids': currentIds.toList(),
+    }));
     return response;
   }
 
@@ -1702,6 +1781,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
     if (favId != null) requestData["fav_id"] = favId;
     log("_fetchAndInsertProducts called: pgId=$pgId catId=$catId favId=$favId");
     final res = await downloadMasterProductList(
+      staging,
       requestData,
       _apiService.postForMasterSync,
     );

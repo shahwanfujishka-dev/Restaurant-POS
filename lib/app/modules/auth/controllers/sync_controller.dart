@@ -164,8 +164,10 @@ class SyncController extends GetxController {
       }
     } catch (error, stackTrace) {
       if (isClosed) return;
-      log("Master sync failed", error: _requestFailure ?? error, stackTrace: stackTrace);
-      if (purpose == SyncPurpose.branch) {
+      final failure = _requestFailure ?? error;
+      log("Master sync failed", error: failure, stackTrace: stackTrace);
+      final rateLimited = failure is DioException && failure.response?.statusCode == 429;
+      if (purpose == SyncPurpose.branch && !rateLimited) {
         // Some servers require an employee ID even for shared endpoints.
         // Avoid immediately retrying a rejected branch request on login.
         Get.offAllNamed(Routes.AUTH, arguments: SyncPurpose.branch);
@@ -224,6 +226,7 @@ class SyncController extends GetxController {
   Future<Response> _postForSync(
     String path, {
     required Map<String, dynamic> data,
+    bool optional = false,
   }) async {
     var reconnecting = false;
     try {
@@ -247,9 +250,9 @@ class SyncController extends GetxController {
             path,
             data: data,
             cancelToken: token,
-          ).timeout(const Duration(seconds: 45));
+          );
         } catch (error) {
-          if (token.isCancelled || isClosed) rethrow;
+          if (optional || token.isCancelled || isClosed) rethrow;
           if (inline || purpose == SyncPurpose.branch || !_isConnectionFailure(error)) {
             _requestFailure = error;
             _stopRequests();
@@ -311,16 +314,44 @@ class SyncController extends GetxController {
     checkBranch();
     await _dbHelper.replaceMasterCatalog((staging) async {
       await _downloadShared(staging);
-      // Discover menu scopes before login. Employee table assignments and
-      // visible favorite names are still refreshed with the employee token.
+      final date = _today;
+      final snapshot = <String, dynamic>{'scope': scope, 'date': date};
+      // Tables and favorites also determine which menu pages to download.
       final metadata = await Future.wait([
         _postForSync(ApiEndpoints.getTables, data: {}),
         _postForSync(ApiEndpoints.listFavorites, data: {}),
       ]);
-      final groups = _priceGroups(SyncService.masterRows(metadata[0]));
-      final favorites = _favorites(SyncService.masterRows(metadata[1]));
+      final areas = SyncService.masterRows(metadata[0]);
+      final names = SyncService.masterRows(metadata[1]);
+      final groups = _priceGroups(areas);
+      final favorites = _favorites(names);
+      // Only a server declaration can authorize reuse across employees.
+      // Older servers omit this list and keep employee-authenticated requests.
+      final shared = metadata[0].data['branch_shared_endpoints'];
+      bool allowed(String path) => shared is List && shared.contains(path);
+      if (allowed(ApiEndpoints.getTables)) snapshot[ApiEndpoints.getTables] = areas;
+      if (allowed(ApiEndpoints.listFavorites)) snapshot[ApiEndpoints.listFavorites] = names;
       await _downloadMenu(staging, groups, favorites);
       await _fetchAddonsPaginated(staging, 0);
+      // Keep optional requests sequential. A rejected endpoint can be fetched
+      // with the employee token without throwing away the shared catalog.
+      for (final path in _workspacePaths.skip(2).where(allowed)) {
+        checkBranch();
+        try {
+          final response = await _postForSync(path, data: {
+            if (path == ApiEndpoints.listSoldOrders) 'date': date,
+          }, optional: true);
+          final rows = response.data['data'];
+          if (rows is List || (path == ApiEndpoints.getUpiSettings && rows is Map)) {
+            snapshot[path] = rows;
+          }
+        } catch (error) {
+          checkBranch();
+          log('Deferring $path until employee login', error: error);
+          if (error is DioException && error.response?.statusCode == 429) break;
+        }
+      }
+      await staging.saveSetting(DatabaseHelper.branchWorkspaceKey, jsonEncode(snapshot));
       await staging.saveSetting(DatabaseHelper.branchCatalogKey, scope!);
     }, fullRefresh: true, checkSession: checkBranch);
   }
@@ -374,43 +405,50 @@ class SyncController extends GetxController {
     await staging.insertUnits(SyncService.masterRows(apiResults[1]));
     await staging.insertStockUnitRates(SyncService.masterRows(apiResults[2]));
   }
+  static const _workspacePaths = [
+    ApiEndpoints.getTables,
+    ApiEndpoints.listFavorites,
+    ApiEndpoints.getBranchCashAccounts,
+    ApiEndpoints.getBranchBankAccounts,
+    ApiEndpoints.listSoldOrders,
+    ApiEndpoints.getCaptains,
+    ApiEndpoints.getUpiSettings,
+  ];
+
+  String get _today => DateFormat('yyyy-MM-dd').format(DateTime.now());
+
+  Future<Map<String, dynamic>> _branchWorkspace() async {
+    if (!_reuseCatalog) return {};
+    final saved = await _dbHelper.getSetting(DatabaseHelper.branchWorkspaceKey);
+    if (saved == null) return {};
+    try {
+      final snapshot = jsonDecode(saved) as Map<String, dynamic>;
+      if (snapshot['scope'] != AppState.branchScope) return {};
+      if (snapshot['date'] != _today) snapshot.remove(ApiEndpoints.listSoldOrders);
+      return snapshot;
+    } on FormatException {
+      return {};
+    }
+  }
 
   Future<List<dynamic>> _downloadCatalog(DatabaseHelper staging) async {
     final int userId = int.tryParse(AppState.userId) ?? 0;
+    final snapshot = await _branchWorkspace();
     final (_, apiResults) = await (
       _reuseCatalog ? Future<void>.value() : _downloadShared(staging),
       Future.wait([
-        _postForSync(
-          ApiEndpoints.getTables,
-          data: {"usr_id": userId},
-        ),
-        _postForSync(
-          ApiEndpoints.listFavorites,
-          data: {"usr_id": userId},
-        ),
-        _postForSync(
-          ApiEndpoints.getBranchCashAccounts,
-          data: {"usr_id": userId},
-        ),
-        _postForSync(
-          ApiEndpoints.getBranchBankAccounts,
-          data: {"usr_id": userId},
-        ),
-        _postForSync(
-          ApiEndpoints.listSoldOrders,
-          data: {
-            "usr_id": userId,
-            "date": DateFormat('yyyy-MM-dd').format(DateTime.now()),
-          },
-        ),
-        _postForSync(
-          ApiEndpoints.getCaptains,
-          data: {"usr_id": userId},
-        ),
-        _postForSync(
-          ApiEndpoints.getUpiSettings,
-          data: {"usr_id": userId},
-        ),
+        for (final path in _workspacePaths)
+          if (snapshot.containsKey(path))
+            Future.value(Response<dynamic>(
+              requestOptions: RequestOptions(path: path),
+              statusCode: 200,
+              data: {'data': snapshot[path]},
+            ))
+          else
+            _postForSync(path, data: {
+              'usr_id': userId,
+              if (path == ApiEndpoints.listSoldOrders) 'date': _today,
+            }),
       ]),
     ).wait;
 
@@ -504,7 +542,7 @@ class SyncController extends GetxController {
   Future<void> _fetchAndCacheSoldOrderDetails(dynamic invNo) async {
     try {
       final int userId = int.tryParse(AppState.userId) ?? 0;
-      final response = await _apiService.post(
+      final response = await _apiService.postForMasterSync(
         ApiEndpoints.getSoldOrderDetails,
         data: {
           "usr_id": userId,
@@ -563,7 +601,7 @@ class SyncController extends GetxController {
     await _fetchAndInsertProducts(staging, pgId: pgId);
     _updateProgress();
 
-    final catChunks = _chunked(posCategories, 5);
+    final catChunks = _chunked(posCategories, 2);
     for (var chunk in catChunks) {
       await Future.wait(
         chunk.map((cat) async {
@@ -606,6 +644,7 @@ class SyncController extends GetxController {
     if (favId != null) requestData["fav_id"] = favId;
 
     final res = await SyncService.downloadMasterProductList(
+      staging,
       requestData,
       _postForSync,
     );

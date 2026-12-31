@@ -48,6 +48,7 @@ class SettingsController extends GetxController {
   static const _openingKey = 'opening_time_minutes';
   final openingTime = Rxn<TimeOfDay>();
   final pendingCount = 0.obs;
+  final pendingCountReady = RxnBool();
   final recoveredSalesCount = 0.obs;
   final isSyncingOrders = false.obs;
   DateTime? get lastSuccessfulLiveSync => _syncService.lastSuccessfulLiveSync;
@@ -808,11 +809,12 @@ class SettingsController extends GetxController {
                   : [
                     report.fileName,
                     '',
-                    'settings_backup_orders_synced'.trParams({'count': '${report.acknowledgedOrders}'}),
-                    'settings_backup_orders_verify'.trParams({'count': '${report.ordersToVerify}'}),
-                    'settings_backup_payments_synced'.trParams({'count': '${report.acknowledgedPayments}'}),
-                    'settings_backup_payments_verify'.trParams({'count': '${report.paymentsToVerify}'}),
-                    'settings_backup_orders_hub_pending'.trParams({'count': '${report.ordersPendingHub}'}),
+                    'settings_backup_orders_total'.trParams({
+                      'count': '${report.acknowledgedOrders + report.ordersToVerify}',
+                    }),
+                    'settings_backup_payments_total'.trParams({
+                      'count': '${report.acknowledgedPayments + report.paymentsToVerify}',
+                    }),
                     '',
                     'settings_backup_flag_note'.tr,
                   ].join('\n'),
@@ -920,7 +922,13 @@ class SettingsController extends GetxController {
 
   Future<void> refreshPendingCount() async {
     final database = DatabaseHelper.instance;
-    pendingCount.value = await database.getDistinctUnsyncedCount();
+    try {
+      pendingCount.value = await database.getDistinctUnsyncedCount();
+      pendingCountReady.value = true;
+    } catch (error, stackTrace) {
+      pendingCountReady.value = false;
+      log('Unable to read pending sales', error: error, stackTrace: stackTrace);
+    }
     if (DatabaseHelper.supportsRecovery) {
       final sales = await database.getRecoveredOrdersForReview();
       recoveredSalesCount.value = sales.length;
