@@ -306,20 +306,10 @@ class SettingsController extends GetxController {
       }
       if (result == OnlineSwitchResult.switched) return true;
       if (isClosed || AppState.sessionVersion != session) return false;
-      var remaining = 0;
-      if (result == OnlineSwitchResult.pending || result == OnlineSwitchResult.review) {
-        await refreshPendingCount();
-        remaining = await DatabaseHelper.instance.getPendingSyncTotal();
-        if (isClosed || AppState.sessionVersion != session) return false;
-      }
       final message = switch (result) {
         OnlineSwitchResult.busy => 'online_switch_busy'.tr,
         OnlineSwitchResult.editing => 'online_switch_editing'.tr,
         OnlineSwitchResult.offline => 'check_network_msg'.tr,
-        OnlineSwitchResult.review => 'settings_recovered_sales_need_review'.tr,
-        OnlineSwitchResult.pending => 'online_switch_pending'.trParams({
-          'count': '$remaining',
-        }),
         OnlineSwitchResult.switched => throw StateError('Already online'),
       };
       final retry = await Get.dialog<bool>(
@@ -332,7 +322,7 @@ class SettingsController extends GetxController {
               onPressed: () => Get.back(result: false),
               child: Text('online_switch_stay'.tr),
             ),
-            if (result != OnlineSwitchResult.editing && result != OnlineSwitchResult.review)
+            if (result != OnlineSwitchResult.editing)
               FilledButton(
                 onPressed: () => Get.back(result: true),
                 child: Text('retry'.tr),

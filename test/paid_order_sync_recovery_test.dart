@@ -167,7 +167,7 @@ void main() {
       'method': 'cash',
       'amount': 25.0,
     });
-    expect(await switchOnline(), OnlineSwitchResult.pending);
+    await sync.syncPendingOrders();
     expect(DeviceConfig.isLocal, isTrue);
     final issue = sync.orderSyncIssues[uuid]!;
     expect(issue.canChangeTable, isTrue);
@@ -208,11 +208,12 @@ void main() {
     expect((await storage.getUnsyncedOrders()).single['server_id'], '42');
     expect(await storage.getUnsyncedPayments(), hasLength(1));
 
-    expect(await switchOnline(), OnlineSwitchResult.pending);
+    await sync.syncPendingOrders();
     expect(DeviceConfig.isLocal, isTrue);
     expect(api.updates, hasLength(1));
     expect(sync.lastSuccessfulLiveSync, isNull);
     api.soldOrderVisible = true;
+    await sync.syncPendingOrders();
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(DeviceConfig.isOnline, isTrue);
     expect(api.creates, hasLength(2));
@@ -247,7 +248,7 @@ void main() {
     });
     await DeviceConfig.setOperationMode(OperationMode.local);
     api.failNextUpdate = true;
-    expect(await switchOnline(), OnlineSwitchResult.offline);
+    await sync.syncPendingOrders();
     expect(DeviceConfig.isLocal, isTrue);
 
     expect((await storage.getUnsyncedOrders()).single['uuid'], uuid);
@@ -255,6 +256,7 @@ void main() {
     expect(sync.orderSyncIssues.containsKey(uuid), isFalse);
     expect(sync.lastSuccessfulLiveSync, completed);
 
+    await sync.syncPendingOrders();
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(DeviceConfig.isOnline, isTrue);
 
@@ -293,16 +295,16 @@ void main() {
       'sales_odr_branch_inv': 'SO-1',
     };
     final before = api.updates.length;
-    expect(await switchOnline(), OnlineSwitchResult.pending);
+    await sync.syncPendingOrders();
     api.openEdit!['sales_order_sub'] = [];
     api.openEdit!['sales_odr_total'] = 26;
-    expect(await switchOnline(), OnlineSwitchResult.pending);
+    await sync.syncPendingOrders();
     expect(api.updates, hasLength(before));
     api.openEdit!['sales_odr_total'] = 25;
     final snapshot = (await storage.getUnsyncedOrders()).single;
     await storage.saveSetting('paid_edit_attempt_$uuid',
         jsonEncode([42, 43, snapshot['payload']]));
-    expect(await switchOnline(), OnlineSwitchResult.pending);
+    await sync.syncPendingOrders();
     expect(api.updates, hasLength(before));
     final review = sync.orderSyncIssues[uuid]!;
     expect(review.canReviewAttempt, isTrue);
@@ -316,6 +318,7 @@ void main() {
       'sales_odr_sales_branch_inv': 'SALE-597', 'sales_odr_paid': 0,
       'sales_odr_pay_type': 0,
     };
+    await sync.syncPendingOrders();
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(api.updates, hasLength(before + 1));
     expect(await storage.getUnsyncedPayments(), isEmpty);
@@ -325,6 +328,7 @@ void main() {
     await DeviceConfig.setOperationMode(OperationMode.local);
     await db.update('orders', {'is_synced': 0});
     await db.update('payments', {'is_synced': 0});
+    await sync.syncPendingOrders();
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(api.updates, hasLength(before + 1));
 
@@ -334,21 +338,20 @@ void main() {
     final confirmed = api.soldEdit;
     api.soldEdit = null;
     api.failNextUpdate = true;
-    expect(await switchOnline(), OnlineSwitchResult.offline);
-    expect(await switchOnline(), OnlineSwitchResult.pending);
+    await sync.syncPendingOrders();
+    await sync.syncPendingOrders();
     expect(api.updates, hasLength(before + 2));
     api.soldEdit = confirmed;
+    await sync.syncPendingOrders();
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(api.updates, hasLength(before + 2));
 
     await DeviceConfig.setOperationMode(OperationMode.local);
     await DeviceConfig.setRole(DeviceRole.client);
     await db.update('orders', {'hub_synced': 0});
-    expect(await switchOnline(), OnlineSwitchResult.pending);
-    expect(DeviceConfig.isLocal, isTrue);
-    expect(api.creates, hasLength(2));
-    await storage.markOrderHubSynced(uuid);
     expect(await switchOnline(), OnlineSwitchResult.switched);
     expect(DeviceConfig.isOnline, isTrue);
+    expect(api.creates, hasLength(2));
+    expect((await db.query('orders')).single['hub_synced'], 0);
   });
 }

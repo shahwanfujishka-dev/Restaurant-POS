@@ -30,7 +30,7 @@ import 'local_hub_order_service.dart';
 import 'local_hub_server.dart';
 import '../../../helper/network_helper.dart';
 
-enum OnlineSwitchResult { switched, busy, editing, offline, pending, review }
+enum OnlineSwitchResult { switched, busy, editing, offline }
 
 typedef OrderSyncIssue = ({
   String uuid,
@@ -162,8 +162,7 @@ class SyncService extends GetxService with WidgetsBindingObserver {
       ? Get.find<CartController>()
       : null;
 
-  // Hold the guard through the final database check and mode write. The hub
-  // rejects new writes during this interval but remains available on failure.
+  // Keep queued sales intact for normal sync, independent of mode changes.
   Future<OnlineSwitchResult> switchToOnline({
     Future<bool> Function() checkConnection = NetworkHelper.hasInternetConnection,
   }) async {
@@ -179,30 +178,13 @@ class SyncService extends GetxService with WidgetsBindingObserver {
 
     final session = AppState.sessionVersion;
     final role = DeviceConfig.role;
-    final client = role == DeviceRole.client;
     bool stillLocal() => AppState.isLoggedIn && !AppState.isChangingUser &&
         AppState.sessionVersion == session && DeviceConfig.isLocal &&
         DeviceConfig.role == role;
     _switchingOnline = true;
     try {
       if (!await checkConnection()) return OnlineSwitchResult.offline;
-      if (!stillLocal()) return OnlineSwitchResult.busy;
-      if (await _dbHelper.getPendingSyncTotal(usesHub: client) > 0) {
-        if (client) {
-          await _syncPendingHubOrders();
-        } else {
-          await _syncPendingOrders();
-          if (uploadPaused.value) return OnlineSwitchResult.offline;
-        }
-      }
-      // Sync may return normally after a rejection, timeout or recovery hold.
-      if (await _dbHelper.getPendingSyncTotal() != 0) {
-        if (DatabaseHelper.supportsRecovery &&
-            (await _dbHelper.getRecoveredOrdersForReview()).isNotEmpty) {
-          return OnlineSwitchResult.review;
-        }
-        return OnlineSwitchResult.pending;
-      }
+
       if (!stillLocal() || _cart?.isProcessing.value == true || hub.hasActiveWrites) {
         return OnlineSwitchResult.busy;
       }

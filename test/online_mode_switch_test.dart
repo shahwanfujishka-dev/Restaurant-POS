@@ -53,7 +53,7 @@ class _LiveApi extends ApiService {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('host stays local on partial upload and retries only unresolved orders', () async {
+  test('host switches online after partial upload and retries only unresolved orders', () async {
     final directory = await Directory.systemTemp.createTemp('pos_switch_');
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     const channel = MethodChannel('plugins.flutter.io/path_provider');
@@ -101,12 +101,15 @@ void main() {
     cart.editingOrderId.value = '';
     expect(api.creates, isEmpty);
 
-    expect(await goOnline(), OnlineSwitchResult.pending);
+    await sync.syncPendingOrders();
     expect(DeviceConfig.isLocal, isTrue);
     expect((await storage.getUnsyncedOrders()).single['uuid'], 'ORD-second');
-    api.rejectSecond = false;
     expect(await goOnline(), OnlineSwitchResult.switched);
     expect(DeviceConfig.isOnline, isTrue);
+    expect(api.creates, ['ORD-first', 'ORD-second']);
+    expect(await storage.getPendingSyncTotal(), 1);
+    api.rejectSecond = false;
+    await sync.syncPendingOrders();
     expect(api.creates, ['ORD-first', 'ORD-second', 'ORD-second']);
     expect(await storage.getPendingSyncTotal(), 0);
     final saved = (await db.query('orders', where: 'uuid = ?', whereArgs: ['ORD-first'])).single;
