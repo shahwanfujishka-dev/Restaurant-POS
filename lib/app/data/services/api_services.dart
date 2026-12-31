@@ -1,3 +1,5 @@
+import 'dart:io' show HttpDate, HttpException;
+
 import 'package:dio/dio.dart';
 import 'package:get/get_state_manager/src/rx_flutter/rx_disposable.dart';
 import 'package:get_storage/get_storage.dart';
@@ -5,6 +7,33 @@ import 'package:get_storage/get_storage.dart';
 import '../utils/AppState.dart';
 import 'api_debug_log.dart';
 import 'api_endpoints.dart';
+
+/// Shared by concurrent master downloads. Only responses from the current
+/// pacing interval count toward recovery after a rate limit.
+class MasterSyncThrottle {
+  static const _minimum = Duration(milliseconds: 75);
+  static const _maximum = Duration(milliseconds: 600);
+  Duration _spacing = _minimum;
+  int _successes = 0;
+  int _generation = 0;
+
+  Duration get spacing => _spacing;
+  int get generation => _generation;
+
+  void rateLimited() {
+    _generation++;
+    _successes = 0;
+    if (_spacing < _maximum) _spacing *= 2;
+  }
+
+  void succeeded(int requestGeneration) {
+    if (requestGeneration != _generation || _spacing == _minimum) return;
+    if (++_successes == 10) {
+      _spacing ~/= 2;
+      _successes = 0;
+    }
+  }
+}
 
 class ApiService extends GetxService {
   static const _sessionVersionKey = 'posSessionVersion';
@@ -142,18 +171,88 @@ class ApiService extends GetxService {
     );
   }
 
+  DateTime? _syncResumeAt;
+  final _throttle = MasterSyncThrottle();
+  DateTime? _lastSyncRequest;
+
+  Future<void> _waitForSyncSlot(CancelToken? token) async {
+    while (true) {
+      if (token?.isCancelled == true) throw token!.cancelError!;
+      final now = DateTime.now();
+      final cooldown = _syncResumeAt;
+      final next = _lastSyncRequest?.add(_throttle.spacing) ?? now;
+      final start = cooldown != null && cooldown.isAfter(next) ? cooldown : next;
+      if (!start.isAfter(now)) {
+        _lastSyncRequest = now;
+        return;
+      }
+      await Future.any<void>([
+        Future<void>.delayed(start.difference(now)),
+        if (token != null) token.whenCancel.then<void>((error) => throw error),
+      ]);
+    }
+  }
+
+  Duration _retryDelay(String? header, int attempt) {
+    final seconds = int.tryParse(header ?? '');
+    if (seconds != null && seconds >= 0) return Duration(seconds: seconds);
+    if (header != null) {
+      try {
+        final delay = HttpDate.parse(header).difference(DateTime.now().toUtc());
+        if (!delay.isNegative) return delay;
+      } on FormatException {
+        // Fall back to exponential delays for invalid Retry-After values.
+      } on HttpException {
+        // HttpDate also throws HttpException for malformed dates.
+      }
+    }
+    return Duration(seconds: 2 << attempt);
+  }
+
   Future<Response> postForMasterSync(
     String path, {
     required Map<String, dynamic> data,
     Options? options,
     CancelToken? cancelToken,
   }) async {
-    final response = await post(
-      path,
-      data: data,
-      options: options,
-      cancelToken: cancelToken,
-    );
+    final session = AppState.sessionVersion;
+    final branch = AppState.branchScope;
+    final token = AppState.token;
+    final branchId = AppState.branchId;
+    final payload = {...data, 'branch_id': ?branchId};
+    late final Response response;
+    late int requestGeneration;
+    for (var attempt = 0; ; attempt++) {
+      await _waitForSyncSlot(cancelToken);
+      requestGeneration = _throttle.generation;
+      if (session != AppState.sessionVersion || branch != AppState.branchScope ||
+          token != AppState.token || AppState.isChangingUser) {
+        throw _sessionChanged(RequestOptions(path: path));
+      }
+      try {
+        response = await post(
+          path,
+          data: payload,
+          options: (options ?? Options()).copyWith(
+            receiveTimeout: options?.receiveTimeout ?? const Duration(seconds: 45),
+            sendTimeout: options?.sendTimeout ?? const Duration(seconds: 45),
+            extra: {...?options?.extra, ApiDebugLog.masterSyncKey: true},
+          ),
+          cancelToken: cancelToken,
+        );
+        break;
+      } on DioException catch (error) {
+        if (error.response?.statusCode != 429) rethrow;
+        _throttle.rateLimited();
+        final delay = _retryDelay(error.response?.headers.value('retry-after'), attempt);
+        final resume = DateTime.now().add(delay);
+        if (_syncResumeAt == null || resume.isAfter(_syncResumeAt!)) {
+          _syncResumeAt = resume;
+        }
+        if (attempt >= 3) rethrow;
+        ApiDebugLog.syncRetry(path, attempt + 1, delay);
+      }
+    }
     final body = response.data;
     final status = body is Map ? body['status'] : null;
     if (response.statusCode != 200 ||
@@ -165,6 +264,7 @@ class ApiService extends GetxService {
         'Sync request failed: $path (${status ?? response.statusCode})',
       );
     }
+    _throttle.succeeded(requestGeneration);
     return response;
   }
 

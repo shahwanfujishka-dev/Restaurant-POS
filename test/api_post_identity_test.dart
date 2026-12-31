@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:dio/dio.dart' show DioException;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
@@ -15,6 +16,34 @@ class _LoopbackHttpOverrides extends HttpOverrides {}
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('master sync backs off and recovers only after fresh successes', () {
+    final throttle = MasterSyncThrottle();
+    void succeed(int count) {
+      for (var i = 0; i < count; i++) {
+        throttle.succeeded(throttle.generation);
+      }
+    }
+
+    expect(throttle.spacing.inMilliseconds, 75);
+    final beforeLimit = throttle.generation;
+    throttle.rateLimited();
+    expect(throttle.spacing.inMilliseconds, 150);
+    succeed(9);
+    throttle.succeeded(beforeLimit);
+    expect(throttle.spacing.inMilliseconds, 150);
+    throttle.rateLimited();
+    expect(throttle.spacing.inMilliseconds, 300);
+    succeed(1);
+    expect(throttle.spacing.inMilliseconds, 300);
+    throttle.rateLimited();
+    throttle.rateLimited();
+    expect(throttle.spacing.inMilliseconds, 600);
+    for (final expected in [300, 150, 75, 75]) {
+      succeed(10);
+      expect(throttle.spacing.inMilliseconds, expected);
+    }
+  });
+
   test('signed-in cloud and hub POST requests send usr_id in JSON', () async {
     final directory = await Directory.systemTemp.createTemp('pos_api_identity_');
     final messenger =
@@ -27,8 +56,7 @@ void main() {
     final host = server.address.address;
     final port = server.port;
     storage.writeInMemory('base_url', 'http://$host:$port/');
-    storage.writeInMemory('usr_id', 42);
-    storage.writeInMemory('user_profile', {'usr_id': 42});
+    storage.writeInMemory('branch_id', '23');
     addTearDown(() async {
       await server.close(force: true);
       // GetStorage flushes its backup independently of the write future.
@@ -46,9 +74,25 @@ void main() {
     });
 
     final requests = <String, Map<String, dynamic>>{};
+    final productBodies = <Map<String, dynamic>>[];
+    final cooldown = Stopwatch();
+    var rejected = 0;
     server.listen((request) async {
       final body = await utf8.decoder.bind(request).join();
       final payload = jsonDecode(body) as Map<String, dynamic>;
+      final product = request.uri.path == '/${ApiEndpoints.getProducts}';
+      if (product) productBodies.add(payload);
+      if ((product && productBodies.length == 1) || request.uri.path == '/limited') {
+        if (product) {
+          cooldown.start();
+        } else {
+          rejected++;
+        }
+        request.response.statusCode = 429;
+        request.response.headers.set('Retry-After', product ? '1' : '0');
+        await request.response.close();
+        return;
+      }
       if (request.uri.path == ApiEndpoints.hubUpdateOrder &&
           payload.containsKey('uuid')) {
         request.response.statusCode = 412;
@@ -71,6 +115,19 @@ void main() {
 
     await HttpOverrides.runWithHttpOverrides(() async {
       final api = Get.put(ApiService());
+      await api.postForMasterSync(ApiEndpoints.getTables, data: const {});
+      await api.postForMasterSync(ApiEndpoints.getProducts, data: const {'category_id': 7});
+      expect(cooldown.elapsedMilliseconds, greaterThanOrEqualTo(950));
+      expect(productBodies, [
+        {'branch_id': 23, 'category_id': 7},
+        {'branch_id': 23, 'category_id': 7},
+      ]);
+      await expectLater(api.postForMasterSync('limited', data: const {}), throwsA(
+        isA<DioException>().having((e) => e.response?.statusCode, 'status', 429),
+      ));
+      expect(rejected, 4);
+      storage.writeInMemory('usr_id', 42);
+      storage.writeInMemory('user_profile', {'usr_id': 42});
       await api.postForMasterSync(
         ApiEndpoints.downloadCategories,
         data: {'part_no': 0},
@@ -105,8 +162,10 @@ void main() {
       );
     }, _LoopbackHttpOverrides());
 
+    expect(requests['/${ApiEndpoints.getTables}'], {'branch_id': 23});
     expect(requests['/${ApiEndpoints.downloadCategories}'], {
       'part_no': 0,
+      'branch_id': 23,
       'usr_id': 42,
     });
     expect(requests['/${ApiEndpoints.getUpiSettings}'], {'usr_id': 42});

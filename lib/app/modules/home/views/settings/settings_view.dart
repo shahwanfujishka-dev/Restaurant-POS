@@ -57,14 +57,15 @@ class SettingsView extends GetView<SettingsController> {
               }),
               if (!isCaptain)
                 Obx(() {
-                  if (controller.isLocalMode && controller.isClient ||
-                      controller.isOnlineMode) {
+                  if (controller.isLocalMode && controller.isClient) {
                     return const SizedBox.shrink();
                   }
                   return _section(
                     context,
-                    'sync_preferences'.tr,
-                    _buildSyncPreferencesCard(context),
+                    'settings_live_status'.tr,
+                    controller.isOnlineMode
+                        ? _settingsCard(context, [_buildSalesStatus(context)])
+                        : _buildSyncPreferencesCard(context),
                   );
                 }),
               if (!isCaptain)
@@ -863,6 +864,45 @@ class SettingsView extends GetView<SettingsController> {
     );
   }
 
+  Widget _buildSalesStatus(BuildContext context) {
+    return Obx(() {
+      final ready = controller.pendingCountReady.value;
+      final count = controller.pendingCount.value;
+      final syncing = controller.isSyncingOrders.value || controller.orderProgress != null;
+      if (ready == null || syncing) {
+        return ListTile(
+          leading: const Icon(Icons.sync),
+          title: Text((syncing ? 'sync_in_progress' : 'settings_live_reading').tr),
+        );
+      }
+      if (!ready) {
+        return ListTile(
+          leading: const Icon(Icons.error_outline),
+          title: Text('settings_live_unavailable'.tr),
+          trailing: const Icon(Icons.refresh),
+          onTap: controller.refreshPendingCount,
+        );
+      }
+      if (count == 0) {
+        return ListTile(
+          leading: const Icon(Icons.cloud_done_outlined, color: AppTheme.primaryGreen),
+          title: Text('settings_live_clear'.tr),
+        );
+      }
+      return ListTile(
+        leading: const Icon(Icons.cloud_upload_outlined),
+        title: Text('settings_live_waiting'.trParams({'count': '$count'})),
+        subtitle: Text('sync_pending_orders'.tr),
+        trailing: const Icon(Icons.sync),
+        onTap: () => controller.syncOrdersToLive(
+          onReviewRecoveredSales: () {
+            if (context.mounted) _reviewRecoveredSales(context, openSingleSale: true);
+          },
+        ),
+      );
+    });
+  }
+
   Widget _buildSyncPreferencesCard(BuildContext context) {
     final colors = AppColors.of(context);
     return Container(
@@ -874,6 +914,10 @@ class SettingsView extends GetView<SettingsController> {
         children: [
           Obx(() {
             final count = controller.pendingCount.value;
+            if (controller.pendingCountReady.value != true ||
+                (count == 0 && !controller.isSyncingOrders.value && controller.orderProgress == null)) {
+              return _buildSalesStatus(context);
+            }
             final progress = controller.orderProgress;
             final isSyncing = controller.isSyncingOrders.value || progress != null;
             final fraction = progress == null || progress.total == 0

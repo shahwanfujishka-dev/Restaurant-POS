@@ -78,6 +78,9 @@ class AppState {
 
   static const _masterSyncKey = 'master_sync_user_id';
 
+  static int? get branchId =>
+      int.tryParse(_storage.read('branch_id')?.toString() ?? '');
+
   static String? get branchScope {
     final id = _storage.read('branch_id')?.toString() ?? '';
     if (branchToken.isEmpty || serverUrl.isEmpty || companyCode.isEmpty || id.isEmpty) {
