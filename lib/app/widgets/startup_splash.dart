@@ -18,7 +18,7 @@ class _StartupSplashState extends State<StartupSplash> {
   @override
   void initState() {
     super.initState();
-    _timer = Timer(const Duration(seconds: 2), () {
+    _timer = Timer(const Duration(milliseconds: 600), () {
       setState(() => _waiting = true);
     });
   }

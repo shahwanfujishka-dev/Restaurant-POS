@@ -15,7 +15,9 @@ void main() {
 
   testWidgets('only a slow start shows progress', (tester) async {
     await tester.pumpWidget(const StartupSplash());
-    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    await tester.pump(const Duration(milliseconds: 150));
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });

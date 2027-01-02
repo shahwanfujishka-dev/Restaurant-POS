@@ -31,7 +31,7 @@ import 'app/routes/app_pages.dart';
 import 'app/theme/app_theme.dart';
 import 'app/theme/theme_controller.dart';
 
-final Stopwatch? _startupClock = kProfileMode ? (Stopwatch()..start()) : null;
+final Stopwatch? _startupClock = kReleaseMode ? null : (Stopwatch()..start());
 
 void _markStartup(String phase) {
   final clock = _startupClock;
@@ -42,16 +42,16 @@ void main() async {
   _markStartup('begin');
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const StartupSplash());
+  // GetStorage().erase();
   final crashReporting = _initializeCrashReporting();
-  await GetStorage.init();
-
-// GetStorage().erase();
-  // Capture the existing native database directory on mobile before switching
-  // the sqflite-compatible API to the SQLCipher-backed FFI implementation.
-  final legacyMobileDatabasesPath =
-      Platform.isAndroid || Platform.isIOS
-          ? await mobile_sqflite.getDatabasesPath()
-          : null;
+  // Read preferences and resolve the legacy mobile path before switching to FFI.
+  final (_, legacyMobileDatabasesPath) = await (
+    GetStorage.init(),
+    Platform.isAndroid || Platform.isIOS
+        ? mobile_sqflite.getDatabasesPath()
+        : Future<String?>.value(),
+  ).wait;
+  _markStartup('storage_ready');
 
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
@@ -67,8 +67,8 @@ void main() async {
   );
 
   try {
-    await DatabaseHelper.instance.rollbackInterruptedRecovery();
     if (DatabaseHelper.supportsRecovery && AppState.databaseRecoveryRequested) {
+      await DatabaseHelper.instance.rollbackInterruptedRecovery();
       await crashReporting;
       runApp(DatabaseRecoveryApp(
         allowContinue: true,
@@ -87,8 +87,7 @@ void main() async {
     runApp(DatabaseRecoveryApp(onRestored: _startNormalApp));
     return;
   }
-  await crashReporting;
-  await _startNormalApp();
+  await _startNormalApp(crashReporting: crashReporting);
 }
 
 Future<void> _initializeCrashReporting() async {
@@ -118,9 +117,42 @@ Future<void> _initializeCrashReporting() async {
   _markStartup('firebase');
 }
 
-Future<void> _startNormalApp() async {
-  final savedLang = GetStorage().read('app_language') ?? 'en';
-  final initialLocale = savedLang == 'ar' ? const Locale('ar', 'AR') : const Locale('en', 'US');
+Future<bool> _checkStartupSession(String baseUrl) async {
+  if (!AppState.isLoggedIn) return false;
+  _markStartup('session_begin');
+  var sessionExpired = false;
+  final tempDio = Dio(
+    BaseOptions(
+      baseUrl: baseUrl,
+      connectTimeout: const Duration(seconds: 10),
+      receiveTimeout: const Duration(seconds: 10),
+    ),
+  );
+  try {
+    ApiDebugLog.attachTo(tempDio);
+    final response = await tempDio.post(
+      ApiEndpoints.checkActiveApp,
+      data: {'usr_id': int.tryParse(AppState.userId) ?? AppState.userId},
+      options: Options(headers: {'mobileapptoken': AppState.token}),
+    ).timeout(const Duration(seconds: 12));
+    final body = response.data;
+    final status = body is Map ? body['status'] : null;
+    sessionExpired = status != null && status.toString() != '200';
+  } on DioException catch (e) {
+    final status = e.response?.statusCode;
+    sessionExpired = status == 401 || status == 403;
+    log("Main: Session check failed: ${e.type}");
+  } on TimeoutException {
+    log('Main: Session check reached the startup deadline');
+  } finally {
+    tempDio.close(force: true);
+  }
+  _markStartup('session_check');
+  return sessionExpired;
+}
+
+Future<void> _startLocalHub() async {
+  _markStartup('hub_begin');
   if (DeviceConfig.isLocal && DeviceConfig.isServer) {
     try {
       await LocalHubServer.instance.start();
@@ -131,51 +163,28 @@ Future<void> _startNormalApp() async {
     }
   }
   _markStartup('local_hub');
+}
+
+Future<void> _startNormalApp({Future<void>? crashReporting}) async {
+  final storage = GetStorage();
+  final savedLang = storage.read('app_language') ?? 'en';
+  final initialLocale = savedLang == 'ar' ? const Locale('ar', 'AR') : const Locale('en', 'US');
   final apiService = Get.put(ApiService(), permanent: true);
+
+  // Resolve the host role and session before starting any background sync.
+  final (sessionExpired, _, requiresSync, _) = await (
+    _checkStartupSession(apiService.baseUrl),
+    _startLocalHub(),
+    AppState.isLoggedIn ? AppState.requiresMasterSync() : Future.value(false),
+    crashReporting ?? Future<void>.value(),
+  ).wait;
+  _markStartup('startup_checks_done');
+  if (sessionExpired) await AppState.expireUserSession();
+  final initialRoute = !AppState.isLoggedIn
+      ? AppPages.INITIAL
+      : requiresSync ? Routes.SYNC : Routes.HOME;
   Get.put(SyncService(), permanent: true);
   final themeController = Get.put(ThemeController(), permanent: true);
-
-  final storage = GetStorage();
-  String initialRoute = AppPages.INITIAL;
-  bool sessionExpired = false;
-  if (AppState.isLoggedIn) {
-    final requiresSync = await AppState.requiresMasterSync();
-    initialRoute = requiresSync ? Routes.SYNC : Routes.HOME;
-    _markStartup('master_sync_lookup');
-
-    final tempDio = Dio(
-      BaseOptions(
-        baseUrl: apiService.baseUrl,
-        connectTimeout: const Duration(seconds: 10),
-        receiveTimeout: const Duration(seconds: 10),
-      ),
-    );
-    try {
-      ApiDebugLog.attachTo(tempDio);
-      final response = await tempDio.post(
-        ApiEndpoints.checkActiveApp,
-        data: {'usr_id': int.tryParse(AppState.userId) ?? AppState.userId},
-        options: Options(headers: {'mobileapptoken': AppState.token}),
-      ).timeout(const Duration(seconds: 12));
-      final body = response.data;
-      final status = body is Map ? body['status'] : null;
-      sessionExpired = status != null && status.toString() != '200';
-    } on DioException catch (e) {
-      final status = e.response?.statusCode;
-      sessionExpired = status == 401 || status == 403;
-      log("Main: Session check failed: ${e.type}");
-    } on TimeoutException {
-      log('Main: Session check reached the startup deadline');
-    } finally {
-      tempDio.close(force: true);
-    }
-
-    _markStartup('session_check');
-    if (sessionExpired) {
-      await AppState.expireUserSession();
-      initialRoute = AppPages.INITIAL;
-    }
-  }
 
   if (AppState.isLoggedIn && AppState.upiId.isEmpty) {
     final dbUpi = await DatabaseHelper.instance.getSetting('as_upi_id');
